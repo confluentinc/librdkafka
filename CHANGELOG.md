@@ -16,6 +16,11 @@
 
 ### General fixes
 
+* Issues: #4364.
+  Allow CMake builds with a C-only toolchain. C++ support, C++ examples, and
+  tests are skipped when no C++ compiler is found; explicitly enabling tests
+  in that configuration is an error.
+
 * Fix the bundled zlib being built without optimisation, which slowed down
   gzip compression in self-contained builds. Happening since 1.4.0 (#5673).
 

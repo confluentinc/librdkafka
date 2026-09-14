@@ -105,6 +105,10 @@
   Eager assignors and the KIP-848 `consumer` protocol were not affected.
   Happening since 1.6.0 (#5613).
 
+* A partition could stay on a broker that is not its leader, failing every
+  fetch with `NOT_LEADER_FOR_PARTITION`, when a second leader update arrived
+  before it had left its broker after a first one (@hatemosphere, #5593).
+
 
 # librdkafka v2.16.0
 

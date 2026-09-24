@@ -4937,6 +4937,8 @@ static void rd_kafka_cgrp_incr_unassign_done(rd_kafka_cgrp_t *rkcg) {
                              "unassign",
                              rkcg->rkcg_group_id->str);
                 rd_kafka_cgrp_unassign(rkcg);
+                if (!rd_kafka_assignment_in_progress(rkcg->rkcg_rk))
+                        rd_kafka_cgrp_leave_maybe(rkcg);
                 return;
         }
 
@@ -5718,12 +5720,24 @@ static void rd_kafka_cgrp_revoke_all_rejoin(rd_kafka_cgrp_t *rkcg,
         }
 
         if (terminating) {
-                /* If terminating, then don't rejoin group. */
+                /* If terminating, then don't rejoin group.
+                 * The group assignment is emptied as soon as a revoke is
+                 * scheduled, so a revoke may still be pending or in progress:
+                 * leave from its unassign completion instead, after the
+                 * revoke-time commit. Otherwise there is nothing to revoke
+                 * and this is the last chance to send the LeaveGroupRequest. */
                 rd_kafka_dbg(rkcg->rkcg_rk, CONSUMER | RD_KAFKA_DBG_CGRP,
                              "REBALANCE",
                              "Group \"%.*s\": consumer is "
                              "terminating, skipping rejoin",
                              RD_KAFKAP_STR_PR(rkcg->rkcg_group_id));
+                if (rkcg->rkcg_join_state !=
+                        RD_KAFKA_CGRP_JOIN_STATE_WAIT_UNASSIGN_CALL &&
+                    rkcg->rkcg_join_state !=
+                        RD_KAFKA_CGRP_JOIN_STATE_WAIT_INCR_UNASSIGN_TO_COMPLETE &&
+                    rkcg->rkcg_join_state !=
+                        RD_KAFKA_CGRP_JOIN_STATE_WAIT_UNASSIGN_TO_COMPLETE)
+                        rd_kafka_cgrp_leave_maybe(rkcg);
                 return;
         }
 

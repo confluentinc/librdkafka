@@ -321,6 +321,7 @@ _TEST_DECL(0193_produce_throttle_mock);
 _TEST_DECL(0194_produce_throttle);
 _TEST_DECL(0195_fetch_throttle_mock);
 _TEST_DECL(0196_fetch_throttle);
+_TEST_DECL(0197_cgrp_close_leave_group_mock);
 
 /* Manual tests */
 _TEST_DECL(8000_idle);
@@ -626,6 +627,7 @@ struct test tests[] = {
     _TEST(0194_produce_throttle, 0, TEST_BRKVER(3, 0, 0, 0)),
     _TEST(0195_fetch_throttle_mock, TEST_F_LOCAL),
     _TEST(0196_fetch_throttle, 0, TEST_BRKVER(3, 0, 0, 0)),
+    _TEST(0197_cgrp_close_leave_group_mock, TEST_F_LOCAL),
 
     /* Manual tests */
     _TEST(8000_idle, TEST_F_MANUAL),

@@ -187,6 +187,10 @@ and vcpkg-based packages (#5712).
   `consumer` group protocol consumer never got any partition.
   Happening since 0.9.4 (@shimonturjeman, #5740).
 
+* Fix a crash when a Fetch response reports a leader change (KIP-951)
+  without a valid leader for some of a topic's partitions, and skip
+  negative partition ids in leader change updates (#5280).
+
 
 # librdkafka v2.16.0
 

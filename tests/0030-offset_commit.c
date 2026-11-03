@@ -421,6 +421,7 @@ static void do_empty_commit(void) {
         TEST_SAY(_C_MAG "[ do_empty_commit group.id %s ]\n", group_id);
 
         rk = test_create_consumer(group_id, NULL, conf, tconf);
+        test_create_topic_if_auto_create_disabled(rk, topic, -1);
 
         test_consumer_subscribe(rk, topic);
 
@@ -538,12 +539,23 @@ static void do_nonexist_commit(void) {
 
 int main_0030_offset_commit(int argc, char **argv) {
 
-        topic  = rd_strdup(test_mk_topic_name(__FUNCTION__, 1));
+        topic = rd_strdup(test_mk_topic_name(__FUNCTION__, 1));
+        test_create_topic_if_auto_create_disabled(NULL, topic, -1);
         testid = test_produce_msgs_easy(topic, 0, partition, msgcnt);
 
         do_empty_commit();
 
         do_nonexist_commit();
+
+        if (rd_kafka_version() >= 0x020100ff) {
+                TEST_SAY(
+                    "Skipping offset tests (require librdkafka < 2.1.0 due to "
+                    "leader epoch APIs), "
+                    "current version: %s\n",
+                    rd_kafka_version_str());
+                rd_free(topic);
+                return 0;
+        }
 
         do_offset_test("AUTO.COMMIT & AUTO.STORE", 1 /* enable.auto.commit */,
                        1 /* enable.auto.offset.store */, 0 /* not used. */,

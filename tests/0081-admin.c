@@ -696,6 +696,11 @@ static void do_test_CreatePartitions(const char *what,
 
         rd_kafka_NewTopic_destroy_array(new_topics, MY_CRP_TOPICS_CNT);
 
+        /* K2: a just-created topic is not immediately visible to the broker
+         * that handles CreatePartitions (UNKNOWN_TOPIC_OR_PART), so wait for
+         * propagation like the other K2 adaptations in this file. */
+        test_wait_for_metadata_propagation(5);
+
 
         /*
          * Create new partitions

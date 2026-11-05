@@ -547,16 +547,6 @@ int main_0030_offset_commit(int argc, char **argv) {
 
         do_nonexist_commit();
 
-        if (rd_kafka_version() >= 0x020100ff) {
-                TEST_SAY(
-                    "Skipping offset tests (require librdkafka < 2.1.0 due to "
-                    "leader epoch APIs), "
-                    "current version: %s\n",
-                    rd_kafka_version_str());
-                rd_free(topic);
-                return 0;
-        }
-
         do_offset_test("AUTO.COMMIT & AUTO.STORE", 1 /* enable.auto.commit */,
                        1 /* enable.auto.offset.store */, 0 /* not used. */,
                        1 /* use subscribe */);

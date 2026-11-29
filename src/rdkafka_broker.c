@@ -1081,6 +1081,161 @@ restart:
 
 
 /**
+ * @returns rd_true if the timeout of a request of type \p ApiKey is extended
+ *          while the broker throttles the connection (KIP-219).
+ */
+static RD_INLINE rd_bool_t
+rd_kafka_ApiKey_throttle_extends_timeout(int16_t ApiKey) {
+        switch (ApiKey) {
+        case RD_KAFKAP_ApiVersion:
+        case RD_KAFKAP_SaslHandshake:
+        case RD_KAFKAP_SaslAuthenticate:
+                return rd_false;
+        default:
+                return rd_true;
+        }
+}
+
+
+/**
+ * @returns the time from which the timeout of a request of type \p ApiKey,
+ *          enqueued at \p now, is calculated (KIP-219).
+ *
+ *          A throttling broker mutes the connection, it reads no request from
+ *          it until the throttle ends. The time a request spends behind the
+ *          mute must not count against its timeout.
+ */
+static RD_INLINE rd_ts_t rd_kafka_throttle_timeout_start(rd_ts_t throttle_until,
+                                                         int16_t ApiKey,
+                                                         rd_ts_t now) {
+        if (throttle_until > now &&
+            rd_kafka_ApiKey_throttle_extends_timeout(ApiKey))
+                return throttle_until;
+
+        return now;
+}
+
+
+/**
+ * @returns by how much a throttle ending at \p until extends the time the
+ *          broker mutes the connection, when the throttle in effect at
+ *          \p now ends at \p prev_until: the part of it that is after
+ *          both of them, 0 if there is none.
+ *
+ *          The timeout of the requests that are already queued is extended by
+ *          as much, see rd_kafka_broker_bufq_throttle_credit().
+ */
+static RD_INLINE rd_ts_t rd_kafka_throttle_credit(rd_ts_t prev_until,
+                                                  rd_ts_t now,
+                                                  rd_ts_t until) {
+        rd_ts_t from = RD_MAX(prev_until, now);
+
+        return until > from ? until - from : 0;
+}
+
+
+/**
+ * @brief KIP-219: Extend the timeout of the requests in \p rkbq by \p credit,
+ *        the time the broker mutes the connection for, beyond the end of
+ *        the throttle they were enqueued with.
+ *
+ *        The timeout of the requests is thus paused for the throttle, and the
+ *        credits of throttles that don't overlap add up. The timeout of a
+ *        request with an absolute timeout, like the ProduceRequest, is still
+ *        limited by it. Requests that set up the connection are not extended,
+ *        see rd_kafka_ApiKey_throttle_extends_timeout().
+ *
+ * @locality broker thread
+ */
+static void rd_kafka_broker_bufq_throttle_credit(rd_kafka_bufq_t *rkbq,
+                                                 rd_ts_t credit) {
+        rd_kafka_buf_t *rkbuf;
+
+        TAILQ_FOREACH(rkbuf, &rkbq->rkbq_bufs, rkbuf_link) {
+                if (!rd_kafka_ApiKey_throttle_extends_timeout(
+                        rkbuf->rkbuf_reqhdr.ApiKey))
+                        continue;
+
+                rkbuf->rkbuf_ts_timeout += credit;
+
+                if (rkbuf->rkbuf_abs_timeout &&
+                    rkbuf->rkbuf_ts_timeout > rkbuf->rkbuf_abs_timeout)
+                        rkbuf->rkbuf_ts_timeout = rkbuf->rkbuf_abs_timeout;
+        }
+}
+
+
+/**
+ * @brief KIP-219: Apply the throttle time of \p throttle_time_ms that the
+ *        broker reported at \p ts in a response of type \p ApiKey and version
+ *        \p ApiVersion.
+ *
+ *        The throttle is extended up to \p ts plus the throttle time, if that
+ *        is later than its end: the timeout of the requests that are queued or
+ *        in flight is extended by the difference, and the end of the throttle
+ *        is raised. A request that is enqueued afterwards has its timeout
+ *        calculated from the end of the throttle, see
+ *        rd_kafka_throttle_timeout_start(): as this thread does both, a
+ *        request is extended by one or the other, never both. A shorter
+ *        throttle time does not shorten the throttle in effect.
+ *
+ *        Ignored if the nodename of the broker has changed since the response
+ *        was received: the host that throttled this client is not the one of
+ *        the broker any more.
+ *
+ * @locality broker thread
+ * @locks rd_kafka_broker_lock() is acquired
+ */
+static void rd_kafka_broker_throttle_apply(rd_kafka_broker_t *rkb,
+                                           int16_t ApiKey,
+                                           int16_t ApiVersion,
+                                           int nodename_epoch,
+                                           rd_ts_t ts,
+                                           int throttle_time_ms) {
+        rd_ts_t until  = ts + (rd_ts_t)throttle_time_ms * 1000;
+        rd_ts_t credit = 0;
+        rd_bool_t stale;
+
+        rd_kafka_assert(rkb->rkb_rk, thrd_is_current(rkb->rkb_thread));
+
+        /* The end of the throttle is written with the broker lock held, here
+         * and when the nodename changes. A throttle time from the previous
+         * host is thus either applied before the nodename change, and cleared
+         * by its reset, or ignored. The readers don't take the lock. */
+        rd_kafka_broker_lock(rkb);
+        stale = nodename_epoch != rkb->rkb_nodename_epoch;
+        if (!stale) {
+                credit = rd_kafka_throttle_credit(
+                    rd_kafka_broker_throttle_until(rkb), ts, until);
+                if (credit > 0)
+                        rd_atomic64_set(&rkb->rkb_ts_throttle_until, until);
+        }
+        rd_kafka_broker_unlock(rkb);
+
+        if (stale) {
+                rd_rkb_dbg(rkb, BROKER, "THROTTLE",
+                           "Ignoring the throttle time of %dms by "
+                           "%sResponse v%hd: received from the previous host",
+                           throttle_time_ms, rd_kafka_ApiKey2str(ApiKey),
+                           ApiVersion);
+                return;
+        }
+
+        if (credit > 0) {
+                /* Requests in the retry queue are not on the wire, they get
+                 * a new timeout when they are moved to the output queue. */
+                rd_kafka_broker_bufq_throttle_credit(&rkb->rkb_waitresps,
+                                                     credit);
+                rd_kafka_broker_bufq_throttle_credit(&rkb->rkb_outbufs, credit);
+        }
+
+        rd_rkb_dbg(rkb, BROKER, "THROTTLE",
+                   "Throttled for %dms by %sResponse v%hd", throttle_time_ms,
+                   rd_kafka_ApiKey2str(ApiKey), ApiVersion);
+}
+
+
+/**
  * Scan the wait-response and outbuf queues for message timeouts.
  *
  * Locality: Broker thread
@@ -1256,8 +1411,12 @@ static void rd_kafka_broker_buf_enq0(rd_kafka_broker_t *rkb,
         rkbuf->rkbuf_ts_enq = now;
         rkbuf->rkbuf_flags &= ~RD_KAFKA_OP_F_SENT;
 
-        /* Calculate request attempt timeout */
-        rd_kafka_buf_calc_timeout(rkb->rkb_rk, rkbuf, now);
+        /* Calculate request attempt timeout, from the end of the throttle if
+         * the broker has throttled this client. */
+        rd_kafka_buf_calc_timeout(
+            rkb->rkb_rk, rkbuf,
+            rd_kafka_throttle_timeout_start(rd_kafka_broker_throttle_until(rkb),
+                                            rkbuf->rkbuf_reqhdr.ApiKey, now));
 
         if (likely(rkbuf->rkbuf_prio == RD_KAFKA_PRIO_NORMAL)) {
                 /* Insert request at tail of queue */
@@ -2110,9 +2269,9 @@ static int rd_kafka_req_response(rd_kafka_broker_t *rkb,
          * the connection it was received on. The broker's nodename, and its
          * epoch, may change before the response is handled, in which case
          * its throttle time must not be applied, see
-         * rd_kafka_broker_throttle().
+         * rd_kafka_broker_throttle_apply().
          * rkb_connect_epoch is only written by the broker thread. */
-        rkbuf->rkbuf_connect_epoch = rkb->rkb_connect_epoch;
+        rkbuf->rkbuf_nodename_epoch = rkb->rkb_connect_epoch;
 
         /* Set up response reader slice starting past the response header */
         rd_slice_init(&rkbuf->rkbuf_reader, &rkbuf->rkbuf_buf,
@@ -3716,6 +3875,15 @@ rd_kafka_broker_op_serve(rd_kafka_broker_t *rkb, rd_kafka_op_t *rko) {
                 rko->rko_u.xbuf.rkbuf = NULL;
                 break;
 
+        case RD_KAFKA_OP_THROTTLE_UPDATE:
+                rd_kafka_broker_throttle_apply(
+                    rkb, rko->rko_u.throttle_update.ApiKey,
+                    rko->rko_u.throttle_update.ApiVersion,
+                    rko->rko_u.throttle_update.nodename_epoch,
+                    rko->rko_u.throttle_update.ts,
+                    rko->rko_u.throttle_update.throttle_time_ms);
+                break;
+
         case RD_KAFKA_OP_PARTITION_JOIN:
                 /*
                  * Add partition to broker toppars
@@ -4482,6 +4650,10 @@ rd_kafka_broker_outbufs_space(rd_kafka_broker_t *rkb) {
  * @param may_send if set to false there is something on the global level
  *                 that prohibits sending messages, such as a transactional
  *                 state.
+ * @param throttled whether the broker has throttled this connection (KIP-219),
+ *                  hold the messages in the partition queue until it ends.
+ *                  The connection is still requested if it is down and
+ *                  there are messages.
  * @param flushing App is calling flush(): override linger.ms as immediate.
  *
  * @returns the number of messages produced.
@@ -4496,6 +4668,7 @@ static int rd_kafka_toppar_producer_serve(rd_kafka_broker_t *rkb,
                                           rd_ts_t *next_wakeup,
                                           rd_bool_t do_timeout_scan,
                                           rd_bool_t may_send,
+                                          rd_bool_t throttled,
                                           rd_bool_t flushing) {
         int cnt = 0;
         int r;
@@ -4576,6 +4749,17 @@ static int rd_kafka_toppar_producer_serve(rd_kafka_broker_t *rkb,
                             !rd_kafka_txn_toppar_may_send_msg(rktp))) {
                 /* Partition not registered in transaction yet */
                 max_requests = 0;
+        } else if (unlikely(throttled)) {
+                /* Throttled by the broker: the messages are held in the
+                 * partition queue until the throttle ends.
+                 * Return before the "broker not up" check below, so keep
+                 * requesting the connection here if there are messages and it
+                 * is down, to have it ready when the throttle ends. */
+                max_requests = 0;
+                if (rkb->rkb_state != RD_KAFKA_BROKER_STATE_UP &&
+                    (rktp->rktp_msgq.rkmq_msg_cnt > 0 ||
+                     rktp->rktp_xmit_msgq.rkmq_msg_cnt > 0))
+                        rkb->rkb_persistconn.internal++;
         } else if (max_requests > 0) {
                 /* Move messages from locked partition produce queue
                  * to broker-local xmit queue. */
@@ -4788,12 +4972,22 @@ static int rd_kafka_broker_produce_toppars(rd_kafka_broker_t *rkb,
         rd_ts_t ret_next_wakeup = *next_wakeup;
         rd_kafka_pid_t pid      = RD_KAFKA_PID_INITIALIZER;
         rd_bool_t may_send      = rd_true;
+        rd_bool_t throttled     = rd_false;
         rd_bool_t flushing      = rd_false;
+        rd_ts_t throttle_until;
 
         /* Round-robin serve each toppar. */
         rktp = rkb->rkb_active_toppar_next;
         if (unlikely(!rktp))
                 return 0;
+
+        /* KIP-219: while the broker has throttled this connection no
+         * ProduceRequests are created, wake up when the throttle ends. */
+        throttle_until = rd_kafka_broker_throttle_until(rkb);
+        if (unlikely(throttle_until > now)) {
+                throttled = rd_true;
+                rd_kafka_set_next_wakeup(&ret_next_wakeup, throttle_until);
+        }
 
         if (rd_kafka_is_idempotent(rkb->rkb_rk)) {
                 /* Idempotent producer: get a copy of the current pid. */
@@ -4822,7 +5016,7 @@ static int rd_kafka_broker_produce_toppars(rd_kafka_broker_t *rkb,
                 /* Try producing toppar */
                 cnt += rd_kafka_toppar_producer_serve(
                     rkb, rktp, pid, now, &this_next_wakeup, do_timeout_scan,
-                    may_send, flushing);
+                    may_send, throttled, flushing);
 
                 rd_kafka_set_next_wakeup(&ret_next_wakeup, this_next_wakeup);
 
@@ -5919,7 +6113,8 @@ void rd_kafka_broker_set_nodename(rd_kafka_broker_t *rkb,
                 rkb->rkb_nodename_epoch++;
                 /* The throttle time was set by the previous host,
                  * the new one has not throttled this client.
-                 * Reset with the lock held, see rd_kafka_broker_throttle(). */
+                 * Reset with the lock held, see
+                 * rd_kafka_broker_throttle_apply(). */
                 rd_atomic64_set(&rkb->rkb_ts_throttle_until, 0);
                 changed = rd_true;
         }
@@ -7046,69 +7241,6 @@ void rd_kafka_brokers_decommission_non_logical(rd_kafka_t *rk,
 }
 
 /**
- * @brief The broker throttled this client for \p throttle_time_ms, as reported
- *        in the response to a request of type \p ApiKey and version
- *        \p ApiVersion (KIP-219): record the time until which requests are
- *        to be held back.
- *
- *        Ignored if the throttle time is not positive or the version is not
- *        to be honored, see rd_kafka_ApiVersion_honors_throttle().
- *        The time only moves forward, a shorter throttle time does not
- *        shorten the one in effect.
- *
- *        Also ignored if the nodename of the broker has changed since the
- *        response was received: the host that throttled this client is not
- *        the one of the broker any more.
- *
- * @remark Counted from when the response is handled, not received: the
- *         client may hold back slightly longer than the broker, never shorter.
- *
- * @locality any thread
- * @locks rd_kafka_broker_lock() is acquired
- */
-void rd_kafka_broker_throttle(rd_kafka_broker_t *rkb,
-                              int16_t ApiKey,
-                              int16_t ApiVersion,
-                              int connect_epoch,
-                              int throttle_time_ms) {
-        rd_ts_t until;
-        rd_bool_t stale;
-
-        if (throttle_time_ms <= 0 ||
-            !rd_kafka_ApiVersion_honors_throttle(ApiKey, ApiVersion))
-                return;
-
-        until = rd_clock() + (rd_ts_t)throttle_time_ms * 1000;
-
-        /* The deadline is written with the broker lock held, here and when
-         * the nodename changes. A throttle time from the previous host is
-         * thus either recorded before the nodename change, and cleared by its
-         * reset, or ignored. Both the main thread and the broker thread can
-         * handle responses, the lock also serializes them so that a shorter
-         * throttle time never overwrites a longer one. The readers don't take
-         * the lock. */
-        rd_kafka_broker_lock(rkb);
-        stale = connect_epoch != rkb->rkb_nodename_epoch;
-        if (!stale &&
-            (rd_ts_t)rd_atomic64_get(&rkb->rkb_ts_throttle_until) < until)
-                rd_atomic64_set(&rkb->rkb_ts_throttle_until, until);
-        rd_kafka_broker_unlock(rkb);
-
-        if (stale) {
-                rd_rkb_dbg(rkb, BROKER, "THROTTLE",
-                           "Ignoring the throttle time of %dms by "
-                           "%sResponse v%hd: received from the previous host",
-                           throttle_time_ms, rd_kafka_ApiKey2str(ApiKey),
-                           ApiVersion);
-                return;
-        }
-
-        rd_rkb_dbg(rkb, BROKER, "THROTTLE",
-                   "Throttled for %dms by %sResponse v%hd", throttle_time_ms,
-                   rd_kafka_ApiKey2str(ApiKey), ApiVersion);
-}
-
-/**
  * @brief Unittest for reconnect.backoff.ms
  */
 static int rd_ut_reconnect_backoff(void) {
@@ -7302,8 +7434,48 @@ static int rd_ut_nodename_to_hostname(void) {
 }
 
 /**
- * @brief The throttle deadline set by rd_kafka_broker_throttle():
- *        what it ignores and that it only moves forward.
+ * @brief Waits until the broker thread of \p rkb has served the ops that were
+ *        enqueued before, the throttle ops (that it serves first) included.
+ */
+static void rd_ut_throttle_sync(rd_kafka_broker_t *rkb) {
+        rd_kafka_op_t *rko = rd_kafka_op_new(RD_KAFKA_OP_NODE_UPDATE);
+
+        /* The same nodename: it changes nothing. */
+        rd_kafka_broker_lock(rkb);
+        rd_strlcpy(rko->rko_u.node.nodename, rkb->rkb_nodename,
+                   sizeof(rko->rko_u.node.nodename));
+        rd_kafka_broker_unlock(rkb);
+        rd_kafka_op_err_destroy(rd_kafka_op_req(rkb->rkb_ops, rko, -1));
+}
+
+
+/**
+ * @brief Handle the throttle time \p throttle_time_ms of a response of type
+ *        \p ApiKey and version \p ApiVersion, received on the connection
+ *        with nodename epoch \p nodename_epoch, as the response parsers do.
+ *
+ *        The test is not the broker thread: the broker thread applies it
+ *        later, see rd_ut_throttle_sync().
+ */
+static void rd_ut_throttle(rd_kafka_broker_t *rkb,
+                           int16_t ApiKey,
+                           int16_t ApiVersion,
+                           int nodename_epoch,
+                           int throttle_time_ms) {
+        rd_kafka_buf_t *rkbuf = rd_kafka_buf_new_request(rkb, ApiKey, 1, 0);
+
+        rkbuf->rkbuf_reqhdr.ApiVersion = ApiVersion;
+        rkbuf->rkbuf_nodename_epoch    = nodename_epoch;
+        rd_kafka_op_throttle_time(rkb, rkb->rkb_rk->rk_rep, rkbuf,
+                                  throttle_time_ms);
+        rd_kafka_buf_destroy(rkbuf);
+}
+
+
+/**
+ * @brief The throttle deadline set by the throttle time of a response, see
+ *        rd_kafka_op_throttle_time(): what it ignores and that it only moves
+ *        forward.
  */
 static int rd_ut_broker_throttle(void) {
         rd_kafka_conf_t *conf;
@@ -7328,19 +7500,22 @@ static int rd_ut_broker_throttle(void) {
                      "a new broker has not been throttled");
 
         /* Not a throttle time, or a throttle time that is not honored. */
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_Produce, 6, epoch, 0);
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_Produce, 6, epoch, -10);
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_Produce, 5, epoch, 1000);
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_Metadata, 5, epoch, 1000);
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_DescribeAcls, 0, epoch, 1000);
+        rd_ut_throttle(rkb, RD_KAFKAP_Produce, 6, epoch, 0);
+        rd_ut_throttle(rkb, RD_KAFKAP_Produce, 6, epoch, -10);
+        rd_ut_throttle(rkb, RD_KAFKAP_Produce, 5, epoch, 1000);
+        rd_ut_throttle(rkb, RD_KAFKAP_Metadata, 5, epoch, 1000);
+        rd_ut_throttle(rkb, RD_KAFKAP_DescribeAcls, 0, epoch, 1000);
+        rd_ut_throttle_sync(rkb);
         RD_UT_ASSERT(rd_kafka_broker_throttle_until(rkb) == 0,
                      "expected no throttle, got %" PRId64,
                      rd_kafka_broker_throttle_until(rkb));
 
-        /* The deadline is the time of the call plus the throttle time. */
+        /* The deadline is the time of the call plus the throttle time, even
+         * if the broker thread applies it later. */
         before = rd_clock();
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_Produce, 6, epoch, 1000);
+        rd_ut_throttle(rkb, RD_KAFKAP_Produce, 6, epoch, 1000);
         after = rd_clock();
+        rd_ut_throttle_sync(rkb);
         until = rd_kafka_broker_throttle_until(rkb);
         RD_UT_ASSERT_RANGE(until, before + 1000 * 1000, after + 1000 * 1000,
                            "%" PRId64);
@@ -7348,8 +7523,9 @@ static int rd_ut_broker_throttle(void) {
         /* A shorter throttle time, from any request type, does not shorten
          * the throttle time in effect. */
         prev = until;
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_Metadata, 6, epoch, 10);
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_Fetch, 8, epoch, 500);
+        rd_ut_throttle(rkb, RD_KAFKAP_Metadata, 6, epoch, 10);
+        rd_ut_throttle(rkb, RD_KAFKAP_Fetch, 8, epoch, 500);
+        rd_ut_throttle_sync(rkb);
         RD_UT_ASSERT(rd_kafka_broker_throttle_until(rkb) == prev,
                      "a shorter throttle time must not move the deadline: "
                      "was %" PRId64 ", now %" PRId64,
@@ -7358,7 +7534,8 @@ static int rd_ut_broker_throttle(void) {
         /* A longer one extends it, from any request type, including those
          * that are honored at every version. */
         before = rd_clock();
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_ElectLeaders, 0, epoch, 20000);
+        rd_ut_throttle(rkb, RD_KAFKAP_ElectLeaders, 0, epoch, 20000);
+        rd_ut_throttle_sync(rkb);
         until = rd_kafka_broker_throttle_until(rkb);
         RD_UT_ASSERT(until >= before + 20000 * 1000,
                      "expected a deadline of at least %" PRId64
@@ -7392,7 +7569,8 @@ static int rd_ut_nodename_epoch(rd_kafka_broker_t *rkb) {
  *        this client. The same nodename does not.
  *
  *        The throttle time of a response received before the nodename changed,
- *        from the previous host, is ignored.
+ *        from the previous host, is ignored, also when its op is served before
+ *        the op that changes the nodename.
  */
 static int rd_ut_throttle_nodename_update(void) {
         rd_kafka_conf_t *conf;
@@ -7403,6 +7581,7 @@ static int rd_ut_throttle_nodename_update(void) {
         char nodename[RD_KAFKA_NODENAME_SIZE];
         rd_ts_t until;
         int epoch, prev_epoch;
+        int i;
 
         conf = rd_kafka_conf_new();
         rk   = rd_kafka_new(RD_KAFKA_PRODUCER, conf, errstr, sizeof(errstr));
@@ -7416,7 +7595,8 @@ static int rd_ut_throttle_nodename_update(void) {
         epoch = rkb->rkb_nodename_epoch;
         rd_kafka_broker_unlock(rkb);
 
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_Produce, 10, epoch, 60000);
+        rd_ut_throttle(rkb, RD_KAFKAP_Produce, 10, epoch, 60000);
+        rd_ut_throttle_sync(rkb);
         until = rd_kafka_broker_throttle_until(rkb);
         RD_UT_ASSERT(until > rd_clock(), "expected a throttle time");
 
@@ -7442,14 +7622,16 @@ static int rd_ut_throttle_nodename_update(void) {
         prev_epoch = epoch;
         epoch      = rd_ut_nodename_epoch(rkb);
         RD_UT_ASSERT(epoch != prev_epoch, "expected a new nodename epoch");
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_Produce, 10, prev_epoch, 60000);
+        rd_ut_throttle(rkb, RD_KAFKAP_Produce, 10, prev_epoch, 60000);
+        rd_ut_throttle_sync(rkb);
         RD_UT_ASSERT(rd_kafka_broker_throttle_until(rkb) == 0,
                      "a throttle time from the previous host must be ignored, "
                      "got %" PRId64,
                      rd_kafka_broker_throttle_until(rkb));
 
         /* One from the current host does. */
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_Produce, 10, epoch, 60000);
+        rd_ut_throttle(rkb, RD_KAFKAP_Produce, 10, epoch, 60000);
+        rd_ut_throttle_sync(rkb);
         RD_UT_ASSERT(rd_kafka_broker_throttle_until(rkb) > rd_clock(),
                      "expected a throttle time from the current host");
 
@@ -7462,11 +7644,257 @@ static int rd_ut_throttle_nodename_update(void) {
         RD_UT_ASSERT(rd_kafka_broker_throttle_until(rkb) == 0,
                      "a new nodename must reset the deadline, got %" PRId64,
                      rd_kafka_broker_throttle_until(rkb));
-        rd_kafka_broker_throttle(rkb, RD_KAFKAP_Produce, 10, prev_epoch, 60000);
+        rd_ut_throttle(rkb, RD_KAFKAP_Produce, 10, prev_epoch, 60000);
+        rd_ut_throttle_sync(rkb);
         RD_UT_ASSERT(rd_kafka_broker_throttle_until(rkb) == 0,
                      "a throttle time from the previous host must be ignored, "
                      "got %" PRId64,
                      rd_kafka_broker_throttle_until(rkb));
+
+        /* The op of a throttle time received before the nodename changed is
+         * served before the one that changes it, or after: the throttle time
+         * is applied and then reset, or ignored. Not left in effect. */
+        for (i = 0; i < 20; i++) {
+                epoch = rd_ut_nodename_epoch(rkb);
+                rd_ut_throttle(rkb, RD_KAFKAP_Produce, 10, epoch, 60000);
+                rko = rd_kafka_op_new(RD_KAFKA_OP_NODE_UPDATE);
+                rd_snprintf(rko->rko_u.node.nodename,
+                            sizeof(rko->rko_u.node.nodename), "ut-host-%d:9092",
+                            i);
+                rd_kafka_op_err_destroy(rd_kafka_op_req(rkb->rkb_ops, rko, -1));
+                rd_ut_throttle_sync(rkb);
+                RD_UT_ASSERT(rd_ut_nodename_epoch(rkb) != epoch,
+                             "expected a new nodename epoch");
+                RD_UT_ASSERT(rd_kafka_broker_throttle_until(rkb) == 0,
+                             "the throttle time of the previous host must not "
+                             "be in effect, got %" PRId64,
+                             rd_kafka_broker_throttle_until(rkb));
+        }
+
+        rd_kafka_broker_destroy(rkb);
+        rd_kafka_destroy(rk);
+
+        RD_UT_PASS();
+}
+
+
+/**
+ * @brief The extension of the time the broker mutes the connection by a
+ *        throttle: what is after both the end of the throttle in effect
+ *        and the time it is applied at.
+ *
+ * @sa rd_kafka_throttle_credit()
+ */
+static int rd_ut_throttle_credit(void) {
+        static const struct {
+                const char *what;
+                rd_ts_t prev_until;
+                rd_ts_t now;
+                rd_ts_t until;
+                rd_ts_t exp;
+        } tests[] = {
+            {"no throttle in effect", 0, 100, 110, 10},
+            {"the previous one has ended", 100, 105, 115, 10},
+            {"the previous one ends now", 105, 105, 115, 10},
+            {"overlapping, extends it", 110, 105, 115, 5},
+            {"overlapping, same end", 110, 105, 110, 0},
+            {"overlapping, shorter", 110, 105, 108, 0},
+            {"already in the past", 0, 105, 104, 0},
+        };
+        size_t i;
+
+        for (i = 0; i < RD_ARRAYSIZE(tests); i++) {
+                rd_ts_t credit = rd_kafka_throttle_credit(
+                    tests[i].prev_until, tests[i].now, tests[i].until);
+
+                RD_UT_ASSERT(credit == tests[i].exp,
+                             "%s: expected a credit of %" PRId64
+                             ", got %" PRId64,
+                             tests[i].what, tests[i].exp, credit);
+        }
+
+        RD_UT_PASS();
+}
+
+
+/**
+ * @brief The time the timeout of a request is calculated from: the end of
+ *        the throttle if it is in the future, but not for the requests that
+ *        set up the connection.
+ *
+ * @sa rd_kafka_throttle_timeout_start()
+ */
+static int rd_ut_throttle_timeout_start(void) {
+        static const int16_t extended[] = {
+            RD_KAFKAP_Produce,     RD_KAFKAP_Fetch,
+            RD_KAFKAP_Metadata,    RD_KAFKAP_FindCoordinator,
+            RD_KAFKAP_ListOffsets, RD_KAFKAP_InitProducerId,
+            RD_KAFKAP_JoinGroup,   RD_KAFKAP_DescribeAcls,
+        };
+        static const int16_t excluded[] = {
+            RD_KAFKAP_ApiVersion,
+            RD_KAFKAP_SaslHandshake,
+            RD_KAFKAP_SaslAuthenticate,
+        };
+        const rd_ts_t now   = 1000;
+        const rd_ts_t until = 5000;
+        size_t i;
+
+        for (i = 0; i < RD_ARRAYSIZE(extended); i++) {
+                int16_t ApiKey   = extended[i];
+                const char *name = rd_kafka_ApiKey2str(ApiKey);
+                rd_ts_t start;
+
+                RD_UT_ASSERT(rd_kafka_ApiKey_throttle_extends_timeout(ApiKey),
+                             "%sRequest: expected the timeout to be extended",
+                             name);
+
+                start = rd_kafka_throttle_timeout_start(until, ApiKey, now);
+                RD_UT_ASSERT(start == until,
+                             "%sRequest, throttled: expected %" PRId64
+                             ", got %" PRId64,
+                             name, until, start);
+
+                /* Not throttled, or the throttle has ended. */
+                start = rd_kafka_throttle_timeout_start(0, ApiKey, now);
+                RD_UT_ASSERT(start == now,
+                             "%sRequest, not throttled: expected %" PRId64
+                             ", got %" PRId64,
+                             name, now, start);
+                start = rd_kafka_throttle_timeout_start(now, ApiKey, now);
+                RD_UT_ASSERT(start == now,
+                             "%sRequest, throttle ending now: expected "
+                             "%" PRId64 ", got %" PRId64,
+                             name, now, start);
+                start = rd_kafka_throttle_timeout_start(now - 1, ApiKey, now);
+                RD_UT_ASSERT(start == now,
+                             "%sRequest, throttle ended: expected %" PRId64
+                             ", got %" PRId64,
+                             name, now, start);
+        }
+
+        for (i = 0; i < RD_ARRAYSIZE(excluded); i++) {
+                int16_t ApiKey   = excluded[i];
+                const char *name = rd_kafka_ApiKey2str(ApiKey);
+                rd_ts_t start;
+
+                RD_UT_ASSERT(!rd_kafka_ApiKey_throttle_extends_timeout(ApiKey),
+                             "%sRequest: expected the timeout not to be "
+                             "extended",
+                             name);
+
+                start = rd_kafka_throttle_timeout_start(until, ApiKey, now);
+                RD_UT_ASSERT(start == now,
+                             "%sRequest, throttled: expected %" PRId64
+                             ", got %" PRId64,
+                             name, now, start);
+        }
+
+        RD_UT_PASS();
+}
+
+
+/**
+ * @brief The credit of a throttle is added to the timeout of the queued
+ *        requests: the credits of throttles that don't overlap add up, an
+ *        absolute timeout still limits it, and the requests that set up the
+ *        connection are not extended.
+ *
+ * @sa rd_kafka_broker_bufq_throttle_credit()
+ */
+static int rd_ut_throttle_credit_bufq(void) {
+        /* All times are in seconds from the start of the test, with a
+         * socket.timeout.ms of 60 seconds. */
+        static const struct {
+                const char *what;
+                int16_t ApiKey;
+                int abs_timeout_s; /**< 0: relative socket.timeout.ms */
+                rd_bool_t force;
+                int exp1_s; /**< Timeout after a credit of 10 seconds */
+                int exp2_s; /**< and after another one of 10 seconds */
+        } cases[] = {
+            /* 60 seconds from the start, plus the credits */
+            {"relative", RD_KAFKAP_Metadata, 0, rd_false, 70, 80},
+            {"absolute, further than socket.timeout.ms", RD_KAFKAP_Metadata,
+             120, rd_false, 70, 80},
+            {"a ProduceRequest", RD_KAFKAP_Produce, 120, rd_false, 70, 80},
+            /* Limited by the absolute timeout */
+            {"absolute, reached by the credit", RD_KAFKAP_Metadata, 65,
+             rd_false, 65, 65},
+            {"absolute, forced", RD_KAFKAP_Metadata, 30, rd_true, 30, 30},
+            /* Requests that set up the connection */
+            {"ApiVersion", RD_KAFKAP_ApiVersion, 0, rd_false, 60, 60},
+            {"SaslHandshake", RD_KAFKAP_SaslHandshake, 0, rd_false, 60, 60},
+            {"SaslAuthenticate", RD_KAFKAP_SaslAuthenticate, 0, rd_false, 60,
+             60},
+        };
+        static const struct {
+                const char *what;
+                int credit_s;
+                rd_bool_t second_exp; /**< Expect cases[].exp2_s */
+        } steps[] = {
+            {"a credit", 10, rd_false},
+            {"another credit", 10, rd_true},
+            {"no credit", 0, rd_true},
+        };
+        const rd_ts_t sec = 1000 * 1000;
+        rd_kafka_conf_t *conf;
+        rd_kafka_t *rk;
+        rd_kafka_broker_t *rkb;
+        rd_kafka_bufq_t rkbq;
+        rd_kafka_buf_t *bufs[RD_ARRAYSIZE(cases)];
+        rd_ts_t now;
+        char errstr[256];
+        size_t i, s;
+
+        conf = rd_kafka_conf_new();
+        RD_UT_ASSERT(rd_kafka_conf_set(conf, "socket.timeout.ms", "60000",
+                                       errstr,
+                                       sizeof(errstr)) == RD_KAFKA_CONF_OK,
+                     "%s", errstr);
+        rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf, errstr, sizeof(errstr));
+        RD_UT_ASSERT(rk, "failed to create client: %s", errstr);
+
+        /* A logical broker has no connection to establish. */
+        rkb = rd_kafka_broker_add_logical(rk, "ut_throttle");
+
+        /* A queue of our own, the broker thread does not scan it. */
+        rd_kafka_bufq_init(&rkbq);
+
+        now = rd_clock();
+        for (i = 0; i < RD_ARRAYSIZE(cases); i++) {
+                bufs[i] = rd_kafka_buf_new_request(rkb, cases[i].ApiKey, 1, 0);
+                if (cases[i].abs_timeout_s)
+                        rd_kafka_buf_set_abs_timeout0(
+                            bufs[i], cases[i].abs_timeout_s * 1000, now,
+                            cases[i].force);
+                /* As when it is enqueued. */
+                rd_kafka_buf_calc_timeout(rk, bufs[i], now);
+                rd_kafka_bufq_enq(&rkbq, bufs[i]);
+        }
+
+        for (s = 0; s < RD_ARRAYSIZE(steps); s++) {
+                rd_kafka_broker_bufq_throttle_credit(&rkbq,
+                                                     steps[s].credit_s * sec);
+
+                for (i = 0; i < RD_ARRAYSIZE(cases); i++) {
+                        rd_ts_t exp =
+                            now + (steps[s].second_exp ? cases[i].exp2_s
+                                                       : cases[i].exp1_s) *
+                                      sec;
+                        RD_UT_ASSERT(
+                            bufs[i]->rkbuf_ts_timeout == exp,
+                            "%s request, after %s: expected a "
+                            "timeout at %" PRId64 "ms, got %" PRId64 "ms",
+                            cases[i].what, steps[s].what, (exp - now) / 1000,
+                            (bufs[i]->rkbuf_ts_timeout - now) / 1000);
+                }
+        }
+
+        for (i = 0; i < RD_ARRAYSIZE(cases); i++) {
+                rd_kafka_bufq_deq(&rkbq, bufs[i]);
+                rd_kafka_buf_destroy(bufs[i]);
+        }
 
         rd_kafka_broker_destroy(rkb);
         rd_kafka_destroy(rk);
@@ -7744,6 +8172,9 @@ int unittest_broker(void) {
         fails += rd_ut_nodename_to_hostname();
         fails += rd_ut_broker_throttle();
         fails += rd_ut_throttle_nodename_update();
+        fails += rd_ut_throttle_credit();
+        fails += rd_ut_throttle_timeout_start();
+        fails += rd_ut_throttle_credit_bufq();
 
         return fails;
 }

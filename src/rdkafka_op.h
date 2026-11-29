@@ -90,8 +90,10 @@ typedef enum {
                                    * Produce message delivery report */
         RD_KAFKA_OP_STATS,        /* Kafka thread -> Application */
 
-        RD_KAFKA_OP_OFFSET_COMMIT, /* any -> toppar's Broker thread */
-        RD_KAFKA_OP_NODE_UPDATE,   /* any -> Broker thread: node update */
+        RD_KAFKA_OP_OFFSET_COMMIT,   /* any -> toppar's Broker thread */
+        RD_KAFKA_OP_NODE_UPDATE,     /* any -> Broker thread: node update */
+        RD_KAFKA_OP_THROTTLE_UPDATE, /* any -> Broker thread: KIP-219
+                                      * throttle time */
 
         RD_KAFKA_OP_XMIT_BUF, /* transmit buffer: any -> broker thread */
         RD_KAFKA_OP_RECV_BUF, /* received response buffer: broker thr -> any */
@@ -448,6 +450,19 @@ struct rd_kafka_op_s {
                 struct {
                         char nodename[RD_KAFKA_NODENAME_SIZE];
                 } node;
+
+                struct {
+                        int16_t ApiKey;     /**< Type of the request and */
+                        int16_t ApiVersion; /**< version of the response
+                                             *   with the throttle time */
+                        int nodename_epoch; /**< Nodename epoch of the
+                                             *   connection it was received
+                                             *   on, see
+                                             *   rd_kafka_buf_t.
+                                             *   rkbuf_nodename_epoch */
+                        int throttle_time_ms;
+                        rd_ts_t ts; /**< Time it was reported at */
+                } throttle_update;
 
                 struct {
                         rd_kafka_fetch_pos_t pos;

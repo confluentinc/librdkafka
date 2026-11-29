@@ -81,8 +81,7 @@ static struct {
         int produce_throttle_broker; /**< and the id of its broker */
         /** The InitProducerIdResponses that throttled the client */
         int init_pid_throttle_cnt;
-        int init_pid_throttle_ms;     /**< the last throttle time */
-        int init_pid_throttle_broker; /**< and the id of its broker */
+        int init_pid_throttle_ms; /**< the last throttle time */
         /** The InitProducerIdRequests that timed out */
         int init_pid_tmout_cnt;
         int init_pid_tmout_ms;     /**< after how long, the last one */
@@ -118,6 +117,31 @@ static int broker_id_before(const char *buf, const char *msg) {
         return slash ? atoi(slash + 1) : -1;
 }
 
+/**
+ * @returns where \p buf reports the throttle time of a response, and its
+ *          value in \p *msp, or NULL if it does not.
+ *
+ *          The broker thread logs that it applied the throttle time, or that
+ *          it ignored it as it came from the previous host: which of the two
+ *          happens to a response that is received just before the nodename of
+ *          the broker changes depends on which thread is first.
+ */
+static const char *throttle_report(const char *buf, int *msp) {
+        const char *applied = "Throttled for ";
+        const char *ignored = "Ignoring the throttle time of ";
+        const char *p;
+
+        if ((p = strstr(buf, applied))) {
+                *msp = atoi(p + strlen(applied));
+                return p;
+        }
+        if ((p = strstr(buf, ignored))) {
+                *msp = atoi(p + strlen(ignored));
+                return p;
+        }
+        return NULL;
+}
+
 static void events_log_cb(const rd_kafka_t *rk,
                           int level,
                           const char *fac,
@@ -127,6 +151,7 @@ static void events_log_cb(const rd_kafka_t *rk,
         const char *tmout     = "Timed out InitProducerIdRequest";
         const char *after     = "(after ";
         const char *p, *q;
+        int ms;
 
         mtx_lock(&events_lock);
         if (!strcmp(fac, "REQTMOUT")) {
@@ -139,11 +164,11 @@ static void events_log_cb(const rd_kafka_t *rk,
                         events.init_pid_tmout_ms =
                             q ? atoi(q + strlen(after)) : -1;
                 }
-        } else if (!strcmp(fac, "THROTTLE") && (p = strstr(buf, throttled)) &&
+        } else if (!strcmp(fac, "THROTTLE") &&
+                   (p = throttle_report(buf, &ms)) &&
                    strstr(p, "by InitProducerIdResponse")) {
                 events.init_pid_throttle_cnt++;
-                events.init_pid_throttle_broker = broker_id_before(buf, p);
-                events.init_pid_throttle_ms     = atoi(p + strlen(throttled));
+                events.init_pid_throttle_ms = ms;
         } else if (!strcmp(fac, "THROTTLE") && (p = strstr(buf, throttled)) &&
                    strstr(p, "by ProduceResponse")) {
                 events.produce_throttle_cnt++;
@@ -1319,7 +1344,7 @@ static void do_test_txn_coord_change(void) {
         const char *txnid           = "0193_txn_coord_change";
         int32_t coord_id;
         size_t cnt;
-        int thr_cnt, thr_ms, thr_broker;
+        int thr_cnt, thr_ms;
         int tmo_cnt, tmo_ms, tmo_broker;
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -1372,19 +1397,23 @@ static void do_test_txn_coord_change(void) {
         mtx_lock(&events_lock);
         thr_cnt    = events.init_pid_throttle_cnt;
         thr_ms     = events.init_pid_throttle_ms;
-        thr_broker = events.init_pid_throttle_broker;
         tmo_cnt    = events.init_pid_tmout_cnt;
         tmo_ms     = events.init_pid_tmout_ms;
         tmo_broker = events.init_pid_tmout_broker;
         mtx_unlock(&events_lock);
 
         /* The first coordinator did throttle the producer, else the test
-         * would pass whether the throttle is dropped or not. */
-        TEST_ASSERT(thr_cnt == 1 && thr_broker == 1 && thr_ms == throttle_ms,
-                    "Expected the first coordinator (broker 1) to throttle "
-                    "the producer once for %dms in its InitProducerIdResponse, "
-                    "got %d throttle(s), the last by broker %d for %dms",
-                    throttle_ms, thr_cnt, thr_broker, thr_ms);
+         * would pass whether the throttle is dropped or not. The throttle
+         * time of its response was applied and then reset when the
+         * coordinator changed, or ignored as it is from the previous
+         * coordinator, whichever happened first. Only the first coordinator
+         * throttles, the broker is not told from the name of the
+         * transaction coordinator in the log: it has changed by then. */
+        TEST_ASSERT(thr_cnt == 1 && thr_ms == throttle_ms,
+                    "Expected the first coordinator to throttle the producer "
+                    "once for %dms in its InitProducerIdResponse, got %d "
+                    "throttle(s), the last for %dms",
+                    throttle_ms, thr_cnt, thr_ms);
 
         /* The new coordinator answers after the request timeout: the
          * request times out, the throttle of the previous coordinator

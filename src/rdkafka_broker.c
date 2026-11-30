@@ -1081,38 +1081,15 @@ restart:
 
 
 /**
- * @returns rd_true if the timeout of a request of type \p ApiKey is extended
- *          while the broker throttles the connection (KIP-219).
- */
-static RD_INLINE rd_bool_t
-rd_kafka_ApiKey_throttle_extends_timeout(int16_t ApiKey) {
-        switch (ApiKey) {
-        case RD_KAFKAP_ApiVersion:
-        case RD_KAFKAP_SaslHandshake:
-        case RD_KAFKAP_SaslAuthenticate:
-                return rd_false;
-        default:
-                return rd_true;
-        }
-}
-
-
-/**
- * @returns the time from which the timeout of a request of type \p ApiKey,
- *          enqueued at \p now, is calculated (KIP-219).
- *
+ * @returns the time from which the timeout of a request enqueued at \p now is
+ *          calculated (KIP-219).
  *          A throttling broker mutes the connection, it reads no request from
  *          it until the throttle ends. The time a request spends behind the
  *          mute must not count against its timeout.
  */
 static RD_INLINE rd_ts_t rd_kafka_throttle_timeout_start(rd_ts_t throttle_until,
-                                                         int16_t ApiKey,
                                                          rd_ts_t now) {
-        if (throttle_until > now &&
-            rd_kafka_ApiKey_throttle_extends_timeout(ApiKey))
-                return throttle_until;
-
-        return now;
+        return throttle_until > now ? throttle_until : now;
 }
 
 
@@ -1142,8 +1119,7 @@ static RD_INLINE rd_ts_t rd_kafka_throttle_credit(rd_ts_t prev_until,
  *        The timeout of the requests is thus paused for the throttle, and the
  *        credits of throttles that don't overlap add up. The timeout of a
  *        request with an absolute timeout, like the ProduceRequest, is still
- *        limited by it. Requests that set up the connection are not extended,
- *        see rd_kafka_ApiKey_throttle_extends_timeout().
+ *        limited by it.
  *
  * @locality broker thread
  */
@@ -1152,10 +1128,6 @@ static void rd_kafka_broker_bufq_throttle_credit(rd_kafka_bufq_t *rkbq,
         rd_kafka_buf_t *rkbuf;
 
         TAILQ_FOREACH(rkbuf, &rkbq->rkbq_bufs, rkbuf_link) {
-                if (!rd_kafka_ApiKey_throttle_extends_timeout(
-                        rkbuf->rkbuf_reqhdr.ApiKey))
-                        continue;
-
                 rkbuf->rkbuf_ts_timeout += credit;
 
                 if (rkbuf->rkbuf_abs_timeout &&
@@ -1416,7 +1388,7 @@ static void rd_kafka_broker_buf_enq0(rd_kafka_broker_t *rkb,
         rd_kafka_buf_calc_timeout(
             rkb->rkb_rk, rkbuf,
             rd_kafka_throttle_timeout_start(rd_kafka_broker_throttle_until(rkb),
-                                            rkbuf->rkbuf_reqhdr.ApiKey, now));
+                                            now));
 
         if (likely(rkbuf->rkbuf_prio == RD_KAFKA_PRIO_NORMAL)) {
                 /* Insert request at tail of queue */
@@ -7725,69 +7697,27 @@ static int rd_ut_throttle_credit(void) {
  * @sa rd_kafka_throttle_timeout_start()
  */
 static int rd_ut_throttle_timeout_start(void) {
-        static const int16_t extended[] = {
-            RD_KAFKAP_Produce,     RD_KAFKAP_Fetch,
-            RD_KAFKAP_Metadata,    RD_KAFKAP_FindCoordinator,
-            RD_KAFKAP_ListOffsets, RD_KAFKAP_InitProducerId,
-            RD_KAFKAP_JoinGroup,   RD_KAFKAP_DescribeAcls,
+        static const struct {
+                const char *what;
+                rd_ts_t throttle_until;
+                rd_ts_t exp;
+        } tests[] = {
+            {"throttled", 5000, 5000},
+            {"throttle ends just after", 1001, 1001},
+            {"not throttled", 0, 1000},
+            {"throttle ends now", 1000, 1000},
+            {"throttle has ended", 999, 1000},
         };
-        static const int16_t excluded[] = {
-            RD_KAFKAP_ApiVersion,
-            RD_KAFKAP_SaslHandshake,
-            RD_KAFKAP_SaslAuthenticate,
-        };
-        const rd_ts_t now   = 1000;
-        const rd_ts_t until = 5000;
+        const rd_ts_t now = 1000;
         size_t i;
 
-        for (i = 0; i < RD_ARRAYSIZE(extended); i++) {
-                int16_t ApiKey   = extended[i];
-                const char *name = rd_kafka_ApiKey2str(ApiKey);
-                rd_ts_t start;
+        for (i = 0; i < RD_ARRAYSIZE(tests); i++) {
+                rd_ts_t start = rd_kafka_throttle_timeout_start(
+                    tests[i].throttle_until, now);
 
-                RD_UT_ASSERT(rd_kafka_ApiKey_throttle_extends_timeout(ApiKey),
-                             "%sRequest: expected the timeout to be extended",
-                             name);
-
-                start = rd_kafka_throttle_timeout_start(until, ApiKey, now);
-                RD_UT_ASSERT(start == until,
-                             "%sRequest, throttled: expected %" PRId64
-                             ", got %" PRId64,
-                             name, until, start);
-
-                /* Not throttled, or the throttle has ended. */
-                start = rd_kafka_throttle_timeout_start(0, ApiKey, now);
-                RD_UT_ASSERT(start == now,
-                             "%sRequest, not throttled: expected %" PRId64
-                             ", got %" PRId64,
-                             name, now, start);
-                start = rd_kafka_throttle_timeout_start(now, ApiKey, now);
-                RD_UT_ASSERT(start == now,
-                             "%sRequest, throttle ending now: expected "
-                             "%" PRId64 ", got %" PRId64,
-                             name, now, start);
-                start = rd_kafka_throttle_timeout_start(now - 1, ApiKey, now);
-                RD_UT_ASSERT(start == now,
-                             "%sRequest, throttle ended: expected %" PRId64
-                             ", got %" PRId64,
-                             name, now, start);
-        }
-
-        for (i = 0; i < RD_ARRAYSIZE(excluded); i++) {
-                int16_t ApiKey   = excluded[i];
-                const char *name = rd_kafka_ApiKey2str(ApiKey);
-                rd_ts_t start;
-
-                RD_UT_ASSERT(!rd_kafka_ApiKey_throttle_extends_timeout(ApiKey),
-                             "%sRequest: expected the timeout not to be "
-                             "extended",
-                             name);
-
-                start = rd_kafka_throttle_timeout_start(until, ApiKey, now);
-                RD_UT_ASSERT(start == now,
-                             "%sRequest, throttled: expected %" PRId64
-                             ", got %" PRId64,
-                             name, now, start);
+                RD_UT_ASSERT(start == tests[i].exp,
+                             "%s: expected %" PRId64 ", got %" PRId64,
+                             tests[i].what, tests[i].exp, start);
         }
 
         RD_UT_PASS();
@@ -7797,8 +7727,7 @@ static int rd_ut_throttle_timeout_start(void) {
 /**
  * @brief The credit of a throttle is added to the timeout of the queued
  *        requests: the credits of throttles that don't overlap add up, an
- *        absolute timeout still limits it, and the requests that set up the
- *        connection are not extended.
+ *        absolute timeout still limits it.
  *
  * @sa rd_kafka_broker_bufq_throttle_credit()
  */
@@ -7822,11 +7751,11 @@ static int rd_ut_throttle_credit_bufq(void) {
             {"absolute, reached by the credit", RD_KAFKAP_Metadata, 65,
              rd_false, 65, 65},
             {"absolute, forced", RD_KAFKAP_Metadata, 30, rd_true, 30, 30},
-            /* Requests that set up the connection */
-            {"ApiVersion", RD_KAFKAP_ApiVersion, 0, rd_false, 60, 60},
-            {"SaslHandshake", RD_KAFKAP_SaslHandshake, 0, rd_false, 60, 60},
-            {"SaslAuthenticate", RD_KAFKAP_SaslAuthenticate, 0, rd_false, 60,
-             60},
+            /* Also the requests that set up the connection */
+            {"ApiVersion", RD_KAFKAP_ApiVersion, 0, rd_false, 70, 80},
+            {"SaslHandshake", RD_KAFKAP_SaslHandshake, 0, rd_false, 70, 80},
+            {"SaslAuthenticate", RD_KAFKAP_SaslAuthenticate, 0, rd_false, 70,
+             80},
         };
         static const struct {
                 const char *what;

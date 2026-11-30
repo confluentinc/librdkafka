@@ -12,6 +12,14 @@
   Before, the client kept sending requests to that connection and they could
   time out behind it (#5675, #5681, #5696).
 
+## Upgrade considerations
+
+* A fetched compressed MessageSet that decompresses to more than
+  `receive.message.max.bytes` is now refused with `MSG_SIZE_TOO_LARGE` for
+  every codec, as zstd already refused it: gzip, Snappy and LZ4 batches of
+  any size were read before. Raise `receive.message.max.bytes` if a topic
+  has batches that decompress to more (#5672).
+
 ## Fixes
 
 ### General fixes
@@ -74,6 +82,20 @@
   backoff could become negative or restart from 1ms, so heartbeats were sent
   immediately or in quick bursts instead of after `retry.backoff.max.ms`.
   Happening since 2.4.0, and since 2.15.0 for share consumers (#5656).
+
+* A fetched gzip, Snappy or LZ4 compressed MessageSet may now decompress
+  to at most `receive.message.max.bytes`, the limit zstd already used:
+  Snappy and LZ4 declared sizes are checked before allocating. A truncated
+  gzip stream is now a decompression error instead of a busy loop, and so
+  is a truncated LZ4 frame, which was read in part without an error. A
+  MessageSet that decompresses to nothing no longer fails an assertion, and
+  a compressed message inside a compressed MessageSet is refused, as the
+  Java client does. A batch that decompresses to more fails with
+  `MSG_SIZE_TOO_LARGE`, as a message too large to fetch does: raise
+  `receive.message.max.bytes` if needed. Once a partition's compressed
+  MessageSets in one Fetch response have decompressed to
+  `receive.message.max.bytes`, the rest are read from the next Fetch
+  response (#5672, @anabobillo3).
 
 
 # librdkafka v2.16.0

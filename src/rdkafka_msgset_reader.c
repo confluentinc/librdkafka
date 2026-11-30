@@ -206,6 +206,10 @@ typedef struct rd_kafka_msgset_reader_s {
         int msetr_aborted_cnt; /**< Number of aborted MessageSets
                                 *   encountered. */
 
+        size_t msetr_decompressed_size; /**< Bytes the compressed
+                                         *   MessageSets read so far
+                                         *   decompressed to. */
+
         const char *msetr_srcname; /**< Optional message source string,
                                     *   used in debug logging to
                                     *   indicate messages were
@@ -297,6 +301,27 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
         /* A compressed MessageSet inside another one is refused before
          * it is read: rd_kafka_msgset_reader_inner_check() */
         rd_dassert(!msetr->msetr_inner);
+
+        /* A partition's compressed MessageSets in one response are bounded
+         * in all, not only each one: once those read so far decompressed
+         * to receive.message.max.bytes, this one and the rest are left to
+         * the next Fetch request, as at the end of a partial response.
+         * The first one is always read, so the partition makes progress.
+         * Not for share consumers, which would acknowledge the records
+         * left unread as gaps. */
+        if (unlikely(msetr->msetr_decompressed_size >= max_size) &&
+            !RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk)) {
+                rd_rkb_dbg(msetr->msetr_rkb, MSG | RD_KAFKA_DBG_FETCH, "CODEC",
+                           "%s [%" PRId32
+                           "]: compressed MessageSet at offset "
+                           "%" PRId64
+                           " and the rest left to the next fetch: those "
+                           "before it decompressed to %" PRIusz
+                           " bytes (receive.message.max.bytes %" PRIusz ")",
+                           rktp->rktp_rkt->rkt_topic->str, rktp->rktp_partition,
+                           Offset, msetr->msetr_decompressed_size, max_size);
+                return RD_KAFKA_RESP_ERR__PARTIAL;
+        }
 
         switch (codec) {
 #if WITH_ZLIB
@@ -489,6 +514,8 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
                 ack_type = RD_KAFKA_SHARE_INTERNAL_ACK_REJECT;
                 goto err;
         }
+
+        msetr->msetr_decompressed_size += iov.iov_len;
 
         /*
          * Decompression successful
@@ -1716,10 +1743,19 @@ static rd_kafka_resp_err_t
 rd_kafka_msgset_reader_run(rd_kafka_msgset_reader_t *msetr) {
         rd_kafka_toppar_t *rktp = msetr->msetr_rktp;
         rd_kafka_resp_err_t err;
-        int64_t last_offset = -1;
+        int64_t last_offset          = -1;
+        rd_bool_t left_to_next_fetch = rd_false;
 
         /* Parse MessageSets and messages */
         err = rd_kafka_msgset_reader(msetr);
+
+        if (err == RD_KAFKA_RESP_ERR__PARTIAL) {
+                /* The rest was left to the next Fetch request
+                 * (rd_kafka_msgset_reader_decompress()): not an error,
+                 * nor a sign that the fetch size is too small. */
+                left_to_next_fetch = rd_true;
+                err                = RD_KAFKA_RESP_ERR_NO_ERROR;
+        }
 
         if (unlikely(rd_kafka_q_len(&msetr->msetr_rkq) == 0)) {
                 /* The message set didn't contain at least one full message
@@ -1735,7 +1771,7 @@ rd_kafka_msgset_reader_run(rd_kafka_msgset_reader_t *msetr) {
                  * backoffs, since we'll want to continue fetching the
                  * remaining truncated messages as soon as possible.
                  */
-                if (msetr->msetr_ctrl_cnt > 0) {
+                if (msetr->msetr_ctrl_cnt > 0 || left_to_next_fetch) {
                         /* Noop */
                         if (err == RD_KAFKA_RESP_ERR__UNDERFLOW)
                                 err = RD_KAFKA_RESP_ERR_NO_ERROR;

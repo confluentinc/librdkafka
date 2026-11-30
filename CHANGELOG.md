@@ -92,7 +92,10 @@
   a compressed message inside a compressed MessageSet is refused, as the
   Java client does. A batch that decompresses to more fails with
   `MSG_SIZE_TOO_LARGE`, as a message too large to fetch does: raise
-  `receive.message.max.bytes` if needed (#5672, @anabobillo3).
+  `receive.message.max.bytes` if needed. Once a partition's compressed
+  MessageSets in one Fetch response have decompressed to
+  `receive.message.max.bytes`, the rest are read from the next Fetch
+  response (#5672, @anabobillo3).
 
 
 # librdkafka v2.16.0

@@ -2235,6 +2235,83 @@ static int ut_decompress_zstd_unknown_size(rd_kafka_t *rk) {
 #endif
 
 /**
+ * @brief A partition's compressed MessageSets in one response are read until
+ *        they have decompressed to receive.message.max.bytes in all: the rest
+ *        are left to the next Fetch request, which starts at the first of
+ *        them, without an error.
+ */
+static int ut_decompress_response_max_size(rd_kafka_t *rk, ut_codec_t codec) {
+        int MsgVersion;
+
+        RD_UT_BEGIN();
+
+        for (MsgVersion = 1; MsgVersion <= 2; MsgVersion++) {
+                /* Four MessageSets of 10 Messages at offsets 0.., 10.., 20..
+                 * and 30.., each decompressing to 60% of the limit: the
+                 * first two are read from the first response, the other two
+                 * from the second (a refetch, at the next offset). */
+                static const int64_t fetch_offsets[] = {0, 20, 40};
+                char *buf                            = NULL;
+                size_t buf_size                      = 0;
+                int i;
+
+                for (i = 0; i < 4; i++) {
+                        size_t size, zsize, msgset_size;
+                        char *payload, *z, *msgset;
+
+                        payload = ut_payload_new(MsgVersion, 10, 5900, &size);
+                        RD_UT_ASSERT(size > UT_DECOMPRESS_MAX_SIZE / 2 &&
+                                         size < UT_DECOMPRESS_MAX_SIZE,
+                                     "v%d: %" PRIusz " bytes", MsgVersion,
+                                     size);
+                        z = ut_compress(codec, payload, size, &zsize);
+                        RD_UT_ASSERT(z, "%s: compression failed",
+                                     ut_codec_names[codec]);
+                        msgset =
+                            ut_msgset_new(MsgVersion, ut_codec_attrs[codec], 10,
+                                          z, zsize, &msgset_size);
+                        /* v1: the Offset of the last inner Message,
+                         * v2: the BaseOffset */
+                        ut_write_be(msgset, i * 10 + (MsgVersion == 1 ? 9 : 0),
+                                    8);
+
+                        buf = rd_realloc(buf, buf_size + msgset_size);
+                        memcpy(buf + buf_size, msgset, msgset_size);
+                        buf_size += msgset_size;
+
+                        rd_free(msgset);
+                        rd_free(z);
+                        rd_free(payload);
+                }
+
+                for (i = 0; i < 2; i++) {
+                        int64_t fetch_offset = fetch_offsets[i];
+                        rd_kafka_resp_err_t err;
+                        char *response = rd_malloc(buf_size);
+                        int got;
+
+                        memcpy(response, buf, buf_size);
+                        got = ut_msgset_parse0(rk, response, buf_size,
+                                               &fetch_offset, &err, NULL);
+                        RD_UT_ASSERT(got == 20 && !err &&
+                                         fetch_offset == fetch_offsets[i + 1],
+                                     "%s v%d: fetch offset %" PRId64
+                                     ": expected 20 messages, no error and "
+                                     "fetch offset %" PRId64
+                                     ", got %d messages, error %s and fetch "
+                                     "offset %" PRId64,
+                                     ut_codec_names[codec], MsgVersion,
+                                     fetch_offsets[i], fetch_offsets[i + 1],
+                                     got, rd_kafka_err2name(err), fetch_offset);
+                }
+
+                rd_free(buf);
+        }
+
+        RD_UT_PASS();
+}
+
+/**
  * @brief For a share consumer, a compressed RecordBatch that decompresses to
  *        nothing is rejected, not released for another consumer to retry:
  *        no consumer can read it.
@@ -2519,21 +2596,25 @@ int rd_kafka_unittest_msgset_decompress(void) {
 
 #if WITH_ZLIB
         fails += ut_decompress_max_size(rk, UT_GZIP);
+        fails += ut_decompress_response_max_size(rk, UT_GZIP);
         fails += ut_decompress_gzip_truncated(rk);
         fails += ut_decompress_empty(rk, UT_GZIP);
 #endif
 #if WITH_SNAPPY
         fails += ut_decompress_max_size(rk, UT_SNAPPY);
         fails += ut_decompress_max_size(rk, UT_SNAPPY_JAVA);
+        fails += ut_decompress_response_max_size(rk, UT_SNAPPY);
         fails += ut_decompress_empty(rk, UT_SNAPPY);
 #endif
         fails += ut_decompress_max_size(rk, UT_LZ4);
         fails += ut_decompress_max_size(rk, UT_LZ4_SIZED);
+        fails += ut_decompress_response_max_size(rk, UT_LZ4);
         fails += ut_decompress_empty(rk, UT_LZ4_SIZED);
         fails += ut_decompress_lz4_empty_block(rk);
         fails += ut_decompress_lz4_truncated(rk);
 #if WITH_ZSTD
         fails += ut_decompress_max_size(rk, UT_ZSTD);
+        fails += ut_decompress_response_max_size(rk, UT_ZSTD);
         fails += ut_decompress_empty(rk, UT_ZSTD);
         fails += ut_decompress_zstd_unknown_size(rk);
 #endif

@@ -1,11 +1,42 @@
 # librdkafka v2.x.x (Unreleased)
 
+## Enhancements
+
+* Support client-side throttling
+  ([KIP-219](https://cwiki.apache.org/confluence/display/KAFKA/KIP-219+-+Improve+quota+communication))
+  for Produce and Fetch requests only. When a broker throttles a client because
+  of a quota, the client stops sending ProduceRequests and FetchRequests to
+  that broker until the throttle time has passed. The other request types are
+  not held back, only their timeouts are extended while the broker throttles,
+  so they don't time out behind the connection that the broker has muted.
+  Before, the client kept sending requests to that connection and they could
+  time out behind it (#5675, #5681, #5696).
+
 ## Fixes
+
+### General fixes
+
+* Fix the bundled zlib being built without optimisation, which slowed down
+  gzip compression in self-contained builds. Happening since 1.4.0 (#5673).
+
+* Issues: #5665.
+  While no broker could be reached, the client could reconnect at a flat rate
+  instead of backing off up to `reconnect.backoff.max.ms`: a needed connection
+  skipped the backoff and, since 2.16.0, each re-bootstrap sequence re-created
+  the brokers without it. The backoff is now kept when a broker is re-created
+  for the same endpoint, and a needed connection no longer skips it.
+  Happening since 1.5.0, more often since 2.16.0 (#5695).
 
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned
   to a client without a configured consumer group (@dprotaso, #5611).
+
+* Remove the ignored top-level `const` qualifier from the return type of
+  `rd_kafka_TopicPartitionInfo_partition()`. It made `rdkafka.h` trigger
+  `-Wignored-qualifiers` (enabled by `-Wextra`), so applications building with
+  `-Wextra -Werror` failed to compile just by including the header
+  (#5661).
 
 ### General fixes
 

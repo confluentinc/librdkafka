@@ -53,6 +53,7 @@ const char *rd_kafka_op2str(rd_kafka_op_type_t type) {
             [RD_KAFKA_OP_STATS]            = "REPLY:STATS",
             [RD_KAFKA_OP_OFFSET_COMMIT]    = "REPLY:OFFSET_COMMIT",
             [RD_KAFKA_OP_NODE_UPDATE]      = "REPLY:NODE_UPDATE",
+            [RD_KAFKA_OP_THROTTLE_UPDATE]  = "REPLY:THROTTLE_UPDATE",
             [RD_KAFKA_OP_XMIT_BUF]         = "REPLY:XMIT_BUF",
             [RD_KAFKA_OP_RECV_BUF]         = "REPLY:RECV_BUF",
             [RD_KAFKA_OP_XMIT_RETRY]       = "REPLY:XMIT_RETRY",
@@ -236,6 +237,7 @@ rd_kafka_op_t *rd_kafka_op_new0(const char *source, rd_kafka_op_type_t type) {
             [RD_KAFKA_OP_STATS]            = sizeof(rko->rko_u.stats),
             [RD_KAFKA_OP_OFFSET_COMMIT]    = sizeof(rko->rko_u.offset_commit),
             [RD_KAFKA_OP_NODE_UPDATE]      = sizeof(rko->rko_u.node),
+            [RD_KAFKA_OP_THROTTLE_UPDATE]  = sizeof(rko->rko_u.throttle_update),
             [RD_KAFKA_OP_XMIT_BUF]         = sizeof(rko->rko_u.xbuf),
             [RD_KAFKA_OP_RECV_BUF]         = sizeof(rko->rko_u.xbuf),
             [RD_KAFKA_OP_XMIT_RETRY]       = sizeof(rko->rko_u.xbuf),
@@ -1020,12 +1022,18 @@ rd_kafka_op_t *rd_kafka_op_new_fetch_msg(rd_kafka_msg_t **rkmp,
  * @brief Handle the throttle time \p throttle_time of the response
  *        \p rkbuf from \p rkb:
  *        - record it in the broker's stats,
- *        - throttle the broker (KIP-219), see rd_kafka_broker_throttle(),
+ *        - enqueue an op that applies the throttle
  *        - enqueue ERR__THROTTLE op, if desired.
  *
  * @param rkbuf The response, to know the type and version of the request it
  *              is the response of, and the nodename epoch of the connection
  *              it was received on.
+ *
+ * @remark The throttle is counted from when the response is handled, not
+ *         received: the client may hold back slightly longer than the broker,
+ *         never shorter.
+ *
+ * @locality any thread
  */
 void rd_kafka_op_throttle_time(rd_kafka_broker_t *rkb,
                                rd_kafka_q_t *rkq,
@@ -1038,10 +1046,24 @@ void rd_kafka_op_throttle_time(rd_kafka_broker_t *rkb,
                 rd_avg_add(&rkb->rkb_telemetry.rd_avg_current.rkb_avg_throttle,
                            throttle_time);
 
-                rd_kafka_broker_throttle(rkb, rkbuf->rkbuf_reqhdr.ApiKey,
-                                         rkbuf->rkbuf_reqhdr.ApiVersion,
-                                         rkbuf->rkbuf_connect_epoch,
-                                         throttle_time);
+                if (rd_kafka_ApiVersion_honors_throttle(
+                        rkbuf->rkbuf_reqhdr.ApiKey,
+                        rkbuf->rkbuf_reqhdr.ApiVersion)) {
+                        rd_kafka_op_t *thr_rko =
+                            rd_kafka_op_new(RD_KAFKA_OP_THROTTLE_UPDATE);
+
+                        rd_kafka_op_set_prio(thr_rko, RD_KAFKA_PRIO_FLASH);
+                        thr_rko->rko_u.throttle_update.ApiKey =
+                            rkbuf->rkbuf_reqhdr.ApiKey;
+                        thr_rko->rko_u.throttle_update.ApiVersion =
+                            rkbuf->rkbuf_reqhdr.ApiVersion;
+                        thr_rko->rko_u.throttle_update.nodename_epoch =
+                            rkbuf->rkbuf_nodename_epoch;
+                        thr_rko->rko_u.throttle_update.throttle_time_ms =
+                            throttle_time;
+                        thr_rko->rko_u.throttle_update.ts = rd_clock();
+                        rd_kafka_q_enq(rkb->rkb_ops, thr_rko);
+                }
         }
 
         /* We send throttle events when:

@@ -184,15 +184,16 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
 
         rd_atomic64_t rkb_ts_throttle_until; /* KIP-219: rd_clock() time until
                                               * which the broker throttled this
-                                              * client. Set by the main and
-                                              * broker threads from the
-                                              * ThrottleTimeMs of the response,
-                                              * but not for versions older than
-                                              * the KIP-219 boundary of that
-                                              * request type. Only moves
-                                              * forward, reset when the nodename
-                                              * changes. Written with rkb_lock
-                                              * held, read without it. */
+                                              * client. Raised by the broker
+                                              * thread when it serves the
+                                              * THROTTLE_UPDATE op of a
+                                              * response, but not for versions
+                                              * older than the KIP-219 boundary
+                                              * of that request type. Only
+                                              * moves forward, reset when the
+                                              * nodename changes. Written with
+                                              * rkb_lock held, read without
+                                              * it. */
 
         rd_kafka_broker_state_t rkb_state; /**< Current broker state */
 
@@ -871,12 +872,6 @@ void rd_kafka_brokers_decommission_list(rd_kafka_t *rk, rd_list_t *brokers);
 
 void rd_kafka_brokers_decommission_non_logical(rd_kafka_t *rk,
                                                const char *reason);
-
-void rd_kafka_broker_throttle(rd_kafka_broker_t *rkb,
-                              int16_t ApiKey,
-                              int16_t ApiVersion,
-                              int connect_epoch,
-                              int throttle_time_ms);
 
 /**
  * @returns the absolute time until which the broker has throttled this client,

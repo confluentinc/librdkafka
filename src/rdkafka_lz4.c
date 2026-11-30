@@ -317,6 +317,17 @@ rd_kafka_resp_err_t rd_kafka_lz4_decompress(rd_kafka_broker_t *rkb,
         if (unlikely(out_of > max_size))
                 goto too_large;
 
+        if (unlikely(r != 0)) {
+                /* The input ended before the frame did (truncated) */
+                rd_rkb_dbg(rkb, MSG, "LZ4DEC",
+                           "Failed to LZ4 (%s HC) decompress message "
+                           "(offset %" PRId64
+                           "): frame truncated after %" PRIusz " bytes",
+                           proper_hc ? "proper" : "legacy", Offset, inlen);
+                err = RD_KAFKA_RESP_ERR__BAD_COMPRESSION;
+                goto done;
+        }
+
         if (in_of < inlen) {
                 rd_rkb_dbg(rkb, MSG, "LZ4DEC",
                            "Failed to LZ4 (%s HC) decompress message "

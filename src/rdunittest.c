@@ -426,6 +426,7 @@ extern int unittest_map(void);
 extern int unittest_fetcher_share_filter_forward(void);
 extern int unittest_share_acknowledge(void);
 extern int rd_kafka_unittest_msgset_errors(void);
+extern int rd_kafka_unittest_msgset_decompress(void);
 #if WITH_CURL
 extern int unittest_http(void);
 #endif
@@ -471,7 +472,6 @@ int rd_unittest(void) {
             {"sasl_oauthbearer", unittest_sasl_oauthbearer},
 #endif
             {"aborted_txns", unittest_aborted_txns},
-            {"msgset_decompress", unittest_msgset_decompress},
             {"cgrp", unittest_cgrp},
 #if WITH_SASL_SCRAM
             {"scram", unittest_scram},
@@ -495,6 +495,7 @@ int rd_unittest(void) {
              unittest_fetcher_share_filter_forward},
             {"share_acknowledge", unittest_share_acknowledge},
             {"msgset_errors", rd_kafka_unittest_msgset_errors},
+            {"msgset_decompress", rd_kafka_unittest_msgset_decompress},
             {"feature", unittest_feature},
 #if WITH_SSL
             {"ssl", unittest_ssl},

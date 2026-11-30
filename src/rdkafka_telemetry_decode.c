@@ -328,8 +328,9 @@ static int rd_kafka_snappy_decompress(rd_kafka_broker_t *rkb,
                         return -1;  // Indicates decompression error
                 }
 
-                /* Allocate output buffer for uncompressed data */
-                iov.iov_base = rd_malloc(iov.iov_len);
+                /* Allocate output buffer for uncompressed data,
+                 * at least one byte as malloc(0) may return NULL. */
+                iov.iov_base = rd_malloc(RD_MAX(iov.iov_len, 1));
                 if (unlikely(!iov.iov_base)) {
                         rd_rkb_dbg(rkb, MSG, "SNAPPY",
                                    "Failed to allocate Snappy decompress "

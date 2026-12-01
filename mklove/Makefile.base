@@ -151,7 +151,7 @@ else ifeq ($(HAS_GNU_AR),y)
 	echo "SAVE" >> $$_tmp ; \
 	echo "END" >> $$_tmp ; \
 	cat $$_tmp ; \
-	ar -M < $$_tmp || exit 1 ; \
+	ar -M < $$_tmp || { rm -rf $$_tmp $$_dir ; exit 1 ; } ; \
 	rm -rf $$_tmp $$_dir)
 else
 	for _f in $(LIBNAME).a $(MKL_STATIC_LIBS) ; do \

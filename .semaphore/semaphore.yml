@@ -396,7 +396,7 @@ blocks:
   - name: 'Linux s390x: release artifact docker builds'
     dependencies: []
     run:
-      when: "tag =~ '^v[0-9]\\.' or branch = 's390x-native-release-build'"
+      when: "tag =~ '^v[0-9]\\.'"
     task:
       agent:
         machine:

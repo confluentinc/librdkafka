@@ -266,6 +266,7 @@
     <ClCompile Include="..\..\tests\0194-produce_throttle.c" />
     <ClCompile Include="..\..\tests\0195-fetch_throttle_mock.c" />
     <ClCompile Include="..\..\tests\0196-fetch_throttle.c" />
+    <ClCompile Include="..\..\tests\0197-seek_during_list_offsets_mock.c" />
     <ClCompile Include="..\..\tests\8000-idle.cpp" />
     <ClCompile Include="..\..\tests\8001-fetch_from_follower_mock_manual.c" />
     <ClCompile Include="..\..\tests\test.c" />

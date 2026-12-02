@@ -75,6 +75,13 @@
   immediately or in quick bursts instead of after `retry.backoff.max.ms`.
   Happening since 2.4.0, and since 2.15.0 for share consumers (#5656).
 
+* Fix a `seek()` to an absolute offset being undone when it happened while
+  the offset lookup of an `assign()` to a logical offset (such as
+  `OFFSET_END`) was still in flight: the outdated lookup response started a
+  new lookup, which moved the fetch position away from the seek offset, so
+  the messages in between were never delivered.
+  Happening since 0.11.5 (#5698).
+
 
 # librdkafka v2.16.0
 

@@ -19,6 +19,10 @@
 * Fix the bundled zlib being built without optimisation, which slowed down
   gzip compression in self-contained builds. Happening since 1.4.0 (#5673).
 
+* Fix `broker.address.ttl` values above 2147483 ms (about 35.8 minutes) not
+  being honoured: the expiry overflowed a 32-bit `int`, so the cached broker
+  address expired early or on every connect. Happening since 0.11.3.
+
 * Issues: #5665.
   While no broker could be reached, the client could reconnect at a flat rate
   instead of backing off up to `reconnect.backoff.max.ms`: a needed connection

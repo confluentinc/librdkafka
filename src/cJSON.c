@@ -37,6 +37,7 @@
 #pragma warning (disable : 4001)
 #endif
 
+#include "rd.h"
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -164,20 +165,20 @@ typedef struct internal_hooks
 /* work around MSVC error C2322: '...' address of dllimport '...' is not static */
 static void * CJSON_CDECL internal_malloc(size_t size)
 {
-    return malloc(size);
+    return rd_malloc(size);
 }
 static void CJSON_CDECL internal_free(void *pointer)
 {
-    free(pointer);
+    rd_free(pointer);
 }
 static void * CJSON_CDECL internal_realloc(void *pointer, size_t size)
 {
-    return realloc(pointer, size);
+    return rd_realloc(pointer, size);
 }
 #else
-#define internal_malloc malloc
-#define internal_free free
-#define internal_realloc realloc
+#define internal_malloc rd_malloc
+#define internal_free rd_free
+#define internal_realloc rd_realloc
 #endif
 
 /* strlen of character literals resolved at compile time */
@@ -211,19 +212,19 @@ CJSON_PUBLIC(void) cJSON_InitHooks(cJSON_Hooks* hooks)
     if (hooks == NULL)
     {
         /* Reset hooks */
-        global_hooks.allocate = malloc;
-        global_hooks.deallocate = free;
-        global_hooks.reallocate = realloc;
+        global_hooks.allocate = internal_malloc;
+        global_hooks.deallocate = internal_free;
+        global_hooks.reallocate = internal_realloc;
         return;
     }
 
-    global_hooks.allocate = malloc;
+    global_hooks.allocate = internal_malloc;
     if (hooks->malloc_fn != NULL)
     {
         global_hooks.allocate = hooks->malloc_fn;
     }
 
-    global_hooks.deallocate = free;
+    global_hooks.deallocate = internal_free;
     if (hooks->free_fn != NULL)
     {
         global_hooks.deallocate = hooks->free_fn;
@@ -234,6 +235,11 @@ CJSON_PUBLIC(void) cJSON_InitHooks(cJSON_Hooks* hooks)
     if ((global_hooks.allocate == malloc) && (global_hooks.deallocate == free))
     {
         global_hooks.reallocate = realloc;
+    }
+    else if ((global_hooks.allocate == internal_malloc) &&
+             (global_hooks.deallocate == internal_free))
+    {
+        global_hooks.reallocate = internal_realloc;
     }
 }
 

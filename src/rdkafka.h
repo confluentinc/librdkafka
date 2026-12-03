@@ -6491,9 +6491,10 @@ int rd_kafka_brokers_add(rd_kafka_t *rk, const char *brokerlist);
  * @param rk Instance to use.
  * @param cntp Will be updated to the number of brokers returned.
  *
- * @returns a malloc:ed list of int32_t broker ids.
+ * @returns a librdkafka-allocated list of int32_t broker ids, or NULL if
+ *          no brokers have been learned.
  *
- * @remark The returned pointer must be freed.
+ * @remark The returned pointer must be freed with rd_kafka_mem_free(rk, ids).
  */
 RD_EXPORT
 int32_t *rd_kafka_brokers_learned_ids(rd_kafka_t *rk, size_t *cntp);

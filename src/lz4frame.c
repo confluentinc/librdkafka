@@ -65,6 +65,7 @@
 /*-************************************
 *  Library declarations
 **************************************/
+#include "rd.h"
 #define LZ4F_STATIC_LINKING_ONLY
 #include "lz4frame.h"
 #define LZ4_STATIC_LINKING_ONLY
@@ -91,10 +92,9 @@
 #endif
 
 #ifndef LZ4_SRC_INCLUDED   /* avoid redefinition when sources are coalesced */
-#  include <stdlib.h>   /* malloc, calloc, free */
-#  define ALLOC(s)          malloc(s)
-#  define ALLOC_AND_ZERO(s) calloc(1,(s))
-#  define FREEMEM(p)        free(p)
+#  define ALLOC(s)          rd_malloc(s)
+#  define ALLOC_AND_ZERO(s) rd_calloc(1,(s))
+#  define FREEMEM(p)        rd_free(p)
 #endif
 
 static void* LZ4F_calloc(size_t s, LZ4F_CustomMem cmem)

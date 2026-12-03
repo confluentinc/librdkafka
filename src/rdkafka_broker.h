@@ -182,6 +182,19 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
         rd_ts_t rkb_ts_fetch_backoff;
         int rkb_fetching;
 
+        rd_atomic64_t rkb_ts_throttle_until; /* KIP-219: rd_clock() time until
+                                              * which the broker throttled this
+                                              * client. Raised by the broker
+                                              * thread when it serves the
+                                              * THROTTLE_UPDATE op of a
+                                              * response, but not for versions
+                                              * older than the KIP-219 boundary
+                                              * of that request type. Only
+                                              * moves forward, reset when the
+                                              * nodename changes. Written with
+                                              * rkb_lock held, read without
+                                              * it. */
+
         rd_kafka_broker_state_t rkb_state; /**< Current broker state */
 
         rd_ts_t rkb_ts_state;                 /* Timestamp of last
@@ -344,6 +357,18 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
          *            this broker's thread, see rd_kafka_zstd_decompress())
          */
         struct ZSTD_DCtx_s *rkb_zstd_dctx;
+
+        /** Estimated decompression ratio (decompressed / compressed size)
+         *  of recent zstd frames that do not state their decompressed
+         *  size, used by rd_kafka_zstd_decompress() to size the output
+         *  buffer for the next one. 0 until the first such frame.
+         *
+         *  Kept across reconnects, since it describes the data rather than
+         *  the connection.
+         *
+         *  @locality broker thread
+         */
+        double rkb_zstd_ratio;
 #endif
 
         int rkb_max_inflight; /* Maximum number of in-flight
@@ -390,6 +415,11 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
 
         /**< Current, exponentially increased, reconnect backoff. */
         int rkb_reconnect_backoff_ms;
+
+        /** Logical brokers only: nodename of the last connection attempt,
+         *  i.e. the host the reconnect backoff was built against.
+         *  Broker thread only. */
+        char rkb_reconnect_nodename[RD_KAFKA_NODENAME_SIZE];
 
         /**< Absolute timestamp of next allowed reconnect. */
         rd_ts_t rkb_ts_reconnect;
@@ -871,6 +901,23 @@ void rd_kafka_broker_start_reauth_cb(rd_kafka_timers_t *rkts, void *rkb);
 void rd_kafka_broker_decommission(rd_kafka_t *rk,
                                   rd_kafka_broker_t *rkb,
                                   rd_list_t *wait_thrds);
+
+void rd_kafka_brokers_decommission_list(rd_kafka_t *rk, rd_list_t *brokers);
+
+void rd_kafka_brokers_decommission_non_logical(rd_kafka_t *rk,
+                                               const char *reason);
+
+/**
+ * @returns the absolute time until which the broker has throttled this client,
+ *          or 0 if it has not. A time in the past means the throttle time has
+ *          passed.
+ *
+ * @locality any
+ */
+static RD_INLINE RD_UNUSED rd_ts_t
+rd_kafka_broker_throttle_until(rd_kafka_broker_t *rkb) {
+        return (rd_ts_t)rd_atomic64_get(&rkb->rkb_ts_throttle_until);
+}
 
 int unittest_broker(void);
 

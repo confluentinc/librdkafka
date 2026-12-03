@@ -36,10 +36,16 @@
  * \c receive.message.max.bytes. Each growth increments the broker's
  * \c zbuf_grow counter.
  *
+ * A frame that does not state its decompressed size is first decompressed
+ * in a single pass into a buffer sized from the broker's estimated
+ * decompression ratio, and only streamed (growing the buffer) if that
+ * guess is too small.
+ *
  * @returns allocated buffer in \p *outbuf, length in \p *outlenp.
  *
- * @locality any thread, but \p rkb 's cached decompression context is only
- *           used when called from its broker thread.
+ * @locality any thread, but \p rkb 's cached decompression context and
+ *           ratio estimate are only used when called from its broker
+ *           thread.
  */
 rd_kafka_resp_err_t rd_kafka_zstd_decompress(rd_kafka_broker_t *rkb,
                                              char *inbuf,

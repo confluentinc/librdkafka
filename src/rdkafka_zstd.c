@@ -28,6 +28,7 @@
 
 #include "rdkafka_int.h"
 #include "rdkafka_zstd.h"
+#include "rdfloat.h"
 #include "rdunittest.h"
 
 #if WITH_ZSTD_STATIC
@@ -37,6 +38,54 @@
 
 #include <zstd.h>
 #include <zstd_errors.h>
+
+/* Headroom over the estimated decompression ratio, so that a frame that
+ * compresses slightly better than recent ones still fits. */
+#define RD_KAFKA_ZSTD_RATIO_HEADROOM 1.125
+
+/* Per-frame decay of the estimated decompression ratio: it follows a higher
+ * ratio immediately but a lower one slowly (halving in ~700 frames), so that
+ * a single outlier does not oversize every buffer after it. */
+#define RD_KAFKA_ZSTD_RATIO_DECAY 0.999
+
+/**
+ * @brief Guess the decompressed size of a frame that does not state it,
+ *        from the broker's estimated decompression ratio, or twice the
+ *        input before there is an estimate. Never above \p max_bufsize.
+ *
+ * @param on_broker_thread whether the caller runs on \p rkb 's thread, the
+ *        only thread that may read the estimate.
+ */
+static size_t rd_kafka_zstd_guess_size(const rd_kafka_broker_t *rkb,
+                                       size_t inlen,
+                                       size_t max_bufsize,
+                                       rd_bool_t on_broker_thread) {
+        double ratio = 2.0;
+        double guess;
+
+        if (on_broker_thread && rkb->rkb_zstd_ratio > 0)
+                ratio = rkb->rkb_zstd_ratio * RD_KAFKA_ZSTD_RATIO_HEADROOM;
+
+        guess = (double)inlen * ratio;
+        if (guess >= (double)max_bufsize)
+                return max_bufsize;
+
+        return (size_t)guess;
+}
+
+/**
+ * @brief Fold a decompressed frame's ratio into the broker's estimate.
+ *
+ * @locality broker thread
+ */
+static void rd_kafka_zstd_ratio_update(rd_kafka_broker_t *rkb,
+                                       size_t inlen,
+                                       size_t outlen) {
+        double ratio = (double)outlen / (double)inlen;
+
+        rkb->rkb_zstd_ratio =
+            RD_MAX(ratio, rkb->rkb_zstd_ratio * RD_KAFKA_ZSTD_RATIO_DECAY);
+}
 
 rd_kafka_resp_err_t rd_kafka_zstd_decompress(rd_kafka_broker_t *rkb,
                                              char *inbuf,
@@ -64,14 +113,21 @@ rd_kafka_resp_err_t rd_kafka_zstd_decompress(rd_kafka_broker_t *rkb,
         out.size = 0;
         out.pos  = 0;
 
+        /* A ZSTD_DStream must not be used concurrently, so only use the
+         * broker's cached context (and ratio estimate) when running on its
+         * own thread, which is the case for all Fetch and ShareFetch
+         * responses. */
+        cached_dctx = thrd_is_current(rkb->rkb_thread);
+
         content_size = ZSTD_getFrameContentSize(inbuf, inlen);
 
         switch (content_size) {
         case ZSTD_CONTENTSIZE_UNKNOWN:
-                /* Decompressed size is unknown, make a guess (but never
-                 * above the maximum): the buffer is grown as needed below. */
-                out.size = (size_t)RD_MIN((unsigned long long)inlen * 2,
-                                          (unsigned long long)max_bufsize);
+                /* Decompressed size is unknown, make a guess from recent
+                 * frames (but never above the maximum): the buffer is grown
+                 * as needed below. */
+                out.size = rd_kafka_zstd_guess_size(rkb, inlen, max_bufsize,
+                                                    cached_dctx);
                 break;
         case ZSTD_CONTENTSIZE_ERROR:
                 /* Error calculating frame content size */
@@ -102,10 +158,6 @@ rd_kafka_resp_err_t rd_kafka_zstd_decompress(rd_kafka_broker_t *rkb,
         if (out.size < 1)
                 out.size = 1;
 
-        /* A ZSTD_DStream must not be used concurrently, so only use the
-         * broker's cached context when running on its own thread, which is
-         * the case for all Fetch and ShareFetch responses. */
-        cached_dctx = thrd_is_current(rkb->rkb_thread);
         if (cached_dctx) {
                 if (!rkb->rkb_zstd_dctx)
                         rkb->rkb_zstd_dctx = ZSTD_createDStream();
@@ -120,17 +172,6 @@ rd_kafka_resp_err_t rd_kafka_zstd_decompress(rd_kafka_broker_t *rkb,
                 return RD_KAFKA_RESP_ERR__CRIT_SYS_RESOURCE;
         }
 
-        /* Also clears any error state left by a previously failed frame. */
-        ret = ZSTD_initDStream(dctx);
-        if (unlikely(ZSTD_isError(ret))) {
-                rd_rkb_dbg(rkb, MSG, "ZSTD",
-                           "Unable to begin ZSTD decompression "
-                           "(out buffer is %" PRIusz " bytes): %s",
-                           out.size, ZSTD_getErrorName(ret));
-                err = RD_KAFKA_RESP_ERR__BAD_COMPRESSION;
-                goto done;
-        }
-
         out.dst = rd_malloc(out.size);
         if (unlikely(!out.dst)) {
                 rd_rkb_log(rkb, LOG_WARNING, "ZSTD",
@@ -139,6 +180,44 @@ rd_kafka_resp_err_t rd_kafka_zstd_decompress(rd_kafka_broker_t *rkb,
                            " compressed bytes): %s",
                            out.size, inlen, rd_strerror(errno));
                 err = RD_KAFKA_RESP_ERR__CRIT_SYS_RESOURCE;
+                goto done;
+        }
+
+        /* Without a stated content size the streaming API below decodes
+         * every block into the context's internal window buffer and then
+         * copies it out, so first try to decompress straight into the
+         * guessed output buffer in a single pass. */
+        if (content_size == ZSTD_CONTENTSIZE_UNKNOWN) {
+                ret =
+                    ZSTD_decompressDCtx(dctx, out.dst, out.size, inbuf, inlen);
+                if (!ZSTD_isError(ret)) {
+                        out.pos = ret;
+                        goto decompressed;
+                }
+
+                if (ZSTD_getErrorCode(ret) != ZSTD_error_dstSize_tooSmall) {
+                        rd_rkb_dbg(rkb, MSG, "ZSTD",
+                                   "ZSTD decompression failed "
+                                   "(%" PRIusz
+                                   " compressed bytes, output buffer is "
+                                   "%" PRIusz " bytes): %s",
+                                   inlen, out.size, ZSTD_getErrorName(ret));
+                        err = RD_KAFKA_RESP_ERR__BAD_COMPRESSION;
+                        goto done;
+                }
+
+                /* The guess was too small: start over with the streaming
+                 * API, which grows the buffer as needed. */
+        }
+
+        /* Also clears any error state left by a previously failed frame. */
+        ret = ZSTD_initDStream(dctx);
+        if (unlikely(ZSTD_isError(ret))) {
+                rd_rkb_dbg(rkb, MSG, "ZSTD",
+                           "Unable to begin ZSTD decompression "
+                           "(out buffer is %" PRIusz " bytes): %s",
+                           out.size, ZSTD_getErrorName(ret));
+                err = RD_KAFKA_RESP_ERR__BAD_COMPRESSION;
                 goto done;
         }
 
@@ -241,6 +320,10 @@ rd_kafka_resp_err_t rd_kafka_zstd_decompress(rd_kafka_broker_t *rkb,
                         goto done;
                 }
         }
+
+decompressed:
+        if (cached_dctx && content_size == ZSTD_CONTENTSIZE_UNKNOWN)
+                rd_kafka_zstd_ratio_update(rkb, inlen, out.pos);
 
         *outbuf  = out.dst;
         *outlenp = out.pos;
@@ -502,6 +585,8 @@ int unittest_zstd(void) {
         size_t outlen;
         rd_kafka_resp_err_t err;
         int64_t grows;
+        double ratio;
+        size_t dctx_size;
         struct ZSTD_DCtx_s *dctx;
         size_t i;
 
@@ -549,13 +634,18 @@ int unittest_zstd(void) {
                      "expected no buffer growth for a known content size");
         RD_UT_ASSERT(rkb->rkb_zstd_dctx,
                      "expected the decompression context to be cached");
+        RD_UT_ASSERT(rd_dbl_zero(rkb->rkb_zstd_ratio),
+                     "expected a known content size to leave the ratio "
+                     "estimate alone");
         rd_free(outbuf);
         dctx = rkb->rkb_zstd_dctx;
 
         /*
-         * Unknown content size: the buffer must grow, and the cached
-         * context must be reused.
+         * Unknown content size: without an estimate the inlen*2 guess is
+         * too small, so the buffer must grow, the cached context must be
+         * reused, and the frame's ratio becomes the estimate.
          */
+        ratio = (double)payload_size / (double)unknown_len;
         grows = rd_atomic64_get(&rkb->rkb_c.zbuf_grow);
         err   = rd_kafka_zstd_decompress(rkb, unknown, unknown_len, &outbuf,
                                          &outlen);
@@ -569,14 +659,83 @@ int unittest_zstd(void) {
                      "expected the output buffer to have grown");
         RD_UT_ASSERT(rkb->rkb_zstd_dctx == dctx,
                      "expected the cached decompression context to be reused");
+        RD_UT_ASSERT(rd_dbl_eq(rkb->rkb_zstd_ratio, ratio),
+                     "expected a ratio estimate of %f, not %f", ratio,
+                     rkb->rkb_zstd_ratio);
+        rd_free(outbuf);
+
+        /*
+         * Unknown content size with an estimate: the guess fits, so the
+         * frame is decompressed in a single pass without growing.
+         */
+        grows = rd_atomic64_get(&rkb->rkb_c.zbuf_grow);
+        err   = rd_kafka_zstd_decompress(rkb, unknown, unknown_len, &outbuf,
+                                         &outlen);
+        RD_UT_ASSERT(!err, "single-pass decompression failed: %s",
+                     rd_kafka_err2name(err));
+        RD_UT_ASSERT(outlen == payload_size,
+                     "expected %" PRIusz " bytes, not %" PRIusz, payload_size,
+                     outlen);
+        RD_UT_ASSERT(!memcmp(outbuf, payload, payload_size),
+                     "decompressed data mismatch");
+        RD_UT_ASSERT(rd_atomic64_get(&rkb->rkb_c.zbuf_grow) == grows,
+                     "expected no buffer growth with a ratio estimate");
+        rd_free(outbuf);
+
+        /*
+         * An underestimated ratio: the single pass runs out of buffer, so
+         * the frame must be streamed instead, and the estimate rises to
+         * the frame's ratio.
+         */
+        rkb->rkb_zstd_ratio = 1.0;
+        grows               = rd_atomic64_get(&rkb->rkb_c.zbuf_grow);
+        err = rd_kafka_zstd_decompress(rkb, unknown, unknown_len, &outbuf,
+                                       &outlen);
+        RD_UT_ASSERT(!err, "decompression after a short guess failed: %s",
+                     rd_kafka_err2name(err));
+        RD_UT_ASSERT(outlen == payload_size,
+                     "expected %" PRIusz " bytes, not %" PRIusz, payload_size,
+                     outlen);
+        RD_UT_ASSERT(!memcmp(outbuf, payload, payload_size),
+                     "decompressed data mismatch");
+        RD_UT_ASSERT(rd_atomic64_get(&rkb->rkb_c.zbuf_grow) > grows,
+                     "expected a short guess to fall back to growing");
+        RD_UT_ASSERT(rd_dbl_eq(rkb->rkb_zstd_ratio, ratio),
+                     "expected a ratio estimate of %f, not %f", ratio,
+                     rkb->rkb_zstd_ratio);
+        rd_free(outbuf);
+
+        /*
+         * An overestimated ratio: the frame fits, and the estimate only
+         * decays towards the lower ratio rather than dropping to it.
+         */
+        rkb->rkb_zstd_ratio = ratio * 4;
+        grows               = rd_atomic64_get(&rkb->rkb_c.zbuf_grow);
+        err = rd_kafka_zstd_decompress(rkb, unknown, unknown_len, &outbuf,
+                                       &outlen);
+        RD_UT_ASSERT(!err, "decompression after a long guess failed: %s",
+                     rd_kafka_err2name(err));
+        RD_UT_ASSERT(outlen == payload_size,
+                     "expected %" PRIusz " bytes, not %" PRIusz, payload_size,
+                     outlen);
+        RD_UT_ASSERT(rd_atomic64_get(&rkb->rkb_c.zbuf_grow) == grows,
+                     "expected no buffer growth with a long guess");
+        RD_UT_ASSERT(rd_dbl_eq(rkb->rkb_zstd_ratio,
+                               ratio * 4 * RD_KAFKA_ZSTD_RATIO_DECAY),
+                     "expected the ratio estimate to decay to %f, not %f",
+                     ratio * 4 * RD_KAFKA_ZSTD_RATIO_DECAY,
+                     rkb->rkb_zstd_ratio);
         rd_free(outbuf);
 
         /*
          * Unknown content size with receive.message.max.bytes just above
          * the decompressed size: the growth must be clamped so that the
-         * maximum is always reachable (#5260).
+         * maximum is always reachable (#5260). Without an estimate the
+         * guess is too small, so this exercises the streaming growth.
          */
+        rkb->rkb_zstd_ratio           = 0;
         rk->rk_conf.recv_max_msg_size = (int)payload_size + 100;
+        grows                         = rd_atomic64_get(&rkb->rkb_c.zbuf_grow);
         err = rd_kafka_zstd_decompress(rkb, unknown, unknown_len, &outbuf,
                                        &outlen);
         RD_UT_ASSERT(!err,
@@ -587,6 +746,8 @@ int unittest_zstd(void) {
                      outlen);
         RD_UT_ASSERT(!memcmp(outbuf, payload, payload_size),
                      "decompressed data mismatch");
+        RD_UT_ASSERT(rd_atomic64_get(&rkb->rkb_c.zbuf_grow) > grows,
+                     "expected the output buffer to have grown");
         rd_free(outbuf);
 
         /*
@@ -647,15 +808,20 @@ int unittest_zstd(void) {
         rd_free(outbuf);
 
         /*
-         * Truncated input.
+         * Truncated input. The overestimated ratio makes the buffer large
+         * enough that a single pass fails on the input, not the buffer.
          */
-        outbuf = (void *)0x1;
+        rkb->rkb_zstd_ratio = ratio * 4;
+        outbuf              = (void *)0x1;
         err = rd_kafka_zstd_decompress(rkb, unknown, unknown_len - 16, &outbuf,
                                        &outlen);
         RD_UT_ASSERT(err == RD_KAFKA_RESP_ERR__BAD_COMPRESSION,
                      "expected BAD_COMPRESSION for truncated input, not %s",
                      rd_kafka_err2name(err));
         RD_UT_ASSERT(!outbuf, "expected no output buffer on failure");
+        RD_UT_ASSERT(rd_dbl_eq(rkb->rkb_zstd_ratio, ratio * 4),
+                     "expected a failed frame to leave the ratio estimate "
+                     "alone");
 
         /*
          * Two concatenated frames must both be decompressed.
@@ -696,10 +862,13 @@ int unittest_zstd(void) {
 
         /*
          * Called from a thread that is not the broker thread: a temporary
-         * context is used and the cached one is left alone.
+         * context and the inlen*2 guess are used (so the buffer grows),
+         * and the cached context and ratio estimate are left alone.
          */
-        dctx            = rkb->rkb_zstd_dctx;
-        rkb->rkb_thread = rk->rk_thread;
+        dctx                = rkb->rkb_zstd_dctx;
+        rkb->rkb_zstd_ratio = ratio;
+        grows               = rd_atomic64_get(&rkb->rkb_c.zbuf_grow);
+        rkb->rkb_thread     = rk->rk_thread;
         err = rd_kafka_zstd_decompress(rkb, unknown, unknown_len, &outbuf,
                                        &outlen);
         rkb->rkb_thread = thrd_current();
@@ -713,17 +882,25 @@ int unittest_zstd(void) {
         RD_UT_ASSERT(rkb->rkb_zstd_dctx == dctx,
                      "expected the cached context to be left untouched "
                      "when called off the broker thread");
+        RD_UT_ASSERT(rd_atomic64_get(&rkb->rkb_c.zbuf_grow) > grows,
+                     "expected the ratio estimate to be ignored off the "
+                     "broker thread");
+        RD_UT_ASSERT(rd_dbl_eq(rkb->rkb_zstd_ratio, ratio),
+                     "expected the ratio estimate to be left untouched "
+                     "when called off the broker thread");
         rd_free(outbuf);
 
         /*
          * Freeing the cached context (as done on connection teardown)
-         * must make the next decompression create a new one.
+         * must make the next decompression create a new one, while the
+         * ratio estimate carries over.
          */
         rd_kafka_zstd_dctx_destroy(rkb);
         RD_UT_ASSERT(!rkb->rkb_zstd_dctx,
                      "expected the cached context to be freed");
-        err = rd_kafka_zstd_decompress(rkb, unknown, unknown_len, &outbuf,
-                                       &outlen);
+        grows = rd_atomic64_get(&rkb->rkb_c.zbuf_grow);
+        err   = rd_kafka_zstd_decompress(rkb, unknown, unknown_len, &outbuf,
+                                         &outlen);
         RD_UT_ASSERT(!err, "decompression after context destroy failed: %s",
                      rd_kafka_err2name(err));
         RD_UT_ASSERT(outlen == payload_size,
@@ -731,6 +908,26 @@ int unittest_zstd(void) {
                      outlen);
         RD_UT_ASSERT(rkb->rkb_zstd_dctx,
                      "expected a new decompression context to be cached");
+        RD_UT_ASSERT(rd_atomic64_get(&rkb->rkb_c.zbuf_grow) == grows,
+                     "expected the ratio estimate to outlive the context");
+        dctx_size = ZSTD_sizeof_DStream(rkb->rkb_zstd_dctx);
+        rd_free(outbuf);
+
+        /*
+         * The single pass decodes straight into the output buffer, so only
+         * streaming a frame (here without an estimate) allocates the
+         * context's internal window buffer.
+         */
+        rkb->rkb_zstd_ratio = 0;
+        err = rd_kafka_zstd_decompress(rkb, unknown, unknown_len, &outbuf,
+                                       &outlen);
+        RD_UT_ASSERT(!err, "streaming decompression failed: %s",
+                     rd_kafka_err2name(err));
+        RD_UT_ASSERT(ZSTD_sizeof_DStream(rkb->rkb_zstd_dctx) > dctx_size,
+                     "expected the single pass to decompress without the "
+                     "streaming window buffer (context is %" PRIusz
+                     " bytes after it, %" PRIusz " after streaming)",
+                     dctx_size, ZSTD_sizeof_DStream(rkb->rkb_zstd_dctx));
         rd_free(outbuf);
 
         rd_free(known);

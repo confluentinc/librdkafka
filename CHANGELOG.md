@@ -15,7 +15,10 @@ librdkafka v2.15.2 is a maintenance release:
   grows its output buffer in place, instead of discarding the output and
   decompressing the message from scratch on every size miss. The
   decompression context is also reused for the lifetime of the broker
-  connection (#5595).
+  connection. For frames that do not state their decompressed size, the
+  output buffer is sized from the broker's recent decompression ratio and
+  decompressed in a single pass, falling back to streaming only if that
+  guess is too small (#5595).
 
 
 ## Fixes

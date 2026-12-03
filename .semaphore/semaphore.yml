@@ -141,7 +141,7 @@ blocks:
             - ./packaging/tools/build-configurations-checks.sh cmake test-runner-manylinux-amd64-${CACHE_TAG}
             - ./packaging/tools/build-configurations-checks.sh make test-runner-alpine-amd64-${CACHE_TAG}
             - ./packaging/tools/build-configurations-checks.sh cmake test-runner-alpine-amd64-${CACHE_TAG}
-            - ./packaging/tools/build-configurations-checks.sh cmake-oos test-runner-amd64-${CACHE_TAG}
+            - ./packaging/tools/build-configurations-checks.sh cmake-oos test-runner-amd64-${CACHE_TAG}-cmake-oos
 
   - name: 'Linux Ubuntu amd64: share consumer tests'
     dependencies: []

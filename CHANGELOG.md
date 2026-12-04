@@ -27,6 +27,10 @@
   for the same endpoint, and a needed connection no longer skips it.
   Happening since 1.5.0, more often since 2.16.0 (#5695).
 
+* Fix building the self-contained static library with GNU ar when the
+  source directory path contains a character that ar's script parser
+  rejects, such as the `@` in an npm scoped package path (@maschwenk, #5657).
+
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned

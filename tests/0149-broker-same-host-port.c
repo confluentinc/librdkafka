@@ -81,7 +81,7 @@ static void broker_same_host_port_mock_verify_broker_ids(rd_kafka_t *rk) {
                             ids[i]);
         }
         if (ids)
-                free(ids);
+                rd_kafka_mem_free(rk, ids);
 }
 
 /**

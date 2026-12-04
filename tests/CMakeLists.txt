@@ -173,11 +173,13 @@ set(
     0194-produce_throttle.c
     0195-fetch_throttle_mock.c
     0196-fetch_throttle.c
+    0197-allocator_test.c
     8000-idle.cpp
     8001-fetch_from_follower_mock_manual.c
     test.c
     testcpp.cpp
     rusage.c
+    ../src/rdallocator.c
 )
 
 if(NOT WIN32)
@@ -189,6 +191,9 @@ endif()
 add_executable(test-runner ${sources})
 target_link_libraries(test-runner PUBLIC rdkafka++)
 
+add_test(NAME RdKafkaAllocatorLateSetTest COMMAND test-runner -l -p1)
+set_tests_properties(RdKafkaAllocatorLateSetTest PROPERTIES
+                     ENVIRONMENT "TESTS=0197;TEST_ALLOCATOR_LATE_SET=1")
 add_test(NAME RdKafkaTestInParallel COMMAND test-runner -p5)
 add_test(NAME RdKafkaTestSequentially COMMAND test-runner -p1)
 add_test(NAME RdKafkaTestBrokerLess COMMAND test-runner -p5 -l)

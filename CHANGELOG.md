@@ -16,13 +16,62 @@ libcurl 8.22.0 → 8.23.0 (source/autoconf), 8.21.0 → 8.23.0 (vcpkg).
    The vcpkg checkout used for Windows builds was moved to the 2026.10.16
    release, which provides libcurl 8.23.0.
 
+## Enhancements
+
+* Support client-side throttling
+  ([KIP-219](https://cwiki.apache.org/confluence/display/KAFKA/KIP-219+-+Improve+quota+communication))
+  for Produce and Fetch requests only. When a broker throttles a client because
+  of a quota, the client stops sending ProduceRequests and FetchRequests to
+  that broker until the throttle time has passed. The other request types are
+  not held back, only their timeouts are extended while the broker throttles,
+  so they don't time out behind the connection that the broker has muted.
+  Before, the client kept sending requests to that connection and they could
+  time out behind it (#5675, #5681, #5696).
 
 ## Fixes
+
+### General fixes
+
+* Fix the bundled zlib being built without optimisation, which slowed down
+  gzip compression in self-contained builds. Happening since 1.4.0 (#5673).
+
+* Issues: #5665.
+  While no broker could be reached, the client could reconnect at a flat rate
+  instead of backing off up to `reconnect.backoff.max.ms`: a needed connection
+  skipped the backoff and, since 2.16.0, each re-bootstrap sequence re-created
+  the brokers without it. The backoff is now kept when a broker is re-created
+  for the same endpoint, and a needed connection no longer skips it.
+  Happening since 1.5.0, more often since 2.16.0 (#5695).
+
+* Fix building the self-contained static library with GNU ar when the
+  source directory path contains a character that ar's script parser
+  rejects, such as the `@` in an npm scoped package path (@maschwenk, #5657).
 
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned
   to a client without a configured consumer group (@dprotaso, #5611).
+
+* Remove the ignored top-level `const` qualifier from the return type of
+  `rd_kafka_TopicPartitionInfo_partition()`. It made `rdkafka.h` trigger
+  `-Wignored-qualifiers` (enabled by `-Wextra`), so applications building with
+  `-Wextra -Werror` failed to compile just by including the header
+  (#5661).
+
+* Fix a stack overflow when parsing `DescribeAcls` and `DeleteAcls` responses
+  with many ACLs, which caused a crash on Alpine (musl) and a hang on macOS,
+  where thread stacks are small. The parsers used `alloca()` for each ACL; the
+  strings are now heap allocated and freed as each ACL is parsed (#5680).
+
+### General fixes
+
+* Issues: #5630.
+  The `librdkafka.redist` NuGet package shipped the GSSAPI build for
+  linux-arm64 Alpine (`alpine-librdkafka.so`), which links `libsasl2`
+  dynamically and fails to load on Alpine images without it. The Alpine
+  mappings now exclude the GSSAPI builds, so the package again contains the
+  build without external dependencies.
+  Happening since 2.16.0 (#5631, @GBNikola).
 
 ### Producer fixes
 
@@ -35,6 +84,21 @@ libcurl 8.22.0 → 8.23.0 (source/autoconf), 8.21.0 → 8.23.0 (vcpkg).
   and only assign each count once its allocation has succeeded, so a
   failed allocation can never leave a non-zero count beside a `NULL`
   pointer (#5580, @shoemoney).
+
+* Fix an integer overflow in the exponential backoff between retries of a
+  produced message: from its 26th retry (with the default
+  `retry.backoff.ms`) the backoff could become negative or too short, so the
+  message was retried immediately instead of after `retry.backoff.max.ms`
+  (#5646).
+
+### Consumer fixes
+
+* Fix an integer overflow in the exponential backoff between heartbeat
+  retries of the KIP-848 `consumer` group protocol and of share consumers:
+  from the 32nd consecutive heartbeat without a successful response the
+  backoff could become negative or restart from 1ms, so heartbeats were sent
+  immediately or in quick bursts instead of after `retry.backoff.max.ms`.
+  Happening since 2.4.0, and since 2.15.0 for share consumers (#5656).
 
 
 # librdkafka v2.16.0

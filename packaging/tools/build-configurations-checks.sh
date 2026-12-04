@@ -31,6 +31,10 @@ if [ "$build_tool" = "make" ]; then
 --disable-c11threads --disable-syslog \
 --enable-werror --enable-devel
 cat ./config.h
+elif [ "$build_tool" = "cmake-oos" ]; then
+# Out-of-source build with SSL and plugins enabled.
+cmake -S . -B build
+cmake --build build -j
 else
 cmake -DWITH_SSL=OFF -DWITH_SASL_CYRUS=OFF \
  -DWITH_CURL=OFF -DWITH_ZLIB=OFF \
@@ -38,11 +42,13 @@ cmake -DWITH_SSL=OFF -DWITH_SASL_CYRUS=OFF \
  -DWITH_LIBDL=OFF
 cat ./generated/config.h
 fi
-make -j
+[ "$build_tool" = "cmake-oos" ] || make -j
 
 export CI=true
 if [ "0$build_tool" = "0make" ]; then
 make -j -C tests run_local_quick
+elif [ "0$build_tool" = "0cmake-oos" ]; then
+(cd build && ctest -VV -R RdKafkaTestBrokerLessQuick --output-on-failure)
 else
 ctest -VV -R RdKafkaTestBrokerLessQuick --output-on-failure
 fi

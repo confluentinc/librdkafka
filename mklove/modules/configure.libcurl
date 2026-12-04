@@ -21,6 +21,7 @@ function manual_checks {
 
     mkl_meta_set "libcurl" "apk" "curl-dev curl-static"
     mkl_meta_set "libcurl" "deb" "libcurl4-openssl-dev"
+    mkl_meta_set "libcurl" "suse" "libcurl-devel"
     mkl_meta_set "libcurl" "static" "libcurl.a"
     if [[ $MKL_DISTRO == "osx" && $WITH_STATIC_LINKING ]]; then
         mkl_env_append LDFLAGS "-framework CoreFoundation -framework SystemConfiguration"

@@ -109,6 +109,18 @@ static rd_http_error_t *rd_http_error_new_from_buf(int code,
         return herr;
 }
 
+/**
+ * @brief Same as rd_http_error_new() but for the failed curl request result
+ *        \p res: uses the error message that libcurl wrote to \p errbuf, or
+ *        the description of \p res if libcurl did not write one, which it
+ *        does not do for every error.
+ */
+static rd_http_error_t *rd_http_error_new_from_curl(CURLcode res,
+                                                    const char *errbuf) {
+        return rd_http_error_new(-1, "%s",
+                                 *errbuf ? errbuf : curl_easy_strerror(res));
+}
+
 void rd_http_req_destroy(rd_http_req_t *hreq) {
         RD_IF_FREE(hreq->hreq_curl, curl_easy_cleanup);
         RD_IF_FREE(hreq->hreq_buf, rd_buf_destroy_free);
@@ -340,7 +352,7 @@ rd_http_error_t *rd_http_req_perform_sync(rd_http_req_t *hreq) {
 
         res = curl_easy_perform(hreq->hreq_curl);
         if (unlikely(res != CURLE_OK))
-                return rd_http_error_new(-1, "%s", hreq->hreq_curl_errstr);
+                return rd_http_error_new_from_curl(res, hreq->hreq_curl_errstr);
 
         curl_easy_getinfo(hreq->hreq_curl, CURLINFO_RESPONSE_CODE, &code);
         hreq->hreq_code = (int)code;
@@ -813,6 +825,34 @@ int unittest_http_get_params_append(void) {
 }
 
 /**
+ * @brief A failed curl request must get an error string, also when libcurl
+ *        did not write an error message, as it does not for every error.
+ */
+static int unittest_http_error_new_from_curl(void) {
+        rd_http_error_t *herr;
+
+        RD_UT_BEGIN();
+
+        /* No error message from libcurl: use the error code description. */
+        herr = rd_http_error_new_from_curl(CURLE_BAD_FUNCTION_ARGUMENT, "");
+        RD_UT_ASSERT(!strcmp(herr->errstr,
+                             curl_easy_strerror(CURLE_BAD_FUNCTION_ARGUMENT)),
+                     "Expected the curl error code description, got \"%s\"",
+                     herr->errstr);
+        rd_http_error_destroy(herr);
+
+        /* Error message from libcurl: use it as is. */
+        herr = rd_http_error_new_from_curl(
+            CURLE_COULDNT_CONNECT, "Failed to connect to localhost port 1");
+        RD_UT_ASSERT(
+            !strcmp(herr->errstr, "Failed to connect to localhost port 1"),
+            "Expected the libcurl error message, got \"%s\"", herr->errstr);
+        rd_http_error_destroy(herr);
+
+        RD_UT_PASS();
+}
+
+/**
  * @brief Unittest. Requires a (local) webserver to be set with env var
  *        RD_UT_HTTP_URL=http://localhost:1234/some-path
  *
@@ -826,6 +866,7 @@ int unittest_http(void) {
 
         fails += unittest_http_get();
         fails += unittest_http_get_params_append();
+        fails += unittest_http_error_new_from_curl();
 
         return fails;
 }

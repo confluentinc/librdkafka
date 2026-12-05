@@ -40,6 +40,10 @@
   and the OIDC token refresh never sets an empty failure reason.
   Happening since 1.9.0 (@kush300304, #5703).
 
+* Fix the `jwt_bearer` OIDC token refresh setting an uninitialized failure
+  reason when the retrieved token could not be set, which could also stop
+  the token refresh. Happening since 2.11.0 (@kush300304).
+
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned

@@ -930,7 +930,7 @@ void rd_kafka_oidc_token_jwt_bearer_refresh_cb(rd_kafka_t *rk,
                 (const char **)extension_key_value, extension_key_value_cnt,
                 set_token_errstr,
                 sizeof(set_token_errstr)) != RD_KAFKA_RESP_ERR_NO_ERROR) {
-                rd_kafka_oauthbearer_set_token_failure(rk, validate_errstr);
+                rd_kafka_oauthbearer_set_token_failure(rk, set_token_errstr);
         }
 
 done:

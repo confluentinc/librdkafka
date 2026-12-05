@@ -765,6 +765,41 @@ fail:
 }
 
 /**
+ * @brief Set the token refresh failure for a failed token request.
+ *
+ *        rd_kafka_oauthbearer_set_token_failure() rejects an empty error
+ *        string, and then does not schedule the next token refresh, so a
+ *        generic error string with the HTTP code is used if \p errstr is
+ *        empty.
+ *
+ * @returns the error from rd_kafka_oauthbearer_set_token_failure(), which is
+ *          also logged.
+ */
+static rd_kafka_resp_err_t rd_kafka_oidc_token_set_failure(rd_kafka_t *rk,
+                                                           const char *errstr,
+                                                           int http_code) {
+        char generic_errstr[128];
+        rd_kafka_resp_err_t err;
+
+        if (!*errstr) {
+                rd_snprintf(generic_errstr, sizeof(generic_errstr),
+                            "Token request failed without an error message "
+                            "(HTTP code %d)",
+                            http_code);
+                errstr = generic_errstr;
+        }
+
+        err = rd_kafka_oauthbearer_set_token_failure(rk, errstr);
+        if (err)
+                rd_kafka_log(rk, LOG_ERR, "OIDC",
+                             "Failed to set the token refresh failure "
+                             "\"%s\": %s",
+                             errstr, rd_kafka_err2str(err));
+
+        return err;
+}
+
+/**
  * @brief Implementation of JWT token refresh callback function.
  *        Creates a JWT assertion, exchanges it for an access token,
  *        and sets the token for SASL OAUTHBEARER authentication.
@@ -849,7 +884,7 @@ void rd_kafka_oidc_token_jwt_bearer_refresh_cb(rd_kafka_t *rk,
                     "Failed to retrieve JWT token from \"%s\": %s (%d)",
                     rk->rk_conf.sasl.oauthbearer.token_endpoint_url,
                     herr->errstr, herr->code);
-                rd_kafka_oauthbearer_set_token_failure(rk, herr->errstr);
+                rd_kafka_oidc_token_set_failure(rk, herr->errstr, herr->code);
                 rd_http_error_destroy(herr);
                 goto done;
         }
@@ -969,7 +1004,7 @@ void rd_kafka_oidc_token_client_credentials_refresh_cb(
                              "Failed to retrieve OIDC "
                              "token from \"%s\": %s (%d)",
                              token_url, herr->errstr, herr->code);
-                rd_kafka_oauthbearer_set_token_failure(rk, herr->errstr);
+                rd_kafka_oidc_token_set_failure(rk, herr->errstr, herr->code);
                 rd_http_error_destroy(herr);
                 goto done;
         }
@@ -1087,7 +1122,7 @@ void rd_kafka_oidc_token_metadata_azure_imds_refresh_cb(
                              "Failed to retrieve OIDC "
                              "token from \"%s\": %s (%d)",
                              token_endpoint_url, herr->errstr, herr->code);
-                rd_kafka_oauthbearer_set_token_failure(rk, herr->errstr);
+                rd_kafka_oidc_token_set_failure(rk, herr->errstr, herr->code);
                 rd_http_error_destroy(herr);
                 goto done;
         }
@@ -1472,6 +1507,49 @@ static int ut_sasl_oauthbearer_oidc_sub_claim_name(void) {
         RD_UT_PASS();
 }
 
+/**
+ * @brief A token request that failed without an error string must still set
+ *        the token refresh failure, else no token refresh is scheduled
+ *        anymore.
+ */
+static int ut_sasl_oauthbearer_oidc_token_set_failure(void) {
+        static const char *props[] = {"security.protocol",
+                                      "SASL_PLAINTEXT",
+                                      "sasl.mechanisms",
+                                      "OAUTHBEARER",
+                                      "enable.sasl.oauthbearer.unsecure.jwt",
+                                      "true",
+                                      "sasl.oauthbearer.config",
+                                      "principal=admin",
+                                      NULL};
+        const char **prop;
+        rd_kafka_conf_t *conf;
+        rd_kafka_t *rk;
+        rd_kafka_resp_err_t err;
+        char errstr[512];
+
+        RD_UT_BEGIN();
+
+        conf = rd_kafka_conf_new();
+        for (prop = props; *prop; prop += 2)
+                RD_UT_ASSERT(rd_kafka_conf_set(conf, prop[0], prop[1], errstr,
+                                               sizeof(errstr)) ==
+                                 RD_KAFKA_CONF_OK,
+                             "%s", errstr);
+
+        rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf, errstr, sizeof(errstr));
+        RD_UT_ASSERT(rk, "Failed to create client: %s", errstr);
+
+        err = rd_kafka_oidc_token_set_failure(rk, "", -1);
+        rd_kafka_destroy(rk);
+
+        RD_UT_ASSERT(!err,
+                     "Expected the token refresh failure to be set, got %s",
+                     rd_kafka_err2str(err));
+
+        RD_UT_PASS();
+}
+
 
 /**
  * @brief make sure the jwt is able to be extracted from HTTP(S) requests
@@ -1484,6 +1562,7 @@ int unittest_sasl_oauthbearer_oidc(void) {
         fails += ut_sasl_oauthbearer_oidc_post_fields();
         fails += ut_sasl_oauthbearer_oidc_post_fields_with_empty_scope();
         fails += ut_sasl_oauthbearer_oidc_sub_claim_name();
+        fails += ut_sasl_oauthbearer_oidc_token_set_failure();
         return fails;
 }
 

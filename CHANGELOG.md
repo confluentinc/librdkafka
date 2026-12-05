@@ -31,6 +31,15 @@
   source directory path contains a character that ar's script parser
   rejects, such as the `@` in an npm scoped package path (@maschwenk, #5657).
 
+* Fix the OIDC token refresh stopping for good after a token request failed
+  without an error message from libcurl, logged as
+  `Failed to retrieve OIDC token from "<url>":  (-1)`: the empty failure
+  reason was rejected before the next token refresh was scheduled, so the
+  client could no longer authenticate once its token expired. The
+  description of the curl error is now used when libcurl gives no message,
+  and the OIDC token refresh never sets an empty failure reason.
+  Happening since 1.9.0 (@kush300304, #5703).
+
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned

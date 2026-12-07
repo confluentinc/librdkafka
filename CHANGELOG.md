@@ -2,6 +2,12 @@
 
 ## Enhancements
 
+* Add `rd_kafka_header_get_all_with_name_size()`, which also returns the size
+  of each header name. A Kafka header name may contain zero bytes, and the
+  null-terminated name that `rd_kafka_header_get_all()` returns ends at the
+  first one. The C++ `Headers::get_all()` now uses it, so its keys hold the
+  whole name.
+
 * Support client-side throttling
   ([KIP-219](https://cwiki.apache.org/confluence/display/KAFKA/KIP-219+-+Improve+quota+communication))
   for Produce and Fetch requests only. When a broker throttles a client because
@@ -15,6 +21,11 @@
 ## Fixes
 
 ### General fixes
+
+* `rd_kafka_header_remove()` removed every header whose name began with the
+  given name followed by a zero byte, as well as the headers with exactly that
+  name; removing `""` removed every header whose name starts with a zero byte.
+  It now removes only the headers whose whole name matches.
 
 * Fix the bundled zlib being built without optimisation, which slowed down
   gzip compression in self-contained builds. Happening since 1.4.0 (#5673).

@@ -338,6 +338,101 @@ static rd_kafka_resp_err_t on_new(rd_kafka_t *rk,
 }
 
 
+/**
+ * @brief Header names are length-prefixed and may contain zero bytes:
+ *        reading, looking up and removing headers must use the whole name,
+ *        never the null-terminated prefix.
+ */
+static void do_test_header_name_with_zero_byte(void) {
+        static const char tenant_id[] = {'t', 'e',  'n', 'a', 'n',
+                                         't', '\0', 'i', 'd'};
+        static const char zero_lead[] = {'\0', 'x'};
+        struct expect_header {
+                const char *name;
+                size_t name_size;
+                const char *value;
+        } expected[] = {
+            {tenant_id, sizeof(tenant_id), "orders"},
+            {"tenant", 6, "acme"},
+            {tenant_id, sizeof(tenant_id), "invoices"},
+            {zero_lead, sizeof(zero_lead), "lead"},
+        };
+        const size_t expected_cnt = sizeof(expected) / sizeof(expected[0]);
+        rd_kafka_headers_t *hdrs  = rd_kafka_headers_new(4);
+        rd_kafka_headers_t *copied;
+        rd_kafka_resp_err_t err;
+        const char *name;
+        size_t name_size;
+        const void *value;
+        size_t size;
+        size_t idx;
+
+        SUB_TEST_QUICK();
+
+        for (idx = 0; idx < expected_cnt; idx++)
+                rd_kafka_header_add(hdrs, expected[idx].name,
+                                    (ssize_t)expected[idx].name_size,
+                                    expected[idx].value, -1);
+
+        /* The copy keeps each whole name. */
+        copied = rd_kafka_headers_copy(hdrs);
+        rd_kafka_headers_destroy(hdrs);
+        hdrs = copied;
+
+        for (idx = 0; !rd_kafka_header_get_all_with_name_size(
+                 hdrs, idx, &name, &name_size, &value, &size);
+             idx++) {
+                TEST_ASSERT(idx < expected_cnt, "unexpected header #%" PRIusz,
+                            idx);
+                TEST_ASSERT(name_size == expected[idx].name_size &&
+                                !memcmp(name, expected[idx].name, name_size),
+                            "header #%" PRIusz ": expected a name of %" PRIusz
+                            " bytes, got %" PRIusz " bytes",
+                            idx, expected[idx].name_size, name_size);
+                TEST_ASSERT(name[name_size] == '\0',
+                            "header #%" PRIusz ": name not null-terminated",
+                            idx);
+                TEST_ASSERT(size == strlen(expected[idx].value) &&
+                                !memcmp(value, expected[idx].value, size),
+                            "header #%" PRIusz ": expected value %s", idx,
+                            expected[idx].value);
+        }
+        TEST_ASSERT(idx == expected_cnt,
+                    "expected %" PRIusz " headers, iterated %" PRIusz,
+                    expected_cnt, idx);
+
+        /* Looking up "tenant" finds the header named exactly "tenant". */
+        err = rd_kafka_header_get_last(hdrs, "tenant", &value, &size);
+        TEST_ASSERT(!err, "get_last(tenant): %s", rd_kafka_err2str(err));
+        TEST_ASSERT(size == 4 && !memcmp(value, "acme", 4),
+                    "get_last(tenant): expected acme");
+        err = rd_kafka_header_get(hdrs, 1, "tenant", &value, &size);
+        TEST_ASSERT(err == RD_KAFKA_RESP_ERR__NOENT,
+                    "get(tenant, 1): expected NOENT, got %s",
+                    rd_kafka_err2str(err));
+
+        /* Removing "tenant" keeps "tenant\0id". */
+        err = rd_kafka_header_remove(hdrs, "tenant");
+        TEST_ASSERT(!err, "remove(tenant): %s", rd_kafka_err2str(err));
+        TEST_ASSERT(rd_kafka_header_cnt(hdrs) == 3,
+                    "remove(tenant): expected 3 headers, got %" PRIusz,
+                    rd_kafka_header_cnt(hdrs));
+
+        /* Removing "" keeps a name that starts with a zero byte. */
+        err = rd_kafka_header_remove(hdrs, "");
+        TEST_ASSERT(err == RD_KAFKA_RESP_ERR__NOENT,
+                    "remove(\"\"): expected NOENT, got %s",
+                    rd_kafka_err2str(err));
+        TEST_ASSERT(rd_kafka_header_cnt(hdrs) == 3,
+                    "remove(\"\"): expected 3 headers, got %" PRIusz,
+                    rd_kafka_header_cnt(hdrs));
+
+        rd_kafka_headers_destroy(hdrs);
+
+        SUB_TEST_PASS();
+}
+
+
 int main_0072_headers_ut(int argc, char **argv) {
         const char *topic = test_mk_topic_name(__FUNCTION__ + 5, 0);
         rd_kafka_t *rk;
@@ -443,6 +538,8 @@ int main_0072_headers_ut(int argc, char **argv) {
         rd_kafka_flush(rk, 5000);
 
         rd_kafka_destroy(rk);
+
+        do_test_header_name_with_zero_byte();
 
         return 0;
 }

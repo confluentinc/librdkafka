@@ -1409,6 +1409,9 @@ RD_EXPORT rd_kafka_resp_err_t rd_kafka_header_add(rd_kafka_headers_t *hdrs,
 /**
  * @brief Remove all headers for the given key (if any).
  *
+ * A header is removed only when its whole name equals \p name: a header
+ * whose name merely starts with \p name followed by a zero byte is kept.
+ *
  * @returns RD_KAFKA_RESP_ERR__READ_ONLY if the headers are read-only,
  *          RD_KAFKA_RESP_ERR__NOENT if no matching headers were found,
  *          else RD_KAFKA_RESP_ERR_NO_ERROR if headers were removed.
@@ -1474,6 +1477,46 @@ rd_kafka_header_get_all(const rd_kafka_headers_t *hdrs,
                         const char **namep,
                         const void **valuep,
                         size_t *sizep);
+
+
+/**
+ * @brief Iterator for all headers that also returns each name's size.
+ *
+ *        Same semantics as rd_kafka_header_get_all(), and in addition sets
+ *        \p name_sizep to the size of the name.
+ *
+ * A Kafka header name is length-prefixed and may contain zero bytes, which
+ * rd_kafka_header_get_all() cannot express: its null-terminated \p namep
+ * ends at the first zero byte. Use this function to read the whole name.
+ *
+ * @param hdrs       Headers to iterate.
+ * @param idx        Iterator index, start at 0 and increment by one for each
+ *                   call as long as RD_KAFKA_RESP_ERR_NO_ERROR is returned.
+ * @param namep      (out) Set to a const pointer to the name, followed by a
+ *                   null-terminator that is not accounted for in
+ *                   \p name_sizep.
+ * @param name_sizep (out) Set to the name's size in bytes (not including the
+ *                   null-terminator).
+ * @param valuep     (out) Set to a (null-terminated) const pointer to the
+ *                   value (may be NULL).
+ * @param sizep      (out) Set to the value's size (not including
+ *                   null-terminator).
+ *
+ * @returns RD_KAFKA_RESP_ERR_NO_ERROR if a header exists at \p idx, else
+ *          RD_KAFKA_RESP_ERR__NOENT.
+ *
+ * @remark The returned pointers are only valid as long as the headers list
+ *         and the header item are valid.
+ *
+ * @sa rd_kafka_header_get_all()
+ */
+RD_EXPORT rd_kafka_resp_err_t
+rd_kafka_header_get_all_with_name_size(const rd_kafka_headers_t *hdrs,
+                                       size_t idx,
+                                       const char **namep,
+                                       size_t *name_sizep,
+                                       const void **valuep,
+                                       size_t *sizep);
 
 
 

@@ -25,8 +25,17 @@ SMOKE_TESTS?=0000,0001,0004,0012,0017,0022,0030,0039,0049,0087,0103
 
 -include ../Makefile.config
 
+ifeq ($(WITH_CXX),n)
+# C++ support is disabled: only build the C tests.
+TESTSRCS_CXX =
+OBJS	 := $(filter-out testcpp.o,$(OBJS))
+LIBS	 := $(filter-out -lrdkafka++,$(LIBS))
+TEST_LIBDEPS = ../src/librdkafka.a
+else
 # Use C++ compiler as linker
 CC_LD=$(CXX)
+TEST_LIBDEPS = ../src/librdkafka.a ../src-cpp/librdkafka++.a
+endif
 
 all: $(BIN) run_par
 
@@ -99,7 +108,7 @@ delete_topics:
 
 build: $(BIN) interceptor_test
 
-test.o: ../src/librdkafka.a ../src-cpp/librdkafka++.a interceptor_test
+test.o: $(TEST_LIBDEPS) interceptor_test
 
 
 

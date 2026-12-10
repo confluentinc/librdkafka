@@ -8,14 +8,24 @@ github:
 semaphore:
   enable: true
   pipeline_enable: false
+  pipeline_files:
+  # Additional pipeline files run to consider for status checks
+  - path: .semaphore/semaphore-integration.yml
+    level: pipeline
   triggers:
   - tags
   - branches
+  - pull_requests
   branches:
   - master
+  # Semaphore pipeline changes go here
   - /semaphore.*/
+  # Prefix branches this way to run the CI before opening a PR
   - /dev_.*/
+  # Feature branches for new features still in development
   - /feature\/.*/
+  # Release branches for backporting fixes
+  - /release\/v\d+\.\d+\.x$/
   tasks:
   - name: verify-linux-packages
     branch: master
@@ -25,6 +35,8 @@ semaphore:
       - name: LIBRDKAFKA_VERSION
         required: true
         description: librdkafka version to verify
+      - name: REPOSITORY_BASE_URL
+        description: repository base URL
   - name: run-all-tests
     branch: master
     scheduled: false

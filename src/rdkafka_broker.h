@@ -106,6 +106,61 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
 
         /* Toppars handled by this broker */
         TAILQ_HEAD(, rd_kafka_toppar_s) rkb_toppars;
+
+        /**
+         * TODO KIP-932: Consider using a map instead of rd_list_t for
+         *               some of the partition lists to optimize
+         *               add/remove performance.
+         */
+        struct {
+                rd_list_t *toppars_in_session; /* List of toppars in the current
+                                                * fetch session. Any new added
+                                                * toppar in rkb_toppars will be
+                                                * added here after successful
+                                                * share fetch request. Any
+                                                * removed toppar from
+                                                * rkb_toppars will be removed
+                                                * from here after successful
+                                                * share fetch request. */
+                rd_list_t
+                    *toppars_to_add; /* TODO KIP-932: Consider using a map
+                                      * for performance improvements. List
+                                      * of toppars that are to be added to
+                                      * the fetch session. `adding_toppars`
+                                      * are removed from this when fetch
+                                      * request is successful. */
+
+                rd_list_t
+                    *adding_toppars; /* List of toppars that are being added to
+                                      * the session. These are already sent in
+                                      * the fetch request. Will be removed from
+                                      * `toppars_to_add` when fetch request is
+                                      * successful. This is cleared and set to
+                                      * NULL after the response.
+                                      */
+
+                rd_list_t
+                    *toppars_to_forget; /* TODO KIP-932: Consider using a map
+                                         * for performance improvements. List
+                                         * of toppars that are removed from
+                                         * the session. `forgetting_toppars`
+                                         * are removed from this when fetch
+                                         * request is successful. */
+
+                rd_list_t *forgetting_toppars; /* List of toppars that are being
+                                                * removed from the session.
+                                                * These are already sent in the
+                                                * fetch request. Will be removed
+                                                * from `toppars_to_forget` when
+                                                * fetch request is successful.
+                                                * This is cleared and set to
+                                                * NULL after the response.
+                                                */
+                int32_t epoch;                 /* Current fetch session
+                                                * epoch, or -1 if leaving the session
+                                                */
+        } rkb_share_fetch_session;
+
         int rkb_toppar_cnt;
 
         /* Active toppars that are eligible for:
@@ -126,6 +181,19 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
 
         rd_ts_t rkb_ts_fetch_backoff;
         int rkb_fetching;
+
+        rd_atomic64_t rkb_ts_throttle_until; /* KIP-219: rd_clock() time until
+                                              * which the broker throttled this
+                                              * client. Raised by the broker
+                                              * thread when it serves the
+                                              * THROTTLE_UPDATE op of a
+                                              * response, but not for versions
+                                              * older than the KIP-219 boundary
+                                              * of that request type. Only
+                                              * moves forward, reset when the
+                                              * nodename changes. Written with
+                                              * rkb_lock held, read without
+                                              * it. */
 
         rd_kafka_broker_state_t rkb_state; /**< Current broker state */
 
@@ -220,12 +288,19 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
                         rd_avg_t rkb_avg_rtt;      /* Current RTT avg */
                         rd_avg_t rkb_avg_throttle; /* Current throttle avg */
                         rd_avg_t
-                            rkb_avg_outbuf_latency;       /**< Current latency
-                                                           *   between buf_enq0
-                                                           *   and writing to socket
-                                                           */
-                        rd_avg_t rkb_avg_fetch_latency;   /**< Current fetch
-                                                           *   latency avg */
+                            rkb_avg_outbuf_latency;     /**< Current latency
+                                                         *   between buf_enq0
+                                                         *   and writing to socket
+                                                         */
+                        rd_avg_t rkb_avg_fetch_latency; /**< Current fetch
+                                                         *   latency avg */
+                        rd_avg_t rkb_avg_share_fetch_latency; /**< Current share
+                                                               *   fetch latency
+                                                               *   avg */
+                        rd_avg_t rkb_avg_share_fetch_size;    /**< Current share
+                                                               *   fetch response
+                                                               *   size avg
+                                                               *   (bytes) */
                         rd_avg_t rkb_avg_produce_latency; /**< Current produce
                                                            *   latency avg */
                 } rd_avg_current;
@@ -238,6 +313,14 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
                                                           *   latency avg */
                         rd_avg_t rkb_avg_fetch_latency;  /**< Rolled over fetch
                                                           *   latency avg */
+                        rd_avg_t
+                            rkb_avg_share_fetch_latency; /**< Rolled over
+                                                          *   share fetch
+                                                          *   latency avg */
+                        rd_avg_t
+                            rkb_avg_share_fetch_size; /**< Rolled over
+                                                       *   share fetch response
+                                                       *   size avg (bytes) */
                         rd_avg_t
                             rkb_avg_produce_latency; /**< Rolled over produce
                                                       *   latency avg */
@@ -298,6 +381,11 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
 
         /**< Current, exponentially increased, reconnect backoff. */
         int rkb_reconnect_backoff_ms;
+
+        /** Logical brokers only: nodename of the last connection attempt,
+         *  i.e. the host the reconnect backoff was built against.
+         *  Broker thread only. */
+        char rkb_reconnect_nodename[RD_KAFKA_NODENAME_SIZE];
 
         /**< Absolute timestamp of next allowed reconnect. */
         rd_ts_t rkb_ts_reconnect;
@@ -387,6 +475,43 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
 
         /** > 0 if this broker thread is terminating */
         rd_atomic32_t termination_in_progress;
+
+        /**
+         * Whether a share fetch should_fetch set is enqueued on
+         * this broker's op queue or not.
+         */
+        rd_bool_t rkb_share_fetch_enqueued;
+
+        rd_list_t
+            *rkb_share_async_ack_details; /**< Pending ack batches for
+                                           *   this broker (as partition
+                                           *   leader). Type:
+                                           *   rd_kafka_share_ack_batches_t*.
+                                           *   Allocated by main thread
+                                           *   FANOUT handler, moved to
+                                           *   SHARE_FETCH op and set to
+                                           *   NULL. Freed by broker
+                                           *   thread after use.
+                                           *   @locality main thread */
+
+        /**
+         * Pending commit_sync ack details for this broker.
+         * Stored when a commit_sync request arrives but the broker
+         * already has an inflight request. Takes priority over
+         * rkb_share_async_ack_details when dispatching.
+         * @locality main thread
+         */
+        struct {
+                rd_list_t *sync_ack_details;    /**< Ack batches waiting to be
+                                                 *   sent. Type:
+                                                 *   rd_kafka_share_ack_batches_t*.
+                                                 */
+                rd_ts_t abs_timeout;            /**< Absolute timeout from
+                                                 *   the commit_sync request. */
+                int64_t commit_sync_request_id; /**< Request ID this
+                                                 *   pending data
+                                                 *   belongs to. */
+        } rkb_pending_commit_sync;
 };
 
 #define rd_kafka_broker_keep(rkb) rd_refcnt_add(&(rkb)->rkb_refcnt)
@@ -606,6 +731,10 @@ rd_kafka_broker_t *rd_kafka_broker_add_logical(rd_kafka_t *rk,
 void rd_kafka_broker_set_nodename(rd_kafka_broker_t *rkb,
                                   rd_kafka_broker_t *from_rkb);
 
+void rd_kafka_nodename_to_hostname(const char *nodename,
+                                   char *dest,
+                                   size_t dsize);
+
 void rd_kafka_broker_connect_up(rd_kafka_broker_t *rkb);
 void rd_kafka_broker_connect_done(rd_kafka_broker_t *rkb, const char *errstr);
 
@@ -738,6 +867,23 @@ void rd_kafka_broker_start_reauth_cb(rd_kafka_timers_t *rkts, void *rkb);
 void rd_kafka_broker_decommission(rd_kafka_t *rk,
                                   rd_kafka_broker_t *rkb,
                                   rd_list_t *wait_thrds);
+
+void rd_kafka_brokers_decommission_list(rd_kafka_t *rk, rd_list_t *brokers);
+
+void rd_kafka_brokers_decommission_non_logical(rd_kafka_t *rk,
+                                               const char *reason);
+
+/**
+ * @returns the absolute time until which the broker has throttled this client,
+ *          or 0 if it has not. A time in the past means the throttle time has
+ *          passed.
+ *
+ * @locality any
+ */
+static RD_INLINE RD_UNUSED rd_ts_t
+rd_kafka_broker_throttle_until(rd_kafka_broker_t *rkb) {
+        return (rd_ts_t)rd_atomic64_get(&rkb->rkb_ts_throttle_until);
+}
 
 int unittest_broker(void);
 

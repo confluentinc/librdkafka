@@ -44,6 +44,11 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L /* for timespec on solaris */
 #endif
+#else
+#ifndef _CRT_RAND_S
+#define _CRT_RAND_S  /* for rand_s() on MSVC. It needs to be defined before    \
+                      * including <stdlib.h>. */
+#endif
 #endif
 
 #include <stdio.h>
@@ -227,6 +232,12 @@ static RD_INLINE RD_UNUSED char *rd_strndup(const char *s, size_t len) {
 #define RD_ARRAYSIZE(A)           RD_ARRAY_SIZE(A)
 #define RD_SIZEOF(TYPE, MEMBER)   sizeof(((TYPE *)NULL)->MEMBER)
 #define RD_OFFSETOF(TYPE, MEMBER) ((size_t) & (((TYPE *)NULL)->MEMBER))
+/** Array foreach */
+#define RD_ARRAY_FOREACH_INDEX(ELEM, ARRAY, INDEX)                             \
+        for ((INDEX = 0, (ELEM) = (ARRAY)[INDEX]);                             \
+             INDEX < RD_ARRAY_SIZE(ARRAY);                                     \
+             (ELEM) =                                                          \
+                 (++INDEX < RD_ARRAY_SIZE(ARRAY) ? (ARRAY)[INDEX] : (ELEM)))
 
 /**
  * Returns the 'I'th array element from static sized array 'A'
@@ -406,14 +417,17 @@ static RD_INLINE RD_UNUSED int rd_refcnt_get(rd_refcnt_t *R) {
                  rd_refcnt_get(R), (R), WHAT, __FUNCTION__, __LINE__),         \
          rd_refcnt_sub0(R))
 
-#define rd_refcnt_sub(R)                                                       \
+#define rd_refcnt_sub_fl(FUNC, LINE, R)                                        \
         (fprintf(stderr, "REFCNT DEBUG: %-35s %d -1: %16p: %s:%d\n", #R,       \
-                 rd_refcnt_get(R), (R), __FUNCTION__, __LINE__),               \
+                 rd_refcnt_get(R), (R), (FUNC), (LINE)),                       \
          rd_refcnt_sub0(R))
+
+#define rd_refcnt_sub(R) rd_refcnt_sub_fl(__FUNCTION__, __LINE__, R)
 
 #else
 #define rd_refcnt_add_fl(FUNC, LINE, R) rd_refcnt_add0(R)
 #define rd_refcnt_add(R)                rd_refcnt_add0(R)
+#define rd_refcnt_sub_fl(FUNC, LINE, R) rd_refcnt_sub0(R)
 #define rd_refcnt_sub(R)                rd_refcnt_sub0(R)
 #endif
 

@@ -3,7 +3,7 @@ name: run-all-tests
 
 agent:
   machine:
-    type: s1-prod-ubuntu24-04-amd64-1
+    type: s1-prod-ubuntu24-04-amd64-00
 
 execution_time_limit:
   hours: 3
@@ -24,7 +24,8 @@ global_job_config:
       - ./configure --install-deps --enable-werror --enable-devel
       - make -j all
       - make -j -C tests build
-      - sem-version java 17
+      - sem-version java 25
+      - export JAVA_HOME="$(java -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java.home = //p')"
 
 blocks:
   - name: "Run all tests (x86_64)"
@@ -32,7 +33,7 @@ blocks:
     task:
       agent:
         machine:
-          type: s1-prod-ubuntu24-04-amd64-2
+          type: s1-prod-ubuntu24-04-amd64-1
       prologue:
         commands:
           - if [[ "$TEST_ARCHES" != *"x86_64"* ]]; then exit 0; fi
@@ -43,7 +44,7 @@ blocks:
               value: "False"
           commands:
             - if [[ "$TEST_TYPE" != *"plaintext"* ]]; then exit 0; fi
-            - ./tests/run-all-tests.sh 
+            - ./tests/run-all-tests.sh
         - name: "SSL cluster (x86_64)"
           env_vars:
             - name: TEST_SSL
@@ -56,7 +57,7 @@ blocks:
     task:
       agent:
         machine:
-          type: s1-prod-ubuntu24-04-arm64-2
+          type: s1-prod-ubuntu24-04-arm64-1
       prologue:
         commands:
           - if [[ "$TEST_ARCHES" != *"aarch64"* ]]; then exit 0; fi

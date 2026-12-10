@@ -245,6 +245,9 @@ void rd_kafka_OffsetForLeaderEpochRequest(
     rd_kafka_resp_cb_t *resp_cb,
     void *opaque);
 
+int rd_kafka_handle_OffsetFetch_err_action(rd_kafka_broker_t *rkb,
+                                           rd_kafka_resp_err_t err,
+                                           rd_kafka_buf_t *request);
 
 rd_kafka_resp_err_t
 rd_kafka_handle_OffsetFetch(rd_kafka_t *rk,
@@ -393,6 +396,17 @@ void rd_kafka_ConsumerGroupHeartbeatRequest(
     rd_kafkap_str_t *subscribed_topic_regex,
     const rd_kafkap_str_t *remote_assignor,
     const rd_kafka_topic_partition_list_t *current_assignments,
+    rd_kafka_replyq_t replyq,
+    rd_kafka_resp_cb_t *resp_cb,
+    void *opaque);
+
+void rd_kafka_ShareGroupHeartbeatRequest(
+    rd_kafka_broker_t *rkb,
+    const rd_kafkap_str_t *group_id,
+    const rd_kafkap_str_t *member_id,
+    int32_t member_epoch,
+    const rd_kafkap_str_t *rack_id,
+    const rd_kafka_topic_partition_list_t *subscribed_topics,
     rd_kafka_replyq_t replyq,
     rd_kafka_resp_cb_t *resp_cb,
     void *opaque);
@@ -688,6 +702,24 @@ void rd_kafkap_leader_discovery_set_CurrentLeader(
     int partition_idx,
     int32_t partition_id,
     rd_kafkap_CurrentLeader_t *CurrentLeader);
+
+/**
+ * @brief Per-partition leader-change record collected from a Share*
+ *        response for inline metadata update.
+ *
+ * Populated by Share* response parsers and consumed by
+ * rd_kafkap_share_leader_changes_apply().
+ */
+typedef struct rd_kafkap_share_leader_change_s {
+        rd_kafka_Uuid_t topic_id;
+        int32_t partition;
+        rd_kafkap_CurrentLeader_t current_leader;
+} rd_kafkap_share_leader_change_t;
+
+void rd_kafkap_share_leader_changes_apply(
+    rd_kafka_broker_t *rkb,
+    rd_list_t *leader_changes,
+    rd_kafkap_NodeEndpoints_t *NodeEndpoints);
 
 rd_kafka_resp_err_t
 rd_kafka_GetTelemetrySubscriptionsRequest(rd_kafka_broker_t *rkb,

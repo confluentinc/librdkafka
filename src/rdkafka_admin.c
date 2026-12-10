@@ -31,6 +31,7 @@
 #include "rdkafka_admin.h"
 #include "rdkafka_request.h"
 #include "rdkafka_aux.h"
+#include "rdunittest.h"
 
 #include <stdarg.h>
 
@@ -930,6 +931,12 @@ static void rd_kafka_admin_response_parse(rd_kafka_op_t *rko) {
         char errstr[512];
 
         if (rko->rko_err) {
+                if (rko->rko_err == RD_KAFKA_RESP_ERR__DESTROY_BROKER)
+                        /* The broker handle was decommissioned while the
+                         * request was in flight (re-bootstrap, or broker
+                         * gone from metadata): report it as the lost
+                         * connection it is, the caller should retry. */
+                        rko->rko_err = RD_KAFKA_RESP_ERR__TRANSPORT;
                 rd_kafka_admin_result_fail(rko, rko->rko_err,
                                            "%s worker request failed: %s",
                                            rd_kafka_op2str(rko->rko_type),
@@ -977,6 +984,9 @@ static void rd_kafka_admin_coord_response_parse(rd_kafka_t *rk,
                 return;
 
         if (err) {
+                if (err == RD_KAFKA_RESP_ERR__DESTROY_BROKER)
+                        /* See rd_kafka_admin_response_parse(). */
+                        err = RD_KAFKA_RESP_ERR__TRANSPORT;
                 rd_kafka_admin_result_fail(
                     rko, err, "%s worker coordinator request failed: %s",
                     rd_kafka_op2str(rko->rko_type), rd_kafka_err2str(err));
@@ -2089,7 +2099,8 @@ rd_kafka_CreateTopicsResponse_parse(rd_kafka_op_t *rko_req,
         if (rd_kafka_buf_ApiVersion(reply) >= 2) {
                 int32_t Throttle_Time;
                 rd_kafka_buf_read_i32(reply, &Throttle_Time);
-                rd_kafka_op_throttle_time(rkb, rk->rk_rep, Throttle_Time);
+                rd_kafka_op_throttle_time(rkb, rk->rk_rep, reply,
+                                          Throttle_Time);
         }
 
         /* #topics */
@@ -2314,11 +2325,12 @@ rd_kafka_DeleteTopicsResponse_parse(rd_kafka_op_t *rko_req,
         if (rd_kafka_buf_ApiVersion(reply) >= 1) {
                 int32_t Throttle_Time;
                 rd_kafka_buf_read_i32(reply, &Throttle_Time);
-                rd_kafka_op_throttle_time(rkb, rk->rk_rep, Throttle_Time);
+                rd_kafka_op_throttle_time(rkb, rk->rk_rep, reply,
+                                          Throttle_Time);
         }
 
         /* #topics */
-        rd_kafka_buf_read_i32(reply, &topic_cnt);
+        rd_kafka_buf_read_arraycnt(reply, &topic_cnt, RD_KAFKAP_TOPICS_MAX);
 
         if (topic_cnt > rd_list_cnt(&rko_req->rko_u.admin_request.args))
                 rd_kafka_buf_parse_fail(
@@ -2342,6 +2354,7 @@ rd_kafka_DeleteTopicsResponse_parse(rd_kafka_op_t *rko_req,
 
                 rd_kafka_buf_read_str(reply, &ktopic);
                 rd_kafka_buf_read_i16(reply, &error_code);
+                rd_kafka_buf_skip_tags(reply);
 
                 /* For non-blocking DeleteTopicsRequests the broker
                  * will returned REQUEST_TIMED_OUT for topics
@@ -2588,10 +2601,10 @@ rd_kafka_CreatePartitionsResponse_parse(rd_kafka_op_t *rko_req,
         int32_t Throttle_Time;
 
         rd_kafka_buf_read_i32(reply, &Throttle_Time);
-        rd_kafka_op_throttle_time(rkb, rk->rk_rep, Throttle_Time);
+        rd_kafka_op_throttle_time(rkb, rk->rk_rep, reply, Throttle_Time);
 
         /* #topics */
-        rd_kafka_buf_read_i32(reply, &topic_cnt);
+        rd_kafka_buf_read_arraycnt(reply, &topic_cnt, RD_KAFKAP_PARTITIONS_MAX);
 
         if (topic_cnt > rd_list_cnt(&rko_req->rko_u.admin_request.args))
                 rd_kafka_buf_parse_fail(
@@ -2618,6 +2631,8 @@ rd_kafka_CreatePartitionsResponse_parse(rd_kafka_op_t *rko_req,
                 rd_kafka_buf_read_str(reply, &ktopic);
                 rd_kafka_buf_read_i16(reply, &error_code);
                 rd_kafka_buf_read_str(reply, &error_msg);
+                rd_kafka_buf_skip_tags(reply);
+
 
                 /* For non-blocking CreatePartitionsRequests the broker
                  * will returned REQUEST_TIMED_OUT for topics
@@ -3191,7 +3206,7 @@ rd_kafka_AlterConfigsResponse_parse(rd_kafka_op_t *rko_req,
         int32_t Throttle_Time;
 
         rd_kafka_buf_read_i32(reply, &Throttle_Time);
-        rd_kafka_op_throttle_time(rkb, rk->rk_rep, Throttle_Time);
+        rd_kafka_op_throttle_time(rkb, rk->rk_rep, reply, Throttle_Time);
 
         rd_kafka_buf_read_arraycnt(reply, &res_cnt, RD_KAFKAP_CONFIGS_MAX);
 
@@ -3388,7 +3403,7 @@ rd_kafka_IncrementalAlterConfigsResponse_parse(rd_kafka_op_t *rko_req,
         int32_t Throttle_Time;
 
         rd_kafka_buf_read_i32(reply, &Throttle_Time);
-        rd_kafka_op_throttle_time(rkb, rk->rk_rep, Throttle_Time);
+        rd_kafka_op_throttle_time(rkb, rk->rk_rep, reply, Throttle_Time);
 
         rd_kafka_buf_read_arraycnt(reply, &res_cnt, RD_KAFKAP_CONFIGS_MAX);
 
@@ -3664,7 +3679,7 @@ rd_kafka_DescribeConfigsResponse_parse(rd_kafka_op_t *rko_req,
         rd_kafka_ConfigEntry_t *entry     = NULL;
 
         rd_kafka_buf_read_i32(reply, &Throttle_Time);
-        rd_kafka_op_throttle_time(rkb, rk->rk_rep, Throttle_Time);
+        rd_kafka_op_throttle_time(rkb, rk->rk_rep, reply, Throttle_Time);
 
         /* #resources */
         rd_kafka_buf_read_i32(reply, &res_cnt);
@@ -4066,10 +4081,10 @@ rd_kafka_DeleteRecordsResponse_parse(rd_kafka_op_t *rko_req,
             RD_KAFKA_TOPIC_PARTITION_FIELD_END};
         offsets = rd_kafka_buf_read_topic_partitions(
             reply, rd_false /*don't use topic_id*/, rd_true, 0, fields);
+
         if (!offsets)
                 rd_kafka_buf_parse_fail(reply,
                                         "Failed to parse topic partitions");
-
 
         rko_result = rd_kafka_admin_result_new(rko_req);
         rd_list_init(&rko_result->rko_u.admin_result.results, 1,
@@ -4760,7 +4775,7 @@ rd_kafka_DeleteGroupsResponse_parse(rd_kafka_op_t *rko_req,
         rd_kafka_buf_read_throttle_time(reply);
 
         /* #group_error_codes */
-        rd_kafka_buf_read_i32(reply, &group_cnt);
+        rd_kafka_buf_read_arraycnt(reply, &group_cnt, RD_KAFKAP_GROUPS_MAX);
 
         if (group_cnt > rd_list_cnt(&rko_req->rko_u.admin_request.args))
                 rd_kafka_buf_parse_fail(
@@ -4781,6 +4796,7 @@ rd_kafka_DeleteGroupsResponse_parse(rd_kafka_op_t *rko_req,
 
                 rd_kafka_buf_read_str(reply, &kgroup);
                 rd_kafka_buf_read_i16(reply, &error_code);
+                rd_kafka_buf_skip_tags(reply);
 
                 groupres = rd_kafka_group_result_new(
                     kgroup.str, RD_KAFKAP_STR_LEN(&kgroup), NULL,
@@ -5450,6 +5466,8 @@ rd_kafka_CreateAclsResponse_parse(rd_kafka_op_t *rko_req,
 
                 rd_kafka_buf_read_str(reply, &error_msg);
 
+                rd_kafka_buf_skip_tags(reply);
+
                 if (error_code) {
                         if (RD_KAFKAP_STR_LEN(&error_msg) == 0)
                                 errstr = (char *)rd_kafka_err2str(error_code);
@@ -5545,6 +5563,7 @@ rd_kafka_DescribeAclsResponse_parse(rd_kafka_op_t *rko_req,
         int i;
         int j;
         rd_kafka_AclBinding_t *acl = NULL;
+        char *res_name             = NULL;
         int16_t error_code;
         rd_kafkap_str_t error_msg;
 
@@ -5571,14 +5590,13 @@ rd_kafka_DescribeAclsResponse_parse(rd_kafka_op_t *rko_req,
         for (i = 0; i < (int)res_cnt; i++) {
                 int8_t res_type = RD_KAFKA_RESOURCE_UNKNOWN;
                 rd_kafkap_str_t kres_name;
-                char *res_name;
                 int8_t resource_pattern_type =
                     RD_KAFKA_RESOURCE_PATTERN_LITERAL;
                 int32_t acl_cnt;
 
                 rd_kafka_buf_read_i8(reply, &res_type);
                 rd_kafka_buf_read_str(reply, &kres_name);
-                RD_KAFKAP_STR_DUPA(&res_name, &kres_name);
+                res_name = RD_KAFKAP_STR_DUP(&kres_name);
 
                 if (rd_kafka_buf_ApiVersion(reply) >= 1) {
                         rd_kafka_buf_read_i8(reply, &resource_pattern_type);
@@ -5620,8 +5638,10 @@ rd_kafka_DescribeAclsResponse_parse(rd_kafka_op_t *rko_req,
                         rd_kafka_buf_read_str(reply, &khost);
                         rd_kafka_buf_read_i8(reply, &operation);
                         rd_kafka_buf_read_i8(reply, &permission_type);
-                        RD_KAFKAP_STR_DUPA(&principal, &kprincipal);
-                        RD_KAFKAP_STR_DUPA(&host, &khost);
+                        rd_kafka_buf_skip_tags(reply);
+
+                        principal = RD_KAFKAP_STR_DUP(&kprincipal);
+                        host      = RD_KAFKAP_STR_DUP(&khost);
 
                         if (operation <= RD_KAFKA_ACL_OPERATION_UNKNOWN ||
                             operation >= RD_KAFKA_ACL_OPERATION__CNT) {
@@ -5652,7 +5672,16 @@ rd_kafka_DescribeAclsResponse_parse(rd_kafka_op_t *rko_req,
 
                         rd_list_add(&rko_result->rko_u.admin_result.results,
                                     acl);
+
+                        /* AclBinding_new0() made its own copies. */
+                        rd_free(principal);
+                        rd_free(host);
                 }
+
+                rd_kafka_buf_skip_tags(reply);
+
+                rd_free(res_name);
+                res_name = NULL;
         }
 
         *rko_resultp = rko_result;
@@ -5660,6 +5689,7 @@ rd_kafka_DescribeAclsResponse_parse(rd_kafka_op_t *rko_req,
         return RD_KAFKA_RESP_ERR_NO_ERROR;
 
 err_parse:
+        RD_IF_FREE(res_name, rd_free);
         if (rko_result)
                 rd_kafka_op_destroy(rko_result);
 
@@ -6032,9 +6062,9 @@ rd_kafka_UserScramCredentialUpsertion_new(const char *username,
                 alteration->alteration.upsertion.salt =
                     rd_kafkap_bytes_new(salt, salt_size);
         } else {
-#if WITH_SSL && OPENSSL_VERSION_NUMBER >= 0x10101000L
+#if HAVE_SECURE_RAND_BYTES
                 unsigned char random_salt[64];
-                if (RAND_priv_bytes(random_salt, sizeof(random_salt)) == 1) {
+                if (rd_rand_bytes(random_salt, sizeof(random_salt))) {
                         alteration->alteration.upsertion.salt =
                             rd_kafkap_bytes_new(random_salt,
                                                 sizeof(random_salt));
@@ -6632,22 +6662,14 @@ rd_kafka_DeleteAclsResponse_parse(rd_kafka_op_t *rko_req,
                         int8_t permission_type =
                             RD_KAFKA_ACL_PERMISSION_TYPE_UNKNOWN;
                         rd_kafka_AclBinding_t *matching_acl;
-                        char *acl_errstr = NULL;
+                        char *acl_errstr     = NULL;
+                        char *acl_errstr_dup = NULL;
                         char *res_name;
                         char *principal;
                         char *host;
 
                         rd_kafka_buf_read_i16(reply, &acl_error_code);
                         rd_kafka_buf_read_str(reply, &acl_error_msg);
-                        if (acl_error_code) {
-                                if (RD_KAFKAP_STR_IS_NULL(&acl_error_msg) ||
-                                    RD_KAFKAP_STR_LEN(&acl_error_msg) == 0)
-                                        acl_errstr = (char *)rd_kafka_err2str(
-                                            acl_error_code);
-                                else
-                                        RD_KAFKAP_STR_DUPA(&acl_errstr,
-                                                           &acl_error_msg);
-                        }
 
                         rd_kafka_buf_read_i8(reply, &res_type);
                         rd_kafka_buf_read_str(reply, &kres_name);
@@ -6661,9 +6683,20 @@ rd_kafka_DeleteAclsResponse_parse(rd_kafka_op_t *rko_req,
                         rd_kafka_buf_read_str(reply, &khost);
                         rd_kafka_buf_read_i8(reply, &operation);
                         rd_kafka_buf_read_i8(reply, &permission_type);
-                        RD_KAFKAP_STR_DUPA(&res_name, &kres_name);
-                        RD_KAFKAP_STR_DUPA(&principal, &kprincipal);
-                        RD_KAFKAP_STR_DUPA(&host, &khost);
+                        rd_kafka_buf_skip_tags(reply);
+
+                        if (acl_error_code) {
+                                if (RD_KAFKAP_STR_IS_NULL(&acl_error_msg) ||
+                                    RD_KAFKAP_STR_LEN(&acl_error_msg) == 0)
+                                        acl_errstr = (char *)rd_kafka_err2str(
+                                            acl_error_code);
+                                else
+                                        acl_errstr = acl_errstr_dup =
+                                            RD_KAFKAP_STR_DUP(&acl_error_msg);
+                        }
+                        res_name  = RD_KAFKAP_STR_DUP(&kres_name);
+                        principal = RD_KAFKAP_STR_DUP(&kprincipal);
+                        host      = RD_KAFKAP_STR_DUP(&khost);
 
                         if (res_type <= RD_KAFKA_RESOURCE_UNKNOWN ||
                             res_type >= RD_KAFKA_RESOURCE__CNT) {
@@ -6716,7 +6749,15 @@ rd_kafka_DeleteAclsResponse_parse(rd_kafka_op_t *rko_req,
                         rd_list_add(
                             (rd_list_t *)&result_response->matching_acls,
                             (void *)matching_acl);
+
+                        /* AclBinding_new0() made its own copies. */
+                        rd_free(res_name);
+                        rd_free(principal);
+                        rd_free(host);
+                        RD_IF_FREE(acl_errstr_dup, rd_free);
                 }
+
+                rd_kafka_buf_skip_tags(reply);
 
                 rd_list_add(&rko_result->rko_u.admin_result.results,
                             (void *)result_response);
@@ -7567,6 +7608,56 @@ err_parse:
         return RD_KAFKA_RESP_ERR_NO_ERROR;
 }
 
+/**
+ * @brief Compare two ConsumerGroupListing by group_id
+ */
+static int rd_kafka_ConsumerGroupListing_cmp_group_id(const void *a,
+                                                      const void *b) {
+        const rd_kafka_ConsumerGroupListing_t *ga = a, *gb = b;
+        return strcmp(ga->group_id, gb->group_id);
+}
+
+/**
+ * @brief Append groups from \p src to \p dst, skipping duplicates.
+ *
+ * Keeps \p dst sorted by group_id so that subsequent calls can use
+ * bsearch for O(log n) dedup lookups.
+ */
+static void
+rd_kafka_ConsumerGroupListing_list_append_dedup(rd_list_t *dst,
+                                                const rd_list_t *src) {
+        const rd_kafka_ConsumerGroupListing_t *grp;
+        int j;
+        rd_list_t *to_add = NULL;
+
+        if (!rd_list_cnt(src))
+                return;
+
+        /* Ensure dst is sorted for bsearch lookups. */
+        if (!(dst->rl_flags & RD_LIST_F_SORTED))
+                rd_list_sort(dst, rd_kafka_ConsumerGroupListing_cmp_group_id);
+
+        /* Collect pointers to src groups not already in dst.
+         * dst is not modified here so the sorted flag stays valid. */
+        RD_LIST_FOREACH(grp, src, j) {
+                if (rd_list_find(dst, grp,
+                                 rd_kafka_ConsumerGroupListing_cmp_group_id))
+                        continue;
+                if (!to_add)
+                        to_add = rd_list_new(rd_list_cnt(src), NULL);
+                rd_list_add(to_add, (void *)grp);
+        }
+
+        /* Copy new groups into dst and resort. */
+        if (to_add) {
+                rd_list_copy_to(dst, to_add,
+                                rd_kafka_ConsumerGroupListing_copy_opaque,
+                                NULL);
+                rd_list_sort(dst, rd_kafka_ConsumerGroupListing_cmp_group_id);
+                rd_list_destroy(to_add);
+        }
+}
+
 /** @brief Merge the ListConsumerGroups response from a single broker
  *         into the user response list.
  */
@@ -7597,7 +7688,7 @@ rd_kafka_ListConsumerGroups_response_merge(rd_kafka_op_t *rko_fanout,
         }
         if (!rko_partial->rko_err) {
                 int new_valid_count, new_errors_count;
-                const rd_list_t *new_valid_list, *new_errors_list;
+                const rd_list_t *new_errors_list;
                 /* Read the partial result and merge the valid groups
                  * and the errors into the fanout parent result. */
                 newres =
@@ -7606,11 +7697,8 @@ rd_kafka_ListConsumerGroups_response_merge(rd_kafka_op_t *rko_fanout,
                 new_valid_count  = rd_list_cnt(&newres->valid);
                 new_errors_count = rd_list_cnt(&newres->errors);
                 if (new_valid_count) {
-                        new_valid_list = &newres->valid;
-                        rd_list_grow(&res->valid, new_valid_count);
-                        rd_list_copy_to(
-                            &res->valid, new_valid_list,
-                            rd_kafka_ConsumerGroupListing_copy_opaque, NULL);
+                        rd_kafka_ConsumerGroupListing_list_append_dedup(
+                            &res->valid, &newres->valid);
                 }
                 if (new_errors_count) {
                         new_errors_list = &newres->errors;
@@ -8286,6 +8374,7 @@ rd_kafka_DescribeConsumerGroupsResponse_parse(rd_kafka_op_t *rko_req,
                         rd_kafka_buf_read_str(reply, &ClientHost);
                         rd_kafka_buf_read_kbytes(reply, &MemberMetadata);
                         rd_kafka_buf_read_kbytes(reply, &MemberAssignment);
+                        rd_kafka_buf_skip_tags(reply);
                         if (error != NULL)
                                 continue;
 
@@ -8352,6 +8441,8 @@ rd_kafka_DescribeConsumerGroupsResponse_parse(rd_kafka_op_t *rko_req,
                         operations = rd_kafka_AuthorizedOperations_parse(
                             authorized_operations, &operation_cnt);
                 }
+
+                rd_kafka_buf_skip_tags(reply);
 
                 if (error == NULL) {
                         grpdesc = rd_kafka_ConsumerGroupDescription_new(
@@ -9015,7 +9106,7 @@ static void rd_kafka_TopicDescription_free(void *ptr) {
         rd_kafka_TopicDescription_destroy(ptr);
 }
 
-const int rd_kafka_TopicPartitionInfo_partition(
+int rd_kafka_TopicPartitionInfo_partition(
     const rd_kafka_TopicPartitionInfo_t *partition) {
         return partition->partition;
 }
@@ -9789,6 +9880,498 @@ void rd_kafka_ElectLeaders(rd_kafka_t *rk,
         rd_kafka_q_enq(rk->rk_ops, rko);
         if (copied_partitions)
                 rd_kafka_topic_partition_list_destroy(copied_partitions);
+}
+
+/**@}*/
+
+
+/**
+ * @name Unit tests
+ * @{
+ */
+
+/**
+ * @brief Helper to create a mock partial result op containing the given
+ *        group_ids, for testing the merge function.
+ */
+static rd_kafka_op_t *ut_make_ListConsumerGroups_partial(const char **group_ids,
+                                                         int group_cnt) {
+        rd_kafka_op_t *rko_partial;
+        rd_list_t valid, errors;
+        rd_kafka_ListConsumerGroupsResult_t *result;
+        int i;
+
+        rko_partial             = rd_kafka_op_new(RD_KAFKA_OP_ADMIN_RESULT);
+        rko_partial->rko_evtype = RD_KAFKA_EVENT_LISTCONSUMERGROUPS_RESULT;
+        rko_partial->rko_err    = RD_KAFKA_RESP_ERR_NO_ERROR;
+
+        rd_list_init(&valid, group_cnt, rd_kafka_ConsumerGroupListing_free);
+        rd_list_init(&errors, 0, rd_free);
+
+        for (i = 0; i < group_cnt; i++) {
+                rd_list_add(&valid, rd_kafka_ConsumerGroupListing_new(
+                                        group_ids[i], rd_false,
+                                        RD_KAFKA_CONSUMER_GROUP_STATE_STABLE,
+                                        RD_KAFKA_CONSUMER_GROUP_TYPE_CLASSIC));
+        }
+
+        result = rd_kafka_ListConsumerGroupsResult_new(&valid, &errors);
+
+        rd_list_init(&rko_partial->rko_u.admin_result.results, 1,
+                     rd_kafka_ListConsumerGroupsResult_free);
+        rd_list_add(&rko_partial->rko_u.admin_result.results, result);
+
+        rd_list_destroy(&valid);
+        rd_list_destroy(&errors);
+
+        return rko_partial;
+}
+
+/**
+ * @brief Helper to create a mock partial error result op.
+ */
+static rd_kafka_op_t *
+ut_make_ListConsumerGroups_partial_error(rd_kafka_resp_err_t err) {
+        rd_kafka_op_t *rko_partial;
+
+        rko_partial             = rd_kafka_op_new(RD_KAFKA_OP_ADMIN_RESULT);
+        rko_partial->rko_evtype = RD_KAFKA_EVENT_LISTCONSUMERGROUPS_RESULT;
+        rko_partial->rko_err    = err;
+
+        rd_list_init(&rko_partial->rko_u.admin_result.results, 0, NULL);
+
+        return rko_partial;
+}
+
+/**
+ * @brief Helper to create a fanout op for merge testing.
+ */
+static rd_kafka_op_t *ut_make_ListConsumerGroups_fanout(void) {
+        rd_kafka_op_t *rko_fanout;
+
+        rko_fanout = rd_kafka_op_new(RD_KAFKA_OP_ADMIN_FANOUT);
+        rd_list_init(&rko_fanout->rko_u.admin_request.fanout.results, 1,
+                     rd_kafka_ListConsumerGroupsResult_free);
+        rd_list_init(&rko_fanout->rko_u.admin_request.args, 0, NULL);
+
+        return rko_fanout;
+}
+
+/**
+ * @brief Verify that the merged result contains exactly the expected
+ *        group ids (in any order) and no duplicates.
+ *
+ * @returns 0 on success, 1 on failure.
+ */
+static int ut_verify_ListConsumerGroups_result(const rd_kafka_op_t *rko_fanout,
+                                               const char **expected_group_ids,
+                                               int expected_cnt,
+                                               int expected_error_cnt,
+                                               const char *test_label) {
+        rd_kafka_ListConsumerGroupsResult_t *res;
+        int valid_cnt, error_cnt, i, j;
+
+        res = rd_list_elem(&rko_fanout->rko_u.admin_request.fanout.results, 0);
+        RD_UT_ASSERT(res != NULL, "%s: expected non-NULL result", test_label);
+
+        valid_cnt = rd_list_cnt(&res->valid);
+        error_cnt = rd_list_cnt(&res->errors);
+
+        RD_UT_ASSERT(valid_cnt == expected_cnt,
+                     "%s: expected %d unique groups, got %d", test_label,
+                     expected_cnt, valid_cnt);
+
+        RD_UT_ASSERT(error_cnt == expected_error_cnt,
+                     "%s: expected %d errors, got %d", test_label,
+                     expected_error_cnt, error_cnt);
+
+        /* Verify each expected group is present exactly once */
+        for (i = 0; i < expected_cnt; i++) {
+                int found = 0;
+                for (j = 0; j < valid_cnt; j++) {
+                        const rd_kafka_ConsumerGroupListing_t *grp =
+                            rd_list_elem(&res->valid, j);
+                        if (!strcmp(grp->group_id, expected_group_ids[i]))
+                                found++;
+                }
+                RD_UT_ASSERT(found == 1,
+                             "%s: expected group '%s' exactly once, "
+                             "found %d times",
+                             test_label, expected_group_ids[i], found);
+        }
+
+        return 0;
+}
+
+/**
+ * @brief Test ListConsumerGroups_response_merge deduplication.
+ */
+static int ut_ListConsumerGroups_response_merge(void) {
+        rd_kafka_op_t *rko_fanout;
+        rd_kafka_op_t *rko_partial;
+
+        RD_UT_BEGIN();
+
+        /*
+         * Test 1: Two brokers return identical groups.
+         * Merge {A, B} then {A, B} → expect {A, B}
+         */
+        {
+                const char *groups1[]  = {"groupA", "groupB"};
+                const char *groups2[]  = {"groupA", "groupB"};
+                const char *expected[] = {"groupA", "groupB"};
+
+                rko_fanout = ut_make_ListConsumerGroups_fanout();
+
+                rko_partial = ut_make_ListConsumerGroups_partial(groups1, 2);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                rko_partial = ut_make_ListConsumerGroups_partial(groups2, 2);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                if (ut_verify_ListConsumerGroups_result(
+                        rko_fanout, expected, 2, 0,
+                        "identical groups from two brokers"))
+                        return 1;
+
+                rd_kafka_op_destroy(rko_fanout);
+        }
+
+        /*
+         * Test 2: Two brokers return completely disjoint groups.
+         * Merge {A, B} then {C, D} → expect {A, B, C, D}
+         */
+        {
+                const char *groups1[]  = {"groupA", "groupB"};
+                const char *groups2[]  = {"groupC", "groupD"};
+                const char *expected[] = {"groupA", "groupB", "groupC",
+                                          "groupD"};
+
+                rko_fanout = ut_make_ListConsumerGroups_fanout();
+
+                rko_partial = ut_make_ListConsumerGroups_partial(groups1, 2);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                rko_partial = ut_make_ListConsumerGroups_partial(groups2, 2);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                if (ut_verify_ListConsumerGroups_result(
+                        rko_fanout, expected, 4, 0,
+                        "disjoint groups from two brokers"))
+                        return 1;
+
+                rd_kafka_op_destroy(rko_fanout);
+        }
+
+        /*
+         * Test 3: Three brokers with complex overlap.
+         * Broker1: {A, B, C}, Broker2: {B, C, D}, Broker3: {C, D, E}
+         * → expect {A, B, C, D, E}
+         */
+        {
+                const char *groups1[]  = {"groupA", "groupB", "groupC"};
+                const char *groups2[]  = {"groupB", "groupC", "groupD"};
+                const char *groups3[]  = {"groupC", "groupD", "groupE"};
+                const char *expected[] = {"groupA", "groupB", "groupC",
+                                          "groupD", "groupE"};
+
+                rko_fanout = ut_make_ListConsumerGroups_fanout();
+
+                rko_partial = ut_make_ListConsumerGroups_partial(groups1, 3);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                rko_partial = ut_make_ListConsumerGroups_partial(groups2, 3);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                rko_partial = ut_make_ListConsumerGroups_partial(groups3, 3);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                if (ut_verify_ListConsumerGroups_result(
+                        rko_fanout, expected, 5, 0,
+                        "three brokers with complex overlap"))
+                        return 1;
+
+                rd_kafka_op_destroy(rko_fanout);
+        }
+
+        /*
+         * Test 4: Duplicates with interleaved error.
+         * Broker1: {A, B}, Broker2: error, Broker3: {A, C}
+         * → expect {A, B, C} + 1 error
+         */
+        {
+                const char *groups1[]  = {"groupA", "groupB"};
+                const char *groups3[]  = {"groupA", "groupC"};
+                const char *expected[] = {"groupA", "groupB", "groupC"};
+
+                rko_fanout = ut_make_ListConsumerGroups_fanout();
+
+                rko_partial = ut_make_ListConsumerGroups_partial(groups1, 2);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                rko_partial = ut_make_ListConsumerGroups_partial_error(
+                    RD_KAFKA_RESP_ERR__TIMED_OUT);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                rko_partial = ut_make_ListConsumerGroups_partial(groups3, 2);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                if (ut_verify_ListConsumerGroups_result(
+                        rko_fanout, expected, 3, 1,
+                        "duplicates with interleaved error"))
+                        return 1;
+
+                rd_kafka_op_destroy(rko_fanout);
+        }
+
+        /*
+         * Test 5: Empty broker response interleaved.
+         * Broker1: {A, B}, Broker2: {}, Broker3: {B, C}
+         * → expect {A, B, C}
+         */
+        {
+                const char *groups1[]  = {"groupB", "groupA"};
+                const char *groups3[]  = {"groupC", "groupB"};
+                const char *expected[] = {"groupA", "groupB", "groupC"};
+
+                rko_fanout = ut_make_ListConsumerGroups_fanout();
+
+                rko_partial = ut_make_ListConsumerGroups_partial(groups1, 2);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                rko_partial = ut_make_ListConsumerGroups_partial(NULL, 0);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                rko_partial = ut_make_ListConsumerGroups_partial(groups3, 2);
+                rd_kafka_ListConsumerGroups_response_merge(rko_fanout,
+                                                           rko_partial);
+                rd_kafka_op_destroy(rko_partial);
+
+                if (ut_verify_ListConsumerGroups_result(
+                        rko_fanout, expected, 3, 0,
+                        "empty broker response interleaved"))
+                        return 1;
+
+                rd_kafka_op_destroy(rko_fanout);
+        }
+
+        RD_UT_PASS();
+}
+
+
+#ifndef _WIN32
+#include <pthread.h>
+
+/**
+ * @name DescribeAcls and DeleteAcls response parsing with many ACLs.
+ * @{
+ */
+
+#define UT_ACL_STACK_SIZE   (128 * 1024) /* same as musl default */
+#define UT_ACL_RESOURCES    3000
+#define UT_ACL_PER_RESOURCE 3
+
+typedef struct ut_Acls_parse_s {
+        rd_kafka_resp_err_t (*parse)(rd_kafka_op_t *rko_req,
+                                     rd_kafka_op_t **rko_resultp,
+                                     rd_kafka_buf_t *reply,
+                                     char *errstr,
+                                     size_t errstr_size);
+        rd_kafka_op_t *rko_req;
+        rd_kafka_buf_t *reply;
+        rd_kafka_op_t *rko_result;
+        rd_kafka_resp_err_t err;
+        char errstr[256];
+} ut_Acls_parse_t;
+
+static void *ut_Acls_parse_thread(void *arg) {
+        ut_Acls_parse_t *p = arg;
+
+        p->err = p->parse(p->rko_req, &p->rko_result, p->reply, p->errstr,
+                          sizeof(p->errstr));
+        return NULL;
+}
+
+/**
+ * @brief Parse a DescribeAcls or DeleteAcls response with
+ *        UT_ACL_RESOURCES * UT_ACL_PER_RESOURCE ACLs on a small stack.
+ */
+static int ut_AclsResponse_large(rd_bool_t is_delete) {
+        static const struct rd_kafka_admin_worker_cbs describe_cbs = {
+            NULL, rd_kafka_DescribeAclsResponse_parse};
+        static const struct rd_kafka_admin_worker_cbs delete_cbs = {
+            NULL, rd_kafka_DeleteAclsResponse_parse};
+        const int total   = UT_ACL_RESOURCES * UT_ACL_PER_RESOURCE;
+        ut_Acls_parse_t p = {0};
+        const rd_kafka_AclBinding_t *acl;
+        rd_kafka_t *rk;
+        rd_kafka_broker_t *rkb;
+        pthread_attr_t attr;
+        pthread_t thr;
+        char name[64], buf[64], last_principal[64];
+        int r, a, cnt;
+
+        RD_UT_SAY("%sAcls response with %d ACLs on a %d byte stack",
+                  is_delete ? "Delete" : "Describe", total, UT_ACL_STACK_SIZE);
+
+        rk  = rd_kafka_new(RD_KAFKA_PRODUCER, NULL, NULL, 0);
+        rkb = rd_kafka_broker_add_logical(rk, "unittest");
+
+        p.reply                          = rd_kafka_buf_new(0, 0);
+        p.reply->rkbuf_rkb               = rkb;
+        p.reply->rkbuf_reqhdr.ApiVersion = 1;
+        /* Like a response received from the network (see
+         * rd_kafka_transport_framed_recv()) keep the whole response in one
+         * contiguous segment so that no string is split across segments. */
+        rd_buf_write_ensure_contig(&p.reply->rkbuf_buf,
+                                   (size_t)total * 64 + 64);
+        rd_kafka_buf_write_i32(p.reply, 0);
+        if (!is_delete) {
+                rd_kafka_buf_write_i16(p.reply, 0);
+                rd_kafka_buf_write_str(p.reply, NULL, -1);
+                rd_kafka_buf_write_arraycnt(p.reply, UT_ACL_RESOURCES);
+        } else {
+                /* One filter response holding all the matching ACLs */
+                rd_kafka_buf_write_arraycnt(p.reply, 1);
+                rd_kafka_buf_write_i16(p.reply, 0);
+                rd_kafka_buf_write_str(p.reply, NULL, -1);
+                rd_kafka_buf_write_arraycnt(p.reply, total);
+        }
+        for (r = 0; r < UT_ACL_RESOURCES; r++) {
+                rd_snprintf(name, sizeof(name), "topic-%05d", r);
+                if (!is_delete) {
+                        rd_kafka_buf_write_i8(p.reply, RD_KAFKA_RESOURCE_TOPIC);
+                        rd_kafka_buf_write_str(p.reply, name, -1);
+                        rd_kafka_buf_write_i8(
+                            p.reply, RD_KAFKA_RESOURCE_PATTERN_LITERAL);
+                        rd_kafka_buf_write_arraycnt(p.reply,
+                                                    UT_ACL_PER_RESOURCE);
+                }
+                for (a = 0; a < UT_ACL_PER_RESOURCE; a++) {
+                        if (is_delete) {
+                                /* The last ACL has an error and a message */
+                                rd_bool_t last = r == UT_ACL_RESOURCES - 1 &&
+                                                 a == UT_ACL_PER_RESOURCE - 1;
+                                rd_kafka_buf_write_i16(
+                                    p.reply,
+                                    last
+                                        ? RD_KAFKA_RESP_ERR_CLUSTER_AUTHORIZATION_FAILED
+                                        : 0);
+                                rd_kafka_buf_write_str(
+                                    p.reply, last ? "denied" : NULL, -1);
+                                rd_kafka_buf_write_i8(p.reply,
+                                                      RD_KAFKA_RESOURCE_TOPIC);
+                                rd_kafka_buf_write_str(p.reply, name, -1);
+                                rd_kafka_buf_write_i8(
+                                    p.reply, RD_KAFKA_RESOURCE_PATTERN_LITERAL);
+                        }
+                        rd_snprintf(buf, sizeof(buf), "User:principal-%05d-%d",
+                                    r, a);
+                        rd_kafka_buf_write_str(p.reply, buf, -1);
+                        rd_kafka_buf_write_str(p.reply, "10.0.0.1", -1);
+                        rd_kafka_buf_write_i8(p.reply,
+                                              RD_KAFKA_ACL_OPERATION_READ);
+                        rd_kafka_buf_write_i8(
+                            p.reply, RD_KAFKA_ACL_PERMISSION_TYPE_ALLOW);
+                }
+        }
+        rd_slice_init_full(&p.reply->rkbuf_reader, &p.reply->rkbuf_buf);
+
+        p.parse   = is_delete ? rd_kafka_DeleteAclsResponse_parse
+                              : rd_kafka_DescribeAclsResponse_parse;
+        p.rko_req = rd_kafka_admin_request_op_new(
+            rk, is_delete ? RD_KAFKA_OP_DELETEACLS : RD_KAFKA_OP_DESCRIBEACLS,
+            is_delete ? RD_KAFKA_EVENT_DELETEACLS_RESULT
+                      : RD_KAFKA_EVENT_DESCRIBEACLS_RESULT,
+            is_delete ? &delete_cbs : &describe_cbs, NULL, rk->rk_rep);
+        rd_list_init(&p.rko_req->rko_u.admin_request.args, 0, NULL);
+
+        pthread_attr_init(&attr);
+        cnt = pthread_attr_setstacksize(&attr, UT_ACL_STACK_SIZE);
+        RD_UT_ASSERT(cnt == 0, "pthread_attr_setstacksize failed: %d", cnt);
+        cnt = pthread_create(&thr, &attr, ut_Acls_parse_thread, &p);
+        RD_UT_ASSERT(cnt == 0, "pthread_create failed: %d", cnt);
+        pthread_join(thr, NULL);
+        pthread_attr_destroy(&attr);
+
+        RD_UT_ASSERT(!p.err, "parse failed: %s: %s", rd_kafka_err2str(p.err),
+                     p.errstr);
+
+        if (!is_delete) {
+                cnt = rd_list_cnt(&p.rko_result->rko_u.admin_result.results);
+                acl = rd_list_elem(&p.rko_result->rko_u.admin_result.results,
+                                   total - 1);
+        } else {
+                const rd_kafka_DeleteAcls_result_response_t *resp =
+                    rd_list_elem(&p.rko_result->rko_u.admin_result.results, 0);
+
+                cnt = rd_list_cnt(&resp->matching_acls);
+                acl = rd_list_elem(&resp->matching_acls, total - 1);
+                RD_UT_ASSERT(
+                    acl->error &&
+                        !strcmp(rd_kafka_error_string(acl->error), "denied"),
+                    "last ACL error message mismatch");
+        }
+        RD_UT_ASSERT(cnt == total, "expected %d ACLs, got %d", total, cnt);
+
+        rd_snprintf(last_principal, sizeof(last_principal),
+                    "User:principal-%05d-%d", UT_ACL_RESOURCES - 1,
+                    UT_ACL_PER_RESOURCE - 1);
+        RD_UT_ASSERT(!strcmp(acl->principal, last_principal),
+                     "last principal is %s, expected %s", acl->principal,
+                     last_principal);
+
+        rd_kafka_op_destroy(p.rko_result);
+        rd_kafka_op_destroy(p.rko_req);
+        rd_kafka_buf_destroy(p.reply);
+        rd_kafka_destroy(rk);
+
+        RD_UT_PASS();
+}
+
+static int ut_DescribeAclsResponse_large(void) {
+        return ut_AclsResponse_large(rd_false);
+}
+
+static int ut_DeleteAclsResponse_large(void) {
+        return ut_AclsResponse_large(rd_true);
+}
+
+/**@}*/
+#endif /* !_WIN32 */
+
+int unittest_admin(void) {
+        int fails = 0;
+        fails += ut_ListConsumerGroups_response_merge();
+#ifndef _WIN32
+        fails += ut_DescribeAclsResponse_large();
+        fails += ut_DeleteAclsResponse_large();
+#endif
+        return fails;
 }
 
 /**@}*/

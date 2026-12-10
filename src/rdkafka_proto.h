@@ -175,6 +175,9 @@ static RD_UNUSED const char *rd_kafka_ApiKey2str(int16_t ApiKey) {
             [RD_KAFKAP_ConsumerGroupDescribe]     = "ConsumerGroupDescribe",
             [RD_KAFKAP_GetTelemetrySubscriptions] = "GetTelemetrySubscriptions",
             [RD_KAFKAP_PushTelemetry]             = "PushTelemetry",
+            [RD_KAFKAP_ShareGroupHeartbeat]       = "ShareGroupHeartbeat",
+            [RD_KAFKAP_ShareFetch]                = "ShareFetch",
+            [RD_KAFKAP_ShareAcknowledge]          = "ShareAcknowledge",
 
         };
         static RD_TLS char ret[64];
@@ -186,6 +189,61 @@ static RD_UNUSED const char *rd_kafka_ApiKey2str(int16_t ApiKey) {
         }
 
         return names[ApiKey];
+}
+
+
+/**
+ * @brief Whether the throttle time of a response of type
+ *        \p ApiKey and version \p ApiVersion is to be honored,
+ *        by not sending requests to the broker for that long (KIP-219).
+ *
+ *        Below the boundary versions of the table the broker delays the
+ *        response instead, honoring those would throttle twice.
+ *        APIs not in the table are honored at every version.
+ */
+static RD_UNUSED rd_bool_t
+rd_kafka_ApiVersion_honors_throttle(int16_t ApiKey, int16_t ApiVersion) {
+        switch (ApiKey) {
+        case RD_KAFKAP_Produce:
+                return ApiVersion >= 6;
+        case RD_KAFKAP_Fetch:
+                return ApiVersion >= 8;
+        case RD_KAFKAP_ListOffsets:
+                return ApiVersion >= 3;
+        case RD_KAFKAP_Metadata:
+                return ApiVersion >= 6;
+        case RD_KAFKAP_OffsetCommit:
+        case RD_KAFKAP_OffsetFetch:
+                return ApiVersion >= 4;
+        case RD_KAFKAP_FindCoordinator:
+        case RD_KAFKAP_Heartbeat:
+        case RD_KAFKAP_LeaveGroup:
+        case RD_KAFKAP_SyncGroup:
+        case RD_KAFKAP_DescribeGroups:
+        case RD_KAFKAP_ListGroups:
+        case RD_KAFKAP_ApiVersion:
+        case RD_KAFKAP_DeleteTopics:
+        case RD_KAFKAP_DescribeConfigs:
+                return ApiVersion >= 2;
+        case RD_KAFKAP_JoinGroup:
+        case RD_KAFKAP_CreateTopics:
+                return ApiVersion >= 3;
+        case RD_KAFKAP_DeleteRecords:
+        case RD_KAFKAP_InitProducerId:
+        case RD_KAFKAP_AddPartitionsToTxn:
+        case RD_KAFKAP_AddOffsetsToTxn:
+        case RD_KAFKAP_EndTxn:
+        case RD_KAFKAP_TxnOffsetCommit:
+        case RD_KAFKAP_AlterConfigs:
+        case RD_KAFKAP_CreatePartitions:
+        case RD_KAFKAP_DeleteGroups:
+        case RD_KAFKAP_DescribeAcls:
+        case RD_KAFKAP_CreateAcls:
+        case RD_KAFKAP_DeleteAcls:
+                return ApiVersion >= 1;
+        default:
+                return rd_true;
+        }
 }
 
 
@@ -575,6 +633,11 @@ typedef struct rd_kafka_buf_s rd_kafka_buf_t;
 #define RD_KAFKAP_MSGSET_V2_OF_RecordCount                                     \
         (8 + 4 + 4 + 1 + 4 + 2 + 4 + 8 + 8 + 8 + 2 + 4)
 
+/* Byte offsets for legacy MsgVersion v0..v1 MessageSet fields */
+#define RD_KAFKAP_MSGSET_V0_OF_MessageSize (8)
+#define RD_KAFKAP_MSGSET_V0_OF_MagicByte   (8 + 4 + 4)
+#define RD_KAFKAP_MSGSET_V0_OF_Attributes  (8 + 4 + 4 + 1)
+
 
 /**
  * @struct Struct representing UUID protocol primitive type.
@@ -616,8 +679,9 @@ static RD_INLINE RD_UNUSED int rd_kafka_Uuid_cmp(rd_kafka_Uuid_t a,
         return 0;
 }
 
-static RD_INLINE RD_UNUSED int rd_kafka_Uuid_ptr_cmp(void *a, void *b) {
-        rd_kafka_Uuid_t *a_uuid = a, *b_uuid = b;
+static RD_INLINE RD_UNUSED int rd_kafka_Uuid_ptr_cmp(const void *a,
+                                                     const void *b) {
+        const rd_kafka_Uuid_t *a_uuid = a, *b_uuid = b;
         return rd_kafka_Uuid_cmp(*a_uuid, *b_uuid);
 }
 

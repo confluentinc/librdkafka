@@ -388,6 +388,12 @@ function mkl_dep_install_pkg {
             cmd="yum install -y $pkgs"
             ;;
 
+        opensuse*-0|sles-0|suse*-0)
+            method=zypper
+            pkgs=$(mkl_meta_get $name suse)
+            cmd="zypper install -y $pkgs"
+            ;;
+
         alpine-0)
             method=apk
             pkgs=$(mkl_meta_get $name apk)
@@ -442,6 +448,7 @@ function mkl_dep_has_installer {
     if mkl_dep_has_builder "$name" || \
             [[ -n $(mkl_meta_get $name deb) ]] || \
             [[ -n $(mkl_meta_get $name rpm) ]] || \
+            [[ -n $(mkl_meta_get $name suse) ]] || \
             [[ -n $(mkl_meta_get $name brew) ]] || \
             [[ -n $(mkl_meta_get $name apk) ]]; then
         return 0
@@ -707,6 +714,13 @@ $(mkl_var_get MKL_FAIL__${n}__reason)
                 pkg_cmd="sudo yum install -y"
                 if [[ ${#rpms} > 0 ]]; then
                     install_pkgs="$install_pkgs $rpms"
+                fi
+                ;;
+            opensuse*|sles|suse*)
+                local suses=$(mkl_meta_get $conf "suse")
+                pkg_cmd="sudo zypper install -y"
+                if [[ ${#suses} > 0 ]]; then
+                    install_pkgs="$install_pkgs $suses"
                 fi
                 ;;
             alpine)

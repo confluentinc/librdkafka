@@ -575,8 +575,7 @@ cleanup:
 
         if (header_json_obj) {
                 if (header_str)
-                        free(header_str); /* cJSON_PrintUnformatted uses malloc
-                                           */
+                        cJSON_free(header_str);
                 cJSON_Delete(header_json_obj);
         } else if (header_str) {
                 rd_free(header_str); /* rd_malloc was used */
@@ -584,8 +583,7 @@ cleanup:
 
         if (payload_json_obj) {
                 if (payload_str)
-                        free(payload_str); /* cJSON_PrintUnformatted uses malloc
-                                            */
+                        cJSON_free(payload_str);
                 cJSON_Delete(payload_json_obj);
         } else if (payload_str) {
                 rd_free(payload_str); /* rd_malloc was used */

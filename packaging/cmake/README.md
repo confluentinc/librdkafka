@@ -20,6 +20,11 @@ If you want to build static library:
 
     $ cmake --build _cmake_build -DRDKAFKA_BUILD_STATIC=1
 
+If you only have a C compiler, build without the C++ library, examples and
+tests (the C tests are still built):
+
+    $ cmake -H. -B_cmake_build -DWITH_CXX=OFF
+
 
 Run (local) tests:
 

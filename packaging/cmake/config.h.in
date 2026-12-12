@@ -1,6 +1,7 @@
 #cmakedefine01 WITHOUT_OPTIMIZATION
 #cmakedefine01 ENABLE_DEVEL
 #cmakedefine01 ENABLE_REFCNT_DEBUG
+#cmakedefine01 WITH_CXX
 
 #cmakedefine01 HAVE_ATOMICS_32
 #cmakedefine01 HAVE_ATOMICS_32_ATOMIC

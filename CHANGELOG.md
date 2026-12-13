@@ -31,6 +31,12 @@
   source directory path contains a character that ar's script parser
   rejects, such as the `@` in an npm scoped package path (@maschwenk, #5657).
 
+* Fix the CMake build always using libc C11 threads when available:
+  `-DWITH_C11THREADS=OFF` was ignored, so unlike
+  `./configure --disable-c11threads` there was no way to build with the
+  bundled tinycthread, which ThreadSanitizer builds need
+  (@flarnexx, #5713).
+
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned

@@ -85,6 +85,11 @@
   again. Happening since 2.9.0. The stop without recovery is
   happening since 2.16.0 (#5714).
 
+* Issues: #5476.
+  A deadlock was possible when an OffsetForLeaderEpoch request failed while
+  a broker was removed. The client now queries the leader after it releases
+  the partition lock. Happening since 2.1.0 (#5714).
+
 * Fix an integer overflow in the exponential backoff between heartbeat
   retries of the KIP-848 `consumer` group protocol and of share consumers:
   from the 32nd consecutive heartbeat without a successful response the

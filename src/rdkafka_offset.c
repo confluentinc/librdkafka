@@ -937,6 +937,7 @@ static void rd_kafka_toppar_handle_OffsetForLeaderEpoch(rd_kafka_t *rk,
         rd_kafka_topic_partition_t *rktpar;
         int64_t end_offset;
         int32_t end_offset_leader_epoch;
+        rd_bool_t leader_query = rd_false;
         rd_kafka_toppar_lock(rktp);
         rktp->rktp_flags &= ~RD_KAFKA_TOPPAR_F_VALIDATING;
         rd_kafka_toppar_unlock(rktp);
@@ -1002,9 +1003,11 @@ static void rd_kafka_toppar_handle_OffsetForLeaderEpoch(rd_kafka_t *rk,
 
 
                 if (actions & RD_KAFKA_ERR_ACTION_REFRESH)
-                        /* Metadata refresh is ongoing, so force it */
-                        rd_kafka_topic_leader_query0(rk, rktp->rktp_rkt, 1,
-                                                     rd_true /* force */);
+                        /* Force a leader query after the toppar unlock.
+                         * The query gets the rk lock. A broker thread can
+                         * get the rk lock and then the toppar lock.
+                         * This order can cause a deadlock. */
+                        leader_query = rd_true;
 
                 /* No need for refcnt on rktp for timer opaque
                  * since the timer resides on the rktp and will be
@@ -1088,6 +1091,10 @@ static void rd_kafka_toppar_handle_OffsetForLeaderEpoch(rd_kafka_t *rk,
 
 done:
         rd_kafka_toppar_unlock(rktp);
+
+        if (leader_query)
+                rd_kafka_topic_leader_query0(rk, rktp->rktp_rkt, 1,
+                                             rd_true /* force */);
 
         if (parts)
                 rd_kafka_topic_partition_list_destroy(parts);

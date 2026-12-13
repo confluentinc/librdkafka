@@ -463,6 +463,11 @@ typedef struct rd_kafka_mock_broker_s {
          *   simulate a KIP-932 broker decommission seen via metadata
          *   refresh, decoupled from the connection drop. Default: rd_true. */
         rd_bool_t in_metadata;
+        /**< If true, the broker has no cluster metadata. Its Metadata
+         *   responses have no brokers, no controller and unknown topics.
+         *   Example: a ZooKeeper broker after a restart, before it gets
+         *   UpdateMetadata from the controller. Default: rd_false. */
+        rd_bool_t metadata_empty;
         rd_ts_t rtt; /**< RTT in microseconds */
 
         rd_socket_t listen_s; /**< listen() socket */

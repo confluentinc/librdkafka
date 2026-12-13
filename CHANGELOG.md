@@ -77,6 +77,14 @@
 
 ### Consumer fixes
 
+* Issues: #5301.
+  A consumer could stop and stay stopped until a restart. This occurred
+  when a broker sent a Metadata response with no brokers, for example a
+  ZooKeeper broker after a restart. The client removed all its brokers and
+  did not re-bootstrap. The client now ignores this response and tries
+  again. Happening since 2.9.0. The stop without recovery is
+  happening since 2.16.0 (#5714).
+
 * Fix an integer overflow in the exponential backoff between heartbeat
   retries of the KIP-848 `consumer` group protocol and of share consumers:
   from the 32nd consecutive heartbeat without a successful response the

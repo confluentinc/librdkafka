@@ -16,6 +16,9 @@
 
 ### General fixes
 
+* Fix `rd_kafka_query_watermark_offsets()` reporting a nonempty partition as
+  empty when a successful reply masked an earlier error (@XiiTang).
+
 * Fix the bundled zlib being built without optimisation, which slowed down
   gzip compression in self-contained builds. Happening since 1.4.0 (#5673).
 

@@ -161,9 +161,12 @@ class TestEventCb : public RdKafka::EventCb {
               event.str().find("alert number 40") != std::string::npos)
             expected = true;
         } else if (event.str().find(
+                       "certificate purpose: "
                        "broker certificate could not be verified") !=
                    std::string::npos) {
-          /* Client couldn't verify the broker's cert. */
+          /* Client couldn't verify the broker's cert. The reason comes from
+           * the x509_error that ssl_cert_verify_cb() sets: "unsuitable
+           * certificate purpose", or "unsupported .." before OpenSSL 3. */
           expected = true;
         }
 

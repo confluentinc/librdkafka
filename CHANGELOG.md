@@ -31,6 +31,12 @@
   source directory path contains a character that ar's script parser
   rejects, such as the `@` in an npm scoped package path (@maschwenk, #5657).
 
+* Issues: #5705.
+  When the broker's certificate can't be verified, the SSL handshake error now
+  includes OpenSSL's reason, such as `EE certificate key too weak` or
+  `certificate has expired`. Before, it only said to check `ssl.ca.location`,
+  whatever the reason was (@kush300304).
+
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned
@@ -369,6 +375,15 @@ zstd 1.5.6 → 1.5.7; cJSON 1.7.14 → 1.7.19.
 
  * cJSON (1.7.14 → 1.7.19): CVE-2023-50471, CVE-2023-50472,
    CVE-2024-31755, CVE-2025-57052.
+
+
+## Upgrade considerations
+
+* OpenSSL 3.5 uses security level 2 by default, where OpenSSL 3.0 used level 1.
+  Source/autoconf builds with the bundled OpenSSL now reject broker certificates
+  with an RSA or DSA key shorter than 2048 bits, or an EC key shorter than
+  224 bits, with a `certificate verify failed` error. To accept them, set
+  `ssl.cipher.suites=DEFAULT:@SECLEVEL=1` (#5705).
 
 
 ## Fixes

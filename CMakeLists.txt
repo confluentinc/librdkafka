@@ -3,7 +3,12 @@ cmake_minimum_required(VERSION 3.5)
 include("packaging/cmake/parseversion.cmake")
 parseversion("src/rdkafka.h")
 
-project(RdKafka VERSION ${RDKAFKA_VERSION})
+project(RdKafka VERSION ${RDKAFKA_VERSION} LANGUAGES C)
+
+option(WITH_CXX "Build the C++ library (rdkafka++) and C++ examples and tests" ON)
+if(WITH_CXX)
+  enable_language(CXX)
+endif()
 
 set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_CURRENT_SOURCE_DIR}/packaging/cmake/Modules/")
 
@@ -21,7 +26,9 @@ set(BUILT_WITH "CMAKE")
 
 # Toolchain {
 list(APPEND BUILT_WITH "${CMAKE_C_COMPILER_ID}")
-list(APPEND BUILT_WITH "${CMAKE_CXX_COMPILER_ID}")
+if(WITH_CXX)
+  list(APPEND BUILT_WITH "${CMAKE_CXX_COMPILER_ID}")
+endif()
 # }
 
 # PkgConfig {
@@ -279,7 +286,10 @@ install(
 )
 
 add_subdirectory(src)
-add_subdirectory(src-cpp)
+
+if(WITH_CXX)
+  add_subdirectory(src-cpp)
+endif()
 
 if(RDKAFKA_BUILD_EXAMPLES)
   add_subdirectory(examples)

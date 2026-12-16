@@ -11,6 +11,10 @@
   so they don't time out behind the connection that the broker has muted.
   Before, the client kept sending requests to that connection and they could
   time out behind it (#5675, #5681, #5696).
+* Allow building with a C-only toolchain by configuring CMake with
+  `-DWITH_CXX=OFF`, which skips the C++ library (`rdkafka++`), the C++
+  examples and the C++ tests. The C tests are still built. With mklove, use
+  `./configure --disable-cxx` (#4364).
 
 ## Fixes
 

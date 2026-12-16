@@ -57,6 +57,7 @@
 static volatile sig_atomic_t run = 1;
 
 static rd_kafka_t *consumer;
+static const char *group_id = "librdkafka_transactions_older_example_group";
 
 /* From command-line arguments */
 static const char *brokers, *input_topic, *output_topic;
@@ -297,8 +298,9 @@ static void commit_transaction_and_start_new(struct state *state) {
          * this is what guarantees exactly-once-semantics (EOS), that
          * input (offsets) and output (messages) are committed atomically. */
 
-        /* Get the consumer's current group state */
-        cgmd = rd_kafka_consumer_group_metadata(consumer);
+        /* Before KIP-447, the per-partition transactional id fences
+         * the previous producer. Only the group id is sent. */
+        cgmd = rd_kafka_consumer_group_metadata_new(group_id);
 
         /* Get consumer's current position for this partition */
         offset = rd_kafka_topic_partition_list_new(1);
@@ -452,9 +454,8 @@ static rd_kafka_t *create_input_consumer(const char *brokers,
 
         if (rd_kafka_conf_set(conf, "bootstrap.servers", brokers, errstr,
                               sizeof(errstr)) != RD_KAFKA_CONF_OK ||
-            rd_kafka_conf_set(conf, "group.id",
-                              "librdkafka_transactions_older_example_group",
-                              errstr, sizeof(errstr)) != RD_KAFKA_CONF_OK ||
+            rd_kafka_conf_set(conf, "group.id", group_id, errstr,
+                              sizeof(errstr)) != RD_KAFKA_CONF_OK ||
             /* The input consumer's offsets are explicitly committed with the
              * output producer's transaction using
              * rd_kafka_send_offsets_to_transaction(), so auto commits

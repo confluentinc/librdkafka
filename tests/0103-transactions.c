@@ -286,6 +286,16 @@ static void destroy_messages(rd_kafka_message_t **msgs, int msgcnt) {
 }
 
 
+/* Before KIP-447, TxnOffsetCommit carried only the group id. */
+static rd_kafka_consumer_group_metadata_t *
+txn_group_metadata(rd_kafka_t *consumer, const char *group_id) {
+        if (test_broker_version < TEST_BRKVER(2, 5, 0, 0))
+                return rd_kafka_consumer_group_metadata_new(group_id);
+
+        return rd_kafka_consumer_group_metadata(consumer);
+}
+
+
 /**
  * @brief Test a transactional consumer + transactional producer combo,
  *        mimicing a streams job.
@@ -445,7 +455,7 @@ void do_test_consumer_producer_txn(void) {
                 TEST_ASSERT(!err, "failed to get consumer position: %s",
                             rd_kafka_err2str(err));
 
-                c1_cgmetadata = rd_kafka_consumer_group_metadata(c1);
+                c1_cgmetadata = txn_group_metadata(c1, c1_groupid);
                 TEST_ASSERT(c1_cgmetadata != NULL,
                             "failed to get consumer group metadata");
 
@@ -1055,7 +1065,7 @@ static void do_test_empty_txn(rd_bool_t send_offsets, rd_bool_t do_commit) {
                 TEST_CALL_ERR__(rd_kafka_assignment(c, &offsets));
                 TEST_CALL_ERR__(rd_kafka_position(c, offsets));
 
-                cgmetadata = rd_kafka_consumer_group_metadata(c);
+                cgmetadata = txn_group_metadata(c, topic);
                 TEST_ASSERT(cgmetadata != NULL,
                             "failed to get consumer group metadata");
 

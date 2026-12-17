@@ -749,10 +749,11 @@ static int ignore_connection_errors_cb(rd_kafka_t *rk,
  *
  * The throttle is kept by the broker. The mock leaves a broker that is down
  * out of the metadata, and the client terminates the brokers that are not in
- * it: the broker that is added again has not throttled the client. The client
- * requests the metadata when the broker of a partition is not up, at most once
- * a second, so the broker is only down for as long as it takes to close its
- * connection.
+ * it: a broker that is added again continues the throttle, see
+ * do_test_readded_broker(), but this test is about the connection of the broker
+ * that stays. The client requests the metadata when the broker of a partition
+ * is not up, at most once a second, so the broker is only down for as long as
+ * it takes to close its connection.
  *
  * @param queued whether a message is held back when the connection is closed.
  */
@@ -851,8 +852,9 @@ static void do_test_reconnect_while_throttled(rd_bool_t queued) {
                 TEST_ASSERT(added == 1,
                             "Expected broker %" PRId32
                             " to be added to the client once, it was %d "
-                            "times: a broker that is added again has not "
-                            "throttled the client",
+                            "times: this test is about the connection of a "
+                            "broker that stays, not of one that is added "
+                            "again",
                             broker_id, added);
 
                 /* The connection is back, the message is still held back
@@ -889,6 +891,103 @@ static void do_test_reconnect_while_throttled(rd_bool_t queued) {
                             "Expected 2 ProduceRequests, got %d",
                             events_sent_cnt());
         }
+
+        producer_destroy(rk, interceptor);
+        test_curr->is_fatal_cb = NULL;
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
+/**
+ * @brief A broker that is terminated and added again for the same endpoint
+ *        continues the throttle of the one it replaces.
+ *
+ * A broker mutes the connection that it throttles, not the client: the new
+ * connection to the broker is not muted until it throttles its first request,
+ * and a ProduceRequest that the client sends to it is one that it had to hold
+ * back. So the new broker holds back the ProduceRequests until the throttle of
+ * the previous one ends.
+ *
+ * The mock leaves a broker that is down out of the metadata, and the client
+ * terminates the brokers that are not in it. The metadata is requested while
+ * the broker is down, and again when it is up at the same address.
+ */
+static void do_test_readded_broker(void) {
+        const int throttle_ms = 5000;
+        int32_t broker_id     = 1;
+        const char *topic     = test_mk_topic_name("0193_readded", 1);
+        rd_kafka_mock_cluster_t *mcluster;
+        const char *bootstraps;
+        const struct rd_kafka_metadata *metadata;
+        test_conf_log_interceptor_t *interceptor;
+        rd_kafka_t *rk;
+        struct msgres first, held;
+        int added;
+        int64_t abs_timeout;
+
+        SUB_TEST_QUICK();
+
+        events_reset();
+        mcluster = test_mock_cluster_new(2, &bootstraps);
+        TEST_CALL_ERR__(rd_kafka_mock_topic_create(mcluster, topic, 1, 1));
+        TEST_CALL_ERR__(
+            rd_kafka_mock_partition_set_leader(mcluster, topic, 0, broker_id));
+        TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_throttle(
+            mcluster, broker_id, RD_KAFKAP_Produce, 1, throttle_ms));
+
+        /* Only the address of the second broker: the first is learned. */
+        bootstraps = strchr(bootstraps, ',');
+        TEST_ASSERT(bootstraps, "Expected the addresses of two brokers");
+        bootstraps++;
+
+        test_curr->is_fatal_cb = ignore_connection_errors_cb;
+        rk                     = producer_new(bootstraps, &interceptor, NULL);
+
+        /* The first broker connects, and throttles the client. */
+        produce_ok(rk, topic, 0, &first);
+
+        /* The client terminates it when the metadata doesn't have it... */
+        TEST_CALL_ERR__(rd_kafka_mock_broker_set_down(mcluster, broker_id));
+        TEST_CALL_ERR__(rd_kafka_metadata(rk, 1, NULL, &metadata, 5000));
+        rd_kafka_metadata_destroy(metadata);
+
+        /* ...and adds it again when it has it back, at the same address. */
+        TEST_CALL_ERR__(rd_kafka_mock_broker_set_up(mcluster, broker_id));
+        TEST_CALL_ERR__(rd_kafka_metadata(rk, 1, NULL, &metadata, 5000));
+        rd_kafka_metadata_destroy(metadata);
+
+        abs_timeout = test_clock() + 10 * 1000 * 1000;
+        do {
+                rd_kafka_poll(rk, 50);
+                mtx_lock(&events_lock);
+                added = events.broker_added_cnt[broker_id];
+                mtx_unlock(&events_lock);
+        } while (added < 2 && test_clock() < abs_timeout);
+        TEST_ASSERT(added >= 2,
+                    "Expected broker %" PRId32
+                    " to be terminated and added again, it was added %d "
+                    "time(s)",
+                    broker_id, added);
+
+        /* The throttle has not ended, or the test proves nothing. */
+        TEST_ASSERT(test_clock() + 2000 * 1000 <
+                        first.dr_ts + (int64_t)throttle_ms * 1000,
+                    "The throttle of %dms had almost ended %" PRId64
+                    "ms after the first delivery report, the test is too slow",
+                    throttle_ms, (test_clock() - first.dr_ts) / 1000);
+
+        /* The message is held back by the new broker until it ends. */
+        produce1(rk, topic, 0, &held);
+        wait_dr(rk, &held, 30 * 1000);
+        TEST_ASSERT(!held.err, "Message not delivered: %s",
+                    rd_kafka_err2str(held.err));
+        TEST_ASSERT(events_sent_cnt() == 2,
+                    "Expected 2 ProduceRequests, got %d", events_sent_cnt());
+        ASSERT_GAP_AT_LEAST(events_sent_gap(0, 1), throttle_ms,
+                            "The gap between the throttled ProduceRequest and "
+                            "the one sent by the broker that was added again");
 
         producer_destroy(rk, interceptor);
         test_curr->is_fatal_cb = NULL;
@@ -1471,6 +1570,7 @@ int main_0193_produce_throttle_mock(int argc, char **argv) {
         do_test_destroy_while_held_back();
         do_test_reconnect_while_throttled(rd_true);
         do_test_reconnect_while_throttled(rd_false);
+        do_test_readded_broker();
         do_test_pipelined_requests_timeout();
         do_test_request_sent_while_muted();
         do_test_idempotent_retry_held_back();

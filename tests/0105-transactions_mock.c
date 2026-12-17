@@ -1248,9 +1248,57 @@ static size_t count_mock_requests(rd_kafka_mock_cluster_t *mcluster,
 
 
 /**
+ * @returns the time, in microseconds, at which the mock cluster received the
+ *          first \p ApiKey request since request tracking was started,
+ *          or -1 if there is none.
+ */
+static int64_t first_mock_request_ts(rd_kafka_mock_cluster_t *mcluster,
+                                     int16_t ApiKey) {
+        size_t cnt, i;
+        int64_t ts = -1;
+        rd_kafka_mock_request_t **requests =
+            rd_kafka_mock_get_requests(mcluster, &cnt);
+
+        for (i = 0; i < cnt; i++) {
+                if (rd_kafka_mock_request_api_key(requests[i]) == ApiKey) {
+                        ts = rd_kafka_mock_request_timestamp(requests[i]);
+                        break;
+                }
+        }
+
+        rd_kafka_mock_request_destroy_array(requests, cnt);
+
+        return ts;
+}
+
+
+/**
+ * @brief Wait until the mock cluster has received \p exp_cnt requests of
+ *        type \p ApiKey, or fail the test after 10 seconds.
+ */
+static void wait_mock_requests(rd_kafka_mock_cluster_t *mcluster,
+                               int16_t ApiKey,
+                               size_t exp_cnt) {
+        int i;
+
+        for (i = 0; i < 1000 && count_mock_requests(mcluster, ApiKey) < exp_cnt;
+             i++)
+                rd_usleep(10 * 1000, 0);
+
+        TEST_ASSERT(count_mock_requests(mcluster, ApiKey) >= exp_cnt,
+                    "Expected %" PRIusz " %s request(s)", exp_cnt,
+                    rd_kafka_ApiKey2str(ApiKey));
+}
+
+
+/**
  * @brief Abort a transaction whose single partition was never added
- *        because every AddPartitionsToTxn request failed with
- *        \p err returned by the broker (until the message timed out).
+ *        because every AddPartitionsToTxn request failed with an error
+ *        returned by the broker.
+ *
+ *        A retriable \p err fails the first 3 requests, then
+ *        TOPIC_AUTHORIZATION_FAILED, which is not retried, fails the last
+ *        one, so that the number of requests is known.
  *
  *        The coordinator never started the transaction, so
  *        abort_transaction() must not send EndTxn: a real broker would
@@ -1261,25 +1309,26 @@ do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
         rd_kafka_t *rk;
         rd_kafka_mock_cluster_t *mcluster;
         const char *txnid = "myTxnId";
-        rd_kafka_resp_err_t errors[1000];
-        size_t i, addparts_cnt, endtxn_cnt;
+        rd_kafka_resp_err_t errors[4];
+        size_t error_cnt = 0, addparts_cnt, endtxn_cnt;
 
         SUB_TEST("%s", rd_kafka_err2name(err));
 
-        rk = create_txn_producer(&mcluster, txnid, 3, "message.timeout.ms",
-                                 "2000", NULL);
+        rk = create_txn_producer(&mcluster, txnid, 3, NULL);
 
-        /* The message will time out and be purged on abort() */
+        /* The message is purged on abort() */
         test_curr->ignore_dr_err = rd_true;
 
         TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 5000));
 
-        /* Fail AddPartitionsToTxn for longer than message.timeout.ms */
-        for (i = 0; i < RD_ARRAYSIZE(errors); i++)
-                errors[i] = err;
-        rd_kafka_mock_push_request_errors_array(mcluster,
-                                                RD_KAFKAP_AddPartitionsToTxn,
-                                                RD_ARRAYSIZE(errors), errors);
+        if (err != RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED) {
+                errors[error_cnt++] = err;
+                errors[error_cnt++] = err;
+                errors[error_cnt++] = err;
+        }
+        errors[error_cnt++] = RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED;
+        rd_kafka_mock_push_request_errors_array(
+            mcluster, RD_KAFKAP_AddPartitionsToTxn, error_cnt, errors);
 
         rd_kafka_mock_start_request_tracking(mcluster);
 
@@ -1289,10 +1338,9 @@ do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
             rk, RD_KAFKA_V_TOPIC("mytopic"), RD_KAFKA_V_PARTITION(0),
             RD_KAFKA_V_VALUE("hi", 2), RD_KAFKA_V_END));
 
-        /* Wait for the message to time out */
-        rd_kafka_flush(rk, 10 * 1000);
+        wait_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn, error_cnt);
 
-        /* Let any in-flight AddPartitionsToTxn response arrive */
+        /* Let the last AddPartitionsToTxn response arrive */
         rd_sleep(1);
 
         TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
@@ -1305,8 +1353,10 @@ do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
                  " EndTxn requests sent\n",
                  addparts_cnt, endtxn_cnt);
 
-        TEST_ASSERT(addparts_cnt > 0,
-                    "Expected at least one AddPartitionsToTxn request");
+        TEST_ASSERT(addparts_cnt == error_cnt,
+                    "Expected %" PRIusz
+                    " AddPartitionsToTxn requests, got %" PRIusz,
+                    error_cnt, addparts_cnt);
         TEST_ASSERT(endtxn_cnt == 0,
                     "Expected no EndTxn request since the coordinator "
                     "never added a partition, got %" PRIusz,
@@ -1330,36 +1380,37 @@ do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
 static void do_test_txn_abort_after_addparts_timeout(void) {
         rd_kafka_t *rk;
         rd_kafka_mock_cluster_t *mcluster;
-        const char *txnid      = "myTxnId";
-        const int32_t coord_id = 1;
-        rd_kafka_resp_err_t errors[1000];
-        size_t i, endtxn_cnt;
+        const char *txnid             = "myTxnId";
+        const int32_t coord_id        = 1;
+        const size_t exp_addparts_cnt = 5;
+        size_t addparts_cnt, endtxn_cnt;
 
         SUB_TEST();
 
         rk = create_txn_producer(&mcluster, txnid, 3, "socket.timeout.ms",
-                                 "1000", "message.timeout.ms", "4000", NULL);
+                                 "1000", NULL);
 
         rd_kafka_mock_coordinator_set(mcluster, "transaction", txnid, coord_id);
 
-        /* The message will time out and be purged on abort() */
+        /* The message is purged on abort() */
         test_curr->ignore_dr_err = rd_true;
 
         TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 5000));
 
-        /* First AddPartitionsToTxn: delay the response beyond
-         * socket.timeout.ms so that it times out locally. */
+        /* All errors are set on the coordinator: once it has its own
+         * AddPartitionsToTxn errors, errors set on the cluster are not used.
+         * First AddPartitionsToTxn: delay the response beyond
+         * socket.timeout.ms so that it times out locally.
+         * The following ones fail with a broker error: 3 retriable
+         * CONCURRENT_TRANSACTIONS, then TOPIC_AUTHORIZATION_FAILED, which is
+         * not retried, so that the number of requests is known. */
         TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_error_rtts(
-            mcluster, coord_id, RD_KAFKAP_AddPartitionsToTxn, 1,
-            RD_KAFKA_RESP_ERR_NO_ERROR, 3000));
-
-        /* Following AddPartitionsToTxn requests fail with a broker error
-         * (broker errors above take precedence over these). */
-        for (i = 0; i < RD_ARRAYSIZE(errors); i++)
-                errors[i] = RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS;
-        rd_kafka_mock_push_request_errors_array(mcluster,
-                                                RD_KAFKAP_AddPartitionsToTxn,
-                                                RD_ARRAYSIZE(errors), errors);
+            mcluster, coord_id, RD_KAFKAP_AddPartitionsToTxn,
+            (int)exp_addparts_cnt, RD_KAFKA_RESP_ERR_NO_ERROR, 3000,
+            RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, 0,
+            RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, 0,
+            RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, 0,
+            RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED, 0));
 
         rd_kafka_mock_start_request_tracking(mcluster);
 
@@ -1369,16 +1420,24 @@ static void do_test_txn_abort_after_addparts_timeout(void) {
             rk, RD_KAFKA_V_TOPIC("mytopic"), RD_KAFKA_V_PARTITION(0),
             RD_KAFKA_V_VALUE("hi", 2), RD_KAFKA_V_END));
 
-        /* Wait for the message to time out */
-        rd_kafka_flush(rk, 10 * 1000);
+        wait_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn,
+                           exp_addparts_cnt);
 
-        /* Let any in-flight AddPartitionsToTxn response arrive */
+        /* Let the last AddPartitionsToTxn response arrive */
         rd_sleep(1);
 
         TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
 
+        addparts_cnt =
+            count_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn);
         endtxn_cnt = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
-        TEST_SAY("%" PRIusz " EndTxn requests sent\n", endtxn_cnt);
+        TEST_SAY("%" PRIusz " AddPartitionsToTxn and %" PRIusz
+                 " EndTxn requests sent\n",
+                 addparts_cnt, endtxn_cnt);
+        TEST_ASSERT(addparts_cnt == exp_addparts_cnt,
+                    "Expected %" PRIusz
+                    " AddPartitionsToTxn requests, got %" PRIusz,
+                    exp_addparts_cnt, addparts_cnt);
         TEST_ASSERT(endtxn_cnt == 1,
                     "Expected one EndTxn request since the outcome of the "
                     "timed out AddPartitionsToTxn is unknown, got %" PRIusz,
@@ -1413,7 +1472,6 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
         const int32_t coord_id = 1;
         const int rtt_ms       = 2000;
         size_t addparts_cnt, endtxn_cnt, exp_endtxn_cnt;
-        int i;
 
         SUB_TEST_QUICK("%s%s", rd_kafka_err2name(err),
                        short_abort_timeout ? ", short abort timeout" : "");
@@ -1442,10 +1500,7 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
 
         /* Wait for the AddPartitionsToTxn request to reach the
          * coordinator */
-        for (i = 0; i < 500 && count_mock_requests(
-                                   mcluster, RD_KAFKAP_AddPartitionsToTxn) == 0;
-             i++)
-                rd_usleep(10 * 1000, 0);
+        wait_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn, 1);
         TEST_ASSERT(
             count_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn) == 1,
             "Expected one AddPartitionsToTxn request in flight");
@@ -1482,9 +1537,30 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
         TEST_ASSERT(addparts_cnt == 1,
                     "Expected one AddPartitionsToTxn request, got %" PRIusz,
                     addparts_cnt);
+        /* Without waiting for the response abort_transaction() would
+         * send EndTxn whatever the response, since the in-flight request
+         * is counted. */
         TEST_ASSERT(endtxn_cnt == exp_endtxn_cnt,
                     "Expected %" PRIusz " EndTxn request(s), got %" PRIusz,
                     exp_endtxn_cnt, endtxn_cnt);
+
+        if (exp_endtxn_cnt) {
+                /* EndTxn must only be sent after the AddPartitionsToTxn
+                 * response, which is sent rtt_ms after the request was
+                 * received (allow for timer inaccuracy). */
+                int endtxn_delay_ms =
+                    (int)((first_mock_request_ts(mcluster, RD_KAFKAP_EndTxn) -
+                           first_mock_request_ts(
+                               mcluster, RD_KAFKAP_AddPartitionsToTxn)) /
+                          1000);
+                TEST_SAY("EndTxn received %dms after AddPartitionsToTxn\n",
+                         endtxn_delay_ms);
+                TEST_ASSERT(endtxn_delay_ms >= rtt_ms - 500,
+                            "Expected EndTxn to be sent after the "
+                            "AddPartitionsToTxn response (%dms), but it was "
+                            "received after %dms",
+                            rtt_ms, endtxn_delay_ms);
+        }
 
         /* The producer must be able to run a new transaction */
         TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
@@ -1492,6 +1568,104 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
 
         rd_kafka_mock_stop_request_tracking(mcluster);
         rd_kafka_destroy(rk);
+
+        SUB_TEST_PASS();
+}
+
+
+/**
+ * @brief Destroy the producer while abort_transaction() is waiting for an
+ *        in-flight AddPartitionsToTxn response.
+ *
+ *        The first abort_transaction() call times out while waiting, then
+ *        the producer is destroyed before the response arrives:
+ *        rd_kafka_destroy() must complete without waiting for the
+ *        response and no EndTxn must be sent.
+ */
+static void do_test_txn_abort_addparts_inflight_destroy(void) {
+        rd_kafka_conf_t *conf;
+        rd_kafka_t *rk;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_error_t *error;
+        const char *bootstraps;
+        const char *txnid      = "myTxnId";
+        const int32_t coord_id = 1;
+        const int rtt_ms       = 5000;
+        size_t addparts_cnt, endtxn_cnt;
+        test_timing_t t_destroy;
+
+        SUB_TEST_QUICK();
+
+        /* The mock cluster is created separately from the producer so
+         * that its requests can be checked after the producer is
+         * destroyed. */
+        mcluster = test_mock_cluster_new(3, &bootstraps);
+        rd_kafka_mock_coordinator_set(mcluster, "transaction", txnid, coord_id);
+
+        test_conf_init(&conf, NULL, 60);
+        test_conf_set(conf, "bootstrap.servers", bootstraps);
+        test_conf_set(conf, "transactional.id", txnid);
+        rd_kafka_conf_set_dr_msg_cb(conf, test_dr_msg_cb);
+        rk = test_create_handle(RD_KAFKA_PRODUCER, conf);
+
+        /* The message is purged on destroy */
+        test_curr->ignore_dr_err = rd_true;
+
+        TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 5000));
+
+        /* Delay the AddPartitionsToTxn response so that the producer is
+         * destroyed while the request is in flight. */
+        TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_error_rtts(
+            mcluster, coord_id, RD_KAFKAP_AddPartitionsToTxn, 1,
+            RD_KAFKA_RESP_ERR_NO_ERROR, rtt_ms));
+
+        rd_kafka_mock_start_request_tracking(mcluster);
+
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+
+        TEST_CALL_ERR__(rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC("mytopic"), RD_KAFKA_V_PARTITION(0),
+            RD_KAFKA_V_VALUE("hi", 2), RD_KAFKA_V_END));
+
+        wait_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn, 1);
+
+        /* Times out while waiting for the AddPartitionsToTxn response */
+        error = rd_kafka_abort_transaction(rk, 500);
+        TEST_ASSERT(error != NULL && rd_kafka_error_code(error) ==
+                                         RD_KAFKA_RESP_ERR__TIMED_OUT,
+                    "Expected abort_transaction() to time out while "
+                    "AddPartitionsToTxn is in flight, got %s",
+                    error ? rd_kafka_error_name(error) : "success");
+        rd_kafka_error_destroy(error);
+
+        /* Destroy while the abort is still waiting for the response */
+        TIMING_START(&t_destroy, "rd_kafka_destroy()");
+        rd_kafka_destroy(rk);
+        TIMING_STOP(&t_destroy);
+
+        /* rd_kafka_destroy() must not wait for the delayed response */
+        TEST_ASSERT(TIMING_DURATION(&t_destroy) / 1000 < 3000,
+                    "Expected rd_kafka_destroy() to complete before the "
+                    "AddPartitionsToTxn response, took %" PRId64 "ms",
+                    TIMING_DURATION(&t_destroy) / 1000);
+
+        addparts_cnt =
+            count_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn);
+        endtxn_cnt = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
+
+        TEST_SAY("%" PRIusz " AddPartitionsToTxn and %" PRIusz
+                 " EndTxn requests sent\n",
+                 addparts_cnt, endtxn_cnt);
+
+        TEST_ASSERT(addparts_cnt == 1,
+                    "Expected one AddPartitionsToTxn request, got %" PRIusz,
+                    addparts_cnt);
+        TEST_ASSERT(endtxn_cnt == 0,
+                    "Expected no EndTxn request after destroy, got %" PRIusz,
+                    endtxn_cnt);
+
+        rd_kafka_mock_stop_request_tracking(mcluster);
+        test_mock_cluster_destroy(mcluster);
 
         SUB_TEST_PASS();
 }
@@ -4521,6 +4695,8 @@ int main_0105_transactions_mock(int argc, char **argv) {
                                             rd_false);
         do_test_txn_abort_addparts_inflight(
             RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, rd_true);
+
+        do_test_txn_abort_addparts_inflight_destroy();
 
         /* Bring down the coordinator */
         do_test_txn_broker_down_in_txn(rd_true);

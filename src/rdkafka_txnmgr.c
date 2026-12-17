@@ -1108,18 +1108,19 @@ done:
                 break;
 
         default:
-                /* The broker responded with an error: it did not add
-                 * the failed partitions to the transaction.
-                 * Only count this request if at least one other
-                 * partition in the response was added, otherwise
+                /* Local error (err < 0), e.g. the response could not be
+                 * parsed: it does not tell whether the coordinator added
+                 * the partitions, so count this request, as for
+                 * __TRANSPORT and __TIMED_OUT.
+                 * Broker error: the coordinator did not add the failed
+                 * partitions. Only count this request if at least one
+                 * other partition in the response was added, otherwise
                  * abort_transaction() would send an EndTxnRequest for a
                  * transaction the coordinator never started and fail
                  * with INVALID_TXN_STATE.
-                 * This matches the AddOffsetsToTxn response handler,
-                 * which only counts __TRANSPORT and __TIMED_OUT.
                  * Retry, permanent and fatal actions were set per
                  * partition above. */
-                if (partition_registered)
+                if (err < 0 || partition_registered)
                         rk->rk_eos.txn_req_cnt++;
                 actions |= RD_KAFKA_ERR_ACTION_RETRY;
                 break;

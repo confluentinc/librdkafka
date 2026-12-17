@@ -1292,17 +1292,19 @@ static void wait_mock_requests(rd_kafka_mock_cluster_t *mcluster,
 
 
 /**
- * @brief Abort a transaction whose single partition was never added
- *        because every AddPartitionsToTxn request failed with an error
- *        returned by the broker.
+ * @brief Abort a transaction after every AddPartitionsToTxn request for
+ *        its single partition failed with an error returned by the broker.
  *
  *        A retriable \p err fails the first 3 requests, then
  *        TOPIC_AUTHORIZATION_FAILED, which is not retried, fails the last
  *        one, so that the number of requests is known.
  *
- *        The coordinator never started the transaction, so
- *        abort_transaction() must not send EndTxn: a real broker would
+ *        For most errors the coordinator never started the transaction,
+ *        so abort_transaction() must not send EndTxn: a real broker would
  *        respond with a fatal INVALID_TXN_STATE.
+ *        A coordinator error, such as NOT_COORDINATOR, does not tell
+ *        whether the coordinator started the transaction, so EndTxn must
+ *        be sent.
  */
 static void
 do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
@@ -1311,6 +1313,12 @@ do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
         const char *txnid = "myTxnId";
         rd_kafka_resp_err_t errors[4];
         size_t error_cnt = 0, addparts_cnt, endtxn_cnt;
+        const size_t exp_endtxn_cnt =
+            err == RD_KAFKA_RESP_ERR_NOT_COORDINATOR ||
+                    err == RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE ||
+                    err == RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS
+                ? 1
+                : 0;
 
         SUB_TEST("%s", rd_kafka_err2name(err));
 
@@ -1357,10 +1365,9 @@ do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
                     "Expected %" PRIusz
                     " AddPartitionsToTxn requests, got %" PRIusz,
                     error_cnt, addparts_cnt);
-        TEST_ASSERT(endtxn_cnt == 0,
-                    "Expected no EndTxn request since the coordinator "
-                    "never added a partition, got %" PRIusz,
-                    endtxn_cnt);
+        TEST_ASSERT(endtxn_cnt == exp_endtxn_cnt,
+                    "Expected %" PRIusz " EndTxn request(s), got %" PRIusz,
+                    exp_endtxn_cnt, endtxn_cnt);
 
         rd_kafka_mock_stop_request_tracking(mcluster);
         rd_kafka_destroy(rk);
@@ -1456,8 +1463,9 @@ static void do_test_txn_abort_after_addparts_timeout(void) {
  *
  *        abort_transaction() must wait for the response and only send
  *        EndTxn if the coordinator added the partition (\p err is
- *        NO_ERROR): a real broker would respond to an EndTxn for a
- *        transaction it never started with a fatal INVALID_TXN_STATE.
+ *        NO_ERROR) or may have added it (\p err is NOT_COORDINATOR):
+ *        a real broker would respond to an EndTxn for a transaction it
+ *        never started with a fatal INVALID_TXN_STATE.
  *
  *        If \p err is PRODUCER_FENCED abort_transaction() must fail with
  *        a fatal error, and if \p err requires an epoch bump the epoch
@@ -1553,8 +1561,9 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
 
         addparts_cnt =
             count_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn);
-        endtxn_cnt     = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
-        exp_endtxn_cnt = err ? 0 : 1;
+        endtxn_cnt = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
+        exp_endtxn_cnt =
+            !err || err == RD_KAFKA_RESP_ERR_NOT_COORDINATOR ? 1 : 0;
         /* Request tracking was started after init_transactions():
          * an epoch bump is the only InitProducerId request expected. */
         initpid_cnt = count_mock_requests(mcluster, RD_KAFKAP_InitProducerId);
@@ -4726,6 +4735,8 @@ int main_0105_transactions_mock(int argc, char **argv) {
         do_test_txn_abort_after_addparts_broker_errors(
             RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
         do_test_txn_abort_after_addparts_broker_errors(
+            RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE);
+        do_test_txn_abort_after_addparts_broker_errors(
             RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED);
 
         do_test_txn_abort_addparts_mixed_result();
@@ -4735,6 +4746,8 @@ int main_0105_transactions_mock(int argc, char **argv) {
         do_test_txn_abort_addparts_inflight(
             RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, rd_false);
         do_test_txn_abort_addparts_inflight(RD_KAFKA_RESP_ERR_NO_ERROR,
+                                            rd_false);
+        do_test_txn_abort_addparts_inflight(RD_KAFKA_RESP_ERR_NOT_COORDINATOR,
                                             rd_false);
         do_test_txn_abort_addparts_inflight(
             RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, rd_true);

@@ -31,6 +31,13 @@
   source directory path contains a character that ar's script parser
   rejects, such as the `@` in an npm scoped package path (@maschwenk, #5657).
 
+* Issues: #4214.
+  Fix the memory growth of a client that subscribes to topics that are deleted
+  afterwards: a topic object and its UA partition referenced each other, so
+  the object was only freed when the client was destroyed. The UA partition of
+  a deleted topic that is not used anymore is now released, which frees the
+  topic object (#5724).
+
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned

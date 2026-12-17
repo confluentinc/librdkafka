@@ -1459,6 +1459,10 @@ static void do_test_txn_abort_after_addparts_timeout(void) {
  *        NO_ERROR): a real broker would respond to an EndTxn for a
  *        transaction it never started with a fatal INVALID_TXN_STATE.
  *
+ *        If \p err is PRODUCER_FENCED abort_transaction() must fail with
+ *        a fatal error, and if \p err requires an epoch bump the epoch
+ *        must be bumped before abort_transaction() completes.
+ *
  * @param short_abort_timeout If true, the first abort_transaction() call
  *        times out while waiting for the response and must return a
  *        retriable error, and a second call must complete the abort.
@@ -1468,10 +1472,14 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
         rd_kafka_t *rk;
         rd_kafka_mock_cluster_t *mcluster;
         rd_kafka_error_t *error;
-        const char *txnid      = "myTxnId";
-        const int32_t coord_id = 1;
-        const int rtt_ms       = 2000;
-        size_t addparts_cnt, endtxn_cnt, exp_endtxn_cnt;
+        const char *txnid         = "myTxnId";
+        const int32_t coord_id    = 1;
+        const int rtt_ms          = 2000;
+        const rd_bool_t exp_fatal = err == RD_KAFKA_RESP_ERR_PRODUCER_FENCED;
+        const rd_bool_t exp_bump =
+            err == RD_KAFKA_RESP_ERR_UNKNOWN_PRODUCER_ID ||
+            err == RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING;
+        size_t addparts_cnt, endtxn_cnt, exp_endtxn_cnt, initpid_cnt;
 
         SUB_TEST_QUICK("%s%s", rd_kafka_err2name(err),
                        short_abort_timeout ? ", short abort timeout" : "");
@@ -1482,6 +1490,12 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
 
         /* The message is purged on abort() */
         test_curr->ignore_dr_err = rd_true;
+
+        if (exp_fatal) {
+                /* PRODUCER_FENCED is raised as a fatal __FENCED error */
+                test_curr->is_fatal_cb = error_is_fatal_cb;
+                allowed_error          = RD_KAFKA_RESP_ERR__FENCED;
+        }
 
         TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 5000));
 
@@ -1523,16 +1537,31 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
                 rd_kafka_error_destroy(error);
         }
 
-        TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
+        if (exp_fatal) {
+                error = rd_kafka_abort_transaction(rk, 5000);
+                TEST_ASSERT(error != NULL && rd_kafka_error_is_fatal(error),
+                            "Expected abort_transaction() to fail with a "
+                            "fatal error, got %s",
+                            error ? rd_kafka_error_string(error) : "success");
+                TEST_ASSERT(
+                    rd_kafka_error_code(error) == RD_KAFKA_RESP_ERR__FENCED,
+                    "Expected __FENCED, got %s", rd_kafka_error_name(error));
+                rd_kafka_error_destroy(error);
+        } else {
+                TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
+        }
 
         addparts_cnt =
             count_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn);
         endtxn_cnt     = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
         exp_endtxn_cnt = err ? 0 : 1;
+        /* Request tracking was started after init_transactions():
+         * an epoch bump is the only InitProducerId request expected. */
+        initpid_cnt = count_mock_requests(mcluster, RD_KAFKAP_InitProducerId);
 
-        TEST_SAY("%" PRIusz " AddPartitionsToTxn and %" PRIusz
-                 " EndTxn requests sent\n",
-                 addparts_cnt, endtxn_cnt);
+        TEST_SAY("%" PRIusz " AddPartitionsToTxn, %" PRIusz
+                 " EndTxn and %" PRIusz " InitProducerId requests sent\n",
+                 addparts_cnt, endtxn_cnt, initpid_cnt);
 
         TEST_ASSERT(addparts_cnt == 1,
                     "Expected one AddPartitionsToTxn request, got %" PRIusz,
@@ -1562,12 +1591,26 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
                             rtt_ms, endtxn_delay_ms);
         }
 
-        /* The producer must be able to run a new transaction */
-        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
-        TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
+        TEST_ASSERT(initpid_cnt == (exp_bump ? 1 : 0),
+                    "Expected %d InitProducerId request(s) for an epoch "
+                    "bump, got %" PRIusz,
+                    exp_bump ? 1 : 0, initpid_cnt);
+
+        if (exp_fatal) {
+                TEST_ASSERT(rd_kafka_fatal_error(rk, NULL, 0) ==
+                                RD_KAFKA_RESP_ERR__FENCED,
+                            "Expected a __FENCED fatal error to be raised");
+        } else {
+                /* The producer must be able to run a new transaction */
+                TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+                TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
+        }
 
         rd_kafka_mock_stop_request_tracking(mcluster);
         rd_kafka_destroy(rk);
+
+        allowed_error          = RD_KAFKA_RESP_ERR_NO_ERROR;
+        test_curr->is_fatal_cb = NULL;
 
         SUB_TEST_PASS();
 }
@@ -4695,6 +4738,12 @@ int main_0105_transactions_mock(int argc, char **argv) {
                                             rd_false);
         do_test_txn_abort_addparts_inflight(
             RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, rd_true);
+        do_test_txn_abort_addparts_inflight(RD_KAFKA_RESP_ERR_PRODUCER_FENCED,
+                                            rd_false);
+        do_test_txn_abort_addparts_inflight(RD_KAFKA_RESP_ERR_PRODUCER_FENCED,
+                                            rd_true);
+        do_test_txn_abort_addparts_inflight(
+            RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING, rd_false);
 
         do_test_txn_abort_addparts_inflight_destroy();
 

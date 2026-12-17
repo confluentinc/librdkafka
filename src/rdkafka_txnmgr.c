@@ -804,8 +804,41 @@ static void rd_kafka_txn_partition_registered(rd_kafka_toppar_t *rktp) {
 
 
 /**
+ * @returns RD_KAFKA_ERR_ACTION_FATAL if the AddPartitionsToTxnResponse
+ *          partition error \p ErrorCode is fatal, or
+ *          RD_KAFKA_ERR_ACTION_PERMANENT and sets \p *require_bumpp to true
+ *          if it requires an epoch bump, else 0.
+ */
+static int
+rd_kafka_txn_AddPartitionsToTxn_fatal_or_bump(rd_kafka_resp_err_t ErrorCode,
+                                              rd_bool_t *require_bumpp) {
+        switch (ErrorCode) {
+        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_EPOCH:
+        case RD_KAFKA_RESP_ERR_PRODUCER_FENCED:
+        case RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED:
+        case RD_KAFKA_RESP_ERR_INVALID_TXN_STATE:
+        case RD_KAFKA_RESP_ERR_CLUSTER_AUTHORIZATION_FAILED:
+                return RD_KAFKA_ERR_ACTION_FATAL;
+
+        case RD_KAFKA_RESP_ERR_UNKNOWN_PRODUCER_ID:
+        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING:
+                *require_bumpp = rd_true;
+                return RD_KAFKA_ERR_ACTION_PERMANENT;
+
+        default:
+                return 0;
+        }
+}
+
+
+/**
  * @brief Parse an AddPartitionsToTxnResponse only to find out whether the
- *        coordinator added any partition to the transaction.
+ *        coordinator added any partition to the transaction, and whether
+ *        it returned a fatal error or an error that requires an epoch bump.
+ *
+ * @param errp is set to that error, if any.
+ * @param actionsp (0 on input) is set to its error actions, if any.
+ * @param require_bumpp is set to true if it requires an epoch bump.
  *
  * @returns true if at least one partition was added, or if the response
  *          could not be parsed (the outcome is then unknown).
@@ -814,9 +847,13 @@ static void rd_kafka_txn_partition_registered(rd_kafka_toppar_t *rktp) {
  * @locks none
  */
 static rd_bool_t
-rd_kafka_txn_AddPartitionsToTxn_any_added(rd_kafka_buf_t *rkbuf) {
+rd_kafka_txn_AddPartitionsToTxn_any_added(rd_kafka_buf_t *rkbuf,
+                                          rd_kafka_resp_err_t *errp,
+                                          int *actionsp,
+                                          rd_bool_t *require_bumpp) {
         const int log_decode_errors = LOG_ERR;
         int32_t TopicCnt;
+        rd_bool_t added = rd_false;
 
         rd_kafka_buf_read_throttle_time(rkbuf);
 
@@ -836,12 +873,19 @@ rd_kafka_txn_AddPartitionsToTxn_any_added(rd_kafka_buf_t *rkbuf) {
                         rd_kafka_buf_read_i32(rkbuf, &Partition);
                         rd_kafka_buf_read_i16(rkbuf, &ErrorCode);
 
-                        if (ErrorCode == RD_KAFKA_RESP_ERR_NO_ERROR)
-                                return rd_true;
+                        if (ErrorCode == RD_KAFKA_RESP_ERR_NO_ERROR) {
+                                added = rd_true;
+                        } else if (!*actionsp) {
+                                *actionsp =
+                                    rd_kafka_txn_AddPartitionsToTxn_fatal_or_bump(
+                                        ErrorCode, require_bumpp);
+                                if (*actionsp)
+                                        *errp = ErrorCode;
+                        }
                 }
         }
 
-        return rd_false;
+        return added;
 
 err_parse:
         return rd_true;
@@ -885,9 +929,33 @@ static void rd_kafka_txn_handle_AddPartitionsToTxn0(rd_kafka_t *rk,
                  * request counted if the coordinator added any partition,
                  * so that EndTxn is sent. */
                 rd_kafka_txn_state_t txn_state = rk->rk_eos.txn_state;
+                rd_kafka_resp_err_t abort_err  = RD_KAFKA_RESP_ERR_NO_ERROR;
+                int abort_actions              = 0;
+                rd_bool_t added;
                 rd_kafka_rdunlock(rk);
 
-                if (rd_kafka_txn_AddPartitionsToTxn_any_added(rkbuf)) {
+                added = rd_kafka_txn_AddPartitionsToTxn_any_added(
+                    rkbuf, &abort_err, &abort_actions, &require_bump);
+
+                /* Handle fatal (e.g., fenced) and epoch bump errors as
+                 * during the transaction: if no partition was added EndTxn
+                 * is not sent, so it can't fail with the same error. */
+                if (abort_actions & RD_KAFKA_ERR_ACTION_FATAL) {
+                        abort_err = rd_kafka_txn_normalize_err(abort_err);
+                        rd_kafka_txn_set_fatal_error(
+                            rk, RD_DO_LOCK, abort_err,
+                            "Failed to add partitions to transaction: %s",
+                            rd_kafka_err2str(abort_err));
+                } else if (require_bump) {
+                        rd_kafka_idemp_drain_epoch_bump(
+                            rk, abort_err,
+                            "Failed to add partition(s) to transaction "
+                            "on broker %s: %s",
+                            rd_kafka_broker_name(rkb),
+                            rd_kafka_err2str(abort_err));
+                }
+
+                if (added) {
                         rd_rkb_dbg(rkb, EOS, "ADDPARTS",
                                    "AddPartitionsToTxn response in state %s: "
                                    "partition(s) added to the transaction, "
@@ -968,7 +1036,9 @@ static void rd_kafka_txn_handle_AddPartitionsToTxn0(rd_kafka_t *rk,
                                 /* Request-level errors.
                                  * As soon as any of these errors are seen
                                  * the rest of the partitions are ignored
-                                 * since they will have the same error. */
+                                 * since they will have the same error.
+                                 * So are fatal and epoch bump errors, see
+                                 * default below. */
                         case RD_KAFKA_RESP_ERR_NOT_COORDINATOR:
                         case RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE:
                                 reset_coord_err = ErrorCode;
@@ -983,24 +1053,6 @@ static void rd_kafka_txn_handle_AddPartitionsToTxn0(rd_kafka_t *rk,
                         case RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS:
                         case RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART:
                                 p_actions |= RD_KAFKA_ERR_ACTION_RETRY;
-                                err           = ErrorCode;
-                                request_error = rd_true;
-                                break;
-
-                        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_EPOCH:
-                        case RD_KAFKA_RESP_ERR_PRODUCER_FENCED:
-                        case RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED:
-                        case RD_KAFKA_RESP_ERR_INVALID_TXN_STATE:
-                        case RD_KAFKA_RESP_ERR_CLUSTER_AUTHORIZATION_FAILED:
-                                p_actions |= RD_KAFKA_ERR_ACTION_FATAL;
-                                err           = ErrorCode;
-                                request_error = rd_true;
-                                break;
-
-                        case RD_KAFKA_RESP_ERR_UNKNOWN_PRODUCER_ID:
-                        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING:
-                                require_bump = rd_true;
-                                p_actions |= RD_KAFKA_ERR_ACTION_PERMANENT;
                                 err           = ErrorCode;
                                 request_error = rd_true;
                                 break;
@@ -1021,8 +1073,14 @@ static void rd_kafka_txn_handle_AddPartitionsToTxn0(rd_kafka_t *rk,
                                 break;
 
                         default:
-                                /* Other partition error */
-                                p_actions |= RD_KAFKA_ERR_ACTION_PERMANENT;
+                                p_actions =
+                                    rd_kafka_txn_AddPartitionsToTxn_fatal_or_bump(
+                                        ErrorCode, &require_bump);
+                                if (p_actions)
+                                        request_error = rd_true;
+                                else /* Other partition error */
+                                        p_actions =
+                                            RD_KAFKA_ERR_ACTION_PERMANENT;
                                 err = ErrorCode;
                                 break;
                         }

@@ -306,6 +306,14 @@ rd_kafka_topic_t *rd_kafka_topic_new0(rd_kafka_t *rk,
         if (do_lock)
                 rd_kafka_wrlock(rk);
         if ((rkt = rd_kafka_topic_find(rk, topic, 0 /*no lock*/))) {
+                /* The UA partition of a deleted topic may have been released
+                 * by rd_kafka_topic_cleanup_if_orphaned() while the topic
+                 * object stayed alive: create it again. */
+                rd_kafka_topic_wrlock(rkt);
+                if (!rkt->rkt_ua)
+                        rkt->rkt_ua =
+                            rd_kafka_toppar_new(rkt, RD_KAFKA_PARTITION_UA);
+                rd_kafka_topic_wrunlock(rkt);
                 if (do_lock)
                         rd_kafka_wrunlock(rk);
                 if (conf)
@@ -1889,11 +1897,63 @@ static const char *rd_kafka_toppar_needs_query(rd_kafka_t *rk,
 
 
 /**
+ * @brief If \p rkt is a deleted (NOTEXISTS) topic with no application
+ *        reference and no desired (pending) partitions, release its
+ *        UA partition.
+ *
+ *        rd_kafka_topic_new0() always creates a UA (Unassigned, -1)
+ *        partition for every topic, and that UA partition holds a
+ *        reference back on the topic (rktp_rkt). This rkt<->rkt_ua
+ *        reference cycle is normally only broken in
+ *        rd_kafka_topic_partitions_remove(), which is only called when
+ *        the whole rd_kafka_t instance is destroyed. This means that
+ *        topics created implicitly through subscribe()/assign() (which
+ *        never bump rkt_app_refcnt, since the application never holds
+ *        an rd_kafka_topic_t for them) are never freed even after the
+ *        topic is deleted on the broker and unsubscribed/unassigned -
+ *        they just accumulate for the lifetime of the client handle.
+ *
+ *        This breaks that cycle early -- as soon as we know the topic
+ *        is gone and nothing (app or desired-partition list) is still
+ *        referencing it -- so the rkt can be freed once scan_all()'s
+ *        temporary keep() (see caller) is released, instead of only at
+ *        rd_kafka_destroy() time.
+ *
+ * @locks rkt MUST NOT be held on entry.
+ * @locality rdkafka main thread
+ */
+static void rd_kafka_topic_cleanup_if_orphaned(rd_kafka_topic_t *rkt) {
+        rd_kafka_toppar_t *rktp_ua = NULL;
+
+        rd_kafka_topic_wrlock(rkt);
+
+        /* Re-verify under the write lock: state may have changed since
+         * the scan loop released rk's lock (e.g. app obtained a new
+         * handle, or the desired-partitions list is no longer empty). */
+        if (rkt->rkt_state == RD_KAFKA_TOPIC_S_NOTEXISTS &&
+            rd_refcnt_get(&rkt->rkt_app_refcnt) == 0 &&
+            rd_list_empty(&rkt->rkt_desp) && rkt->rkt_ua) {
+                rktp_ua     = rkt->rkt_ua;
+                rkt->rkt_ua = NULL;
+        }
+
+        rd_kafka_topic_wrunlock(rkt);
+
+        /* May trigger rd_kafka_topic_destroy0() on rkt. */
+        if (rktp_ua)
+                rd_kafka_toppar_destroy(rktp_ua);
+}
+
+
+/**
  * @brief Scan all topics and partitions for:
  *  - timed out messages in UA partitions.
  *  - topics that needs to be created on the broker.
  *  - topics who's metadata is too old.
  *  - partitions with unknown leaders that require leader query.
+ *  - deleted topics that are no longer referenced by the application
+ *    and can have their UA partition released (see
+ *    rd_kafka_topic_cleanup_if_orphaned()).
  *
  * @locality rdkafka main thread
  */
@@ -1901,14 +1961,31 @@ void rd_kafka_topic_scan_all(rd_kafka_t *rk, rd_ts_t now) {
         rd_kafka_topic_t *rkt;
         rd_kafka_toppar_t *rktp;
         rd_list_t query_topics;
+        rd_list_t orphan_topics;
 
         rd_list_init(&query_topics, 0, rd_free);
+        rd_list_init(&orphan_topics, 0, NULL);
 
         rd_kafka_rdlock(rk);
         TAILQ_FOREACH(rkt, &rk->rk_topics, rkt_link) {
                 int p;
                 int query_this           = 0;
                 rd_kafka_msgq_t timedout = RD_KAFKA_MSGQ_INITIALIZER(timedout);
+
+                rd_kafka_topic_rdlock(rkt);
+                if (rkt->rkt_state == RD_KAFKA_TOPIC_S_NOTEXISTS &&
+                    rd_refcnt_get(&rkt->rkt_app_refcnt) == 0 &&
+                    rd_list_empty(&rkt->rkt_desp) && rkt->rkt_ua) {
+                        /* Deleted topic with no app reference and no
+                         * desired partitions: don't bother refreshing
+                         * its metadata, just hand it off for UA-partition
+                         * release below (outside of rk's lock). */
+                        rd_kafka_topic_rdunlock(rkt);
+                        rd_kafka_topic_keep(rkt);
+                        rd_list_add(&orphan_topics, rkt);
+                        continue;
+                }
+                rd_kafka_topic_rdunlock(rkt);
 
                 rd_kafka_topic_wrlock(rkt);
 
@@ -2036,6 +2113,21 @@ void rd_kafka_topic_scan_all(rd_kafka_t *rk, rd_ts_t now) {
                     rd_false /*!cgrp_update*/, -1,
                     "refresh unavailable topics");
         rd_list_destroy(&query_topics);
+
+        /* Release UA partitions of orphaned (deleted, unreferenced) topics
+         * now that rk's lock is no longer held, to avoid a lock-order
+         * inversion with rd_kafka_topic_destroy_final()'s rd_kafka_wrlock(rk)
+         * if the rkt's refcount happens to drop to zero here. */
+        if (!rd_list_empty(&orphan_topics)) {
+                rd_kafka_topic_t *orkt;
+                int i;
+                RD_LIST_FOREACH(orkt, &orphan_topics, i) {
+                        rd_kafka_topic_cleanup_if_orphaned(orkt);
+                        /* Release scan_all()'s keep() above. */
+                        rd_kafka_topic_destroy0(orkt);
+                }
+        }
+        rd_list_destroy(&orphan_topics);
 }
 
 

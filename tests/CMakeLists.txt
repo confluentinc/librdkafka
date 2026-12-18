@@ -196,6 +196,9 @@ add_executable(test-runner ${sources})
 # Let dlopen()ed plugins resolve test-runner symbols (e.g. test_level).
 set_target_properties(test-runner PROPERTIES ENABLE_EXPORTS ON)
 target_link_libraries(test-runner PUBLIC rdkafka++)
+if (${CMAKE_SYSTEM_NAME} MATCHES "QNX")
+    target_link_libraries(test-runner PUBLIC socket)
+endif()
 
 add_test(NAME RdKafkaTestInParallel COMMAND test-runner -p5)
 add_test(NAME RdKafkaTestSequentially COMMAND test-runner -p1)

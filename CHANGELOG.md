@@ -82,6 +82,9 @@
 
 ### Consumer fixes
 
+* Fix undefined behavior in partition cleanup callbacks used by watermark
+  queries, timestamp lookups, and Fetch requests (@mishmish-dev).
+
 * Fix an integer overflow in the exponential backoff between heartbeat
   retries of the KIP-848 `consumer` group protocol and of share consumers:
   from the 32nd consecutive heartbeat without a successful response the

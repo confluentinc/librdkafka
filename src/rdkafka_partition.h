@@ -1086,10 +1086,10 @@ static RD_INLINE RD_UNUSED int rd_kafka_toppar_ver_cmp(const void *_a,
 }
 
 /**
- * @brief Frees up resources for \p tver but not the \p tver itself.
+ * @brief Releases the partition reference held by the version object.
  */
-static RD_INLINE RD_UNUSED void
-rd_kafka_toppar_ver_destroy(struct rd_kafka_toppar_ver *tver) {
+static RD_INLINE RD_UNUSED void rd_kafka_toppar_ver_destroy(void *ptr) {
+        struct rd_kafka_toppar_ver *tver = ptr;
         rd_kafka_toppar_destroy(tver->rktp);
 }
 

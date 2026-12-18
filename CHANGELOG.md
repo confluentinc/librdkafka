@@ -36,6 +36,14 @@
   `fenv.h` is now detected at configure time (`HAVE_FENV`) and only used by the histogram unit test when available.
   Happening since 2.16.0.
 
+### Producer fixes
+
+* Issues: #5722.
+  Messages with headers produced to a broker that only supports MsgVersion 0
+  or 1 were sent without their headers and reported as delivered. They now
+  fail with `ERR__UNSUPPORTED_FEATURE` in the delivery report, and messages
+  without headers are delivered as before.
+
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned

@@ -27,6 +27,15 @@
   for the same endpoint, and a needed connection no longer skips it.
   Happening since 1.5.0, more often since 2.16.0 (#5695).
 
+* Issues: #5665.
+  A broker whose name resolves to several addresses, e.g. `localhost`
+  resolving first to an IPv6 address the broker doesn't listen on, was
+  counted as down after its first failed address. With no other broker up,
+  a re-bootstrap re-created it with a reshuffled address list before it
+  tried the next one, so connecting could take several seconds. It's now
+  counted as down only after trying all its addresses.
+  Happening since 2.16.0 (#NNNN).
+
 * Fix building the self-contained static library with GNU ar when the
   source directory path contains a character that ar's script parser
   rejects, such as the `@` in an npm scoped package path (@maschwenk, #5657).

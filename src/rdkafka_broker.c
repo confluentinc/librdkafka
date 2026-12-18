@@ -1325,7 +1325,7 @@ static int rd_kafka_broker_resolve(rd_kafka_broker_t *rkb,
         if (rkb->rkb_rsal &&
             (reset_cached_addr ||
              rkb->rkb_ts_rsal_last +
-                     (rkb->rkb_rk->rk_conf.broker_addr_ttl * 1000) <
+                     ((rd_ts_t)rkb->rkb_rk->rk_conf.broker_addr_ttl * 1000) <
                  rd_clock())) {
                 /* Address list has expired. */
 
@@ -8103,6 +8103,86 @@ static int rd_ut_reconnect_states(void) {
         RD_UT_PASS();
 }
 
+/**
+ * @brief Calls rd_kafka_broker_resolve() on a broker whose address was
+ *        resolved \p age_s seconds ago, with \p ttl_ms broker.address.ttl.
+ *
+ * @returns rd_true if the cached address was kept, rd_false if it was
+ *          resolved again.
+ */
+static rd_bool_t rd_ut_broker_addr_ttl_cached(int ttl_ms, int age_s) {
+        rd_kafka_t rk         = RD_ZERO_INIT;
+        rd_kafka_broker_t rkb = RD_ZERO_INIT;
+        const char *errstr;
+        rd_ts_t resolved_at;
+        rd_bool_t cached;
+
+        rk.rk_conf.broker_addr_ttl    = ttl_ms;
+        rk.rk_conf.broker_addr_family = AF_INET;
+        rkb.rkb_rk                    = &rk;
+
+        rkb.rkb_rsal =
+            rd_getaddrinfo("127.0.0.1:9092", RD_KAFKA_PORT_STR, 0, AF_INET,
+                           SOCK_STREAM, IPPROTO_TCP, NULL, NULL, &errstr);
+        rd_kafka_assert(NULL, rkb.rkb_rsal);
+        resolved_at          = rd_clock() - ((rd_ts_t)age_s * 1000000);
+        rkb.rkb_ts_rsal_last = resolved_at;
+
+        rd_kafka_assert(NULL, rd_kafka_broker_resolve(&rkb, "127.0.0.1:9092",
+                                                      rd_false) == 0);
+        cached = rkb.rkb_ts_rsal_last == resolved_at;
+        rd_sockaddr_list_destroy(rkb.rkb_rsal);
+
+        return cached;
+}
+
+/**
+ * @brief Whether 127.0.0.1 resolves the way rd_kafka_broker_resolve()
+ *        resolves it: AI_ADDRCONFIG fails on hosts with only a loopback
+ *        interface.
+ */
+static rd_bool_t rd_ut_broker_addr_ttl_resolvable(void) {
+        const char *errstr;
+        rd_sockaddr_list_t *rsal = rd_getaddrinfo(
+            "127.0.0.1:9092", RD_KAFKA_PORT_STR, AI_ADDRCONFIG, AF_INET,
+            SOCK_STREAM, IPPROTO_TCP, NULL, NULL, &errstr);
+
+        if (!rsal)
+                return rd_false;
+        rd_sockaddr_list_destroy(rsal);
+        return rd_true;
+}
+
+/**
+ * @brief broker.address.ttl: the cached address is used for the whole TTL
+ *        and resolved again after it, including TTLs whose value in
+ *        microseconds does not fit in an int.
+ */
+static int rd_ut_broker_addr_ttl(void) {
+        static const int ttls_ms[] = {1000, 2147483, 2147484, 86400000};
+        size_t i;
+
+        if (!rd_ut_broker_addr_ttl_resolvable())
+                RD_UT_SKIP("127.0.0.1 can't be resolved with AI_ADDRCONFIG");
+
+        for (i = 0; i < RD_ARRAYSIZE(ttls_ms); i++) {
+                int ttl_s = ttls_ms[i] / 1000;
+
+                RD_UT_ASSERT(
+                    rd_ut_broker_addr_ttl_cached(ttls_ms[i], ttl_s - 1),
+                    "broker.address.ttl=%d: address resolved %ds "
+                    "ago must be cached",
+                    ttls_ms[i], ttl_s - 1);
+                RD_UT_ASSERT(
+                    !rd_ut_broker_addr_ttl_cached(ttls_ms[i], ttl_s + 1),
+                    "broker.address.ttl=%d: address resolved %ds "
+                    "ago must be resolved again",
+                    ttls_ms[i], ttl_s + 1);
+        }
+
+        RD_UT_PASS();
+}
+
 int unittest_broker(void) {
         int fails = 0;
 
@@ -8116,6 +8196,7 @@ int unittest_broker(void) {
         fails += rd_ut_throttle_credit();
         fails += rd_ut_throttle_timeout_start();
         fails += rd_ut_throttle_credit_bufq();
+        fails += rd_ut_broker_addr_ttl();
 
         return fails;
 }

@@ -1543,8 +1543,16 @@ static void rd_kafka_toppar_handle_Offset(rd_kafka_t *rk,
 
                         if (err == RD_KAFKA_RESP_ERR__OUTDATED) {
                                 rd_kafka_toppar_lock(rktp);
-                                rd_kafka_toppar_offset_retry(
-                                    rktp, 500, "outdated offset response");
+                                /* Only retry if the partition is still
+                                 * waiting for an offset: e.g. after a
+                                 * seek() to an absolute offset a retry
+                                 * would query the old position and
+                                 * undo the seek(). */
+                                if (rktp->rktp_fetch_state ==
+                                    RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT)
+                                        rd_kafka_toppar_offset_retry(
+                                            rktp, 500,
+                                            "outdated offset response");
                                 rd_kafka_toppar_unlock(rktp);
                         }
 

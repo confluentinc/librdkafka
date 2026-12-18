@@ -82,6 +82,12 @@
 
 ### Consumer fixes
 
+* Issues: #5726.
+  Fix a stack overflow when the group leader parses a member's subscription
+  with many topics in a JoinGroup response, which crashed the client on small
+  thread stacks (musl, macOS). The parser used `alloca()` for each topic name;
+  the names are now heap allocated and freed as each topic is added.
+
 * Fix an integer overflow in the exponential backoff between heartbeat
   retries of the KIP-848 `consumer` group protocol and of share consumers:
   from the 32nd consecutive heartbeat without a successful response the

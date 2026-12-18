@@ -438,6 +438,7 @@ extern int unittest_admin(void);
 extern int unittest_telemetry(void);
 extern int unittest_telemetry_decode(void);
 extern int unittest_assignment(void);
+extern int unittest_query_watermark_offsets(void);
 #if WITH_SSL
 extern int unittest_ssl(void);
 #endif
@@ -490,6 +491,7 @@ int rd_unittest(void) {
             {"telemetry", unittest_telemetry},
             {"telemetry_decode", unittest_telemetry_decode},
             {"assignment", unittest_assignment},
+            {"query_watermark_offsets", unittest_query_watermark_offsets},
             {"fetcher_share_filter_forward",
              unittest_fetcher_share_filter_forward},
             {"share_acknowledge", unittest_share_acknowledge},

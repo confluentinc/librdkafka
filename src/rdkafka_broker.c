@@ -2494,12 +2494,14 @@ rd_kafka_broker_reconnect_backoff(const rd_kafka_broker_t *rkb, rd_ts_t now) {
 }
 
 /**
- * @brief Reconnect backoff state of a broker endpoint,
+ * @brief Reconnect backoff and throttle state of a broker endpoint,
  *        see rd_kafka_t.rk_reconnect_states.
  */
 typedef struct rd_kafka_reconnect_state_s {
-        rd_ts_t ts_reconnect; /**< Time of the next allowed reconnect */
-        int backoff_ms;       /**< Next reconnect backoff, before jitter */
+        rd_ts_t ts_reconnect;      /**< Time of the next allowed reconnect */
+        int backoff_ms;            /**< Next reconnect backoff, before jitter */
+        rd_ts_t ts_throttle_until; /**< time until which the broker throttled
+                                    *   this client, 0 if it has not */
 } rd_kafka_reconnect_state_t;
 
 /**
@@ -2531,12 +2533,34 @@ static void rd_kafka_broker_reconnect_state_key(const rd_kafka_broker_t *rkb,
  *          (see rd_kafka_broker_update_reconnect_backoff()).
  */
 static RD_INLINE rd_bool_t
-rd_kafka_reconnect_state_expired(rd_kafka_t *rk,
-                                 const rd_kafka_reconnect_state_t *st,
-                                 rd_ts_t now) {
+rd_kafka_reconnect_state_backoff_expired(rd_kafka_t *rk,
+                                         const rd_kafka_reconnect_state_t *st,
+                                         rd_ts_t now) {
         return st->ts_reconnect +
                    ((rd_ts_t)rk->rk_conf.reconnect_backoff_max_ms * 1000) <
                now;
+}
+
+/**
+ * @returns rd_true if the throttle of \p st has ended: it is a deadline,
+ *          there is nothing to continue once it is in the past.
+ */
+static RD_INLINE rd_bool_t
+rd_kafka_reconnect_state_throttle_expired(const rd_kafka_reconnect_state_t *st,
+                                          rd_ts_t now) {
+        return st->ts_throttle_until <= now;
+}
+
+/**
+ * @returns rd_true if there is nothing left to continue in \p st: both the
+ *          backoff and the throttle are expired.
+ */
+static RD_INLINE rd_bool_t
+rd_kafka_reconnect_state_expired(rd_kafka_t *rk,
+                                 const rd_kafka_reconnect_state_t *st,
+                                 rd_ts_t now) {
+        return rd_kafka_reconnect_state_backoff_expired(rk, st, now) &&
+               rd_kafka_reconnect_state_throttle_expired(st, now);
 }
 
 /**
@@ -2558,7 +2582,8 @@ rd_kafka_reconnect_state_put(rd_kafka_t *rk,
                         RD_MAP_DELETE(&rk->rk_reconnect_states.map, k);
         }
         if (rd_kafka_reconnect_state_expired(rk, snap, now)) {
-                /* The backoff would be reset at the next attempt anyway. */
+                /* The backoff would be reset at the next attempt anyway,
+                 * and the throttle has ended. */
                 RD_MAP_DELETE(&rk->rk_reconnect_states.map, key);
         } else {
                 if (!(st = RD_MAP_GET(&rk->rk_reconnect_states.map, key))) {
@@ -2574,6 +2599,11 @@ rd_kafka_reconnect_state_put(rd_kafka_t *rk,
 /**
  * @brief Removes the state of \p key, copying it to \p snap unless expired.
  *
+ *        The backoff and the throttle expire on their own: the one that has
+ *        expired is zeroed in \p snap, so that an entry kept for the
+ *        throttle doesn't continue a backoff that would be reset by now, and
+ *        the other way round.
+ *
  * @returns rd_true if \p snap was set.
  * @locks_acquired rk_reconnect_states.lock
  */
@@ -2583,11 +2613,20 @@ rd_kafka_reconnect_state_take(rd_kafka_t *rk,
                               rd_kafka_reconnect_state_t *snap) {
         rd_kafka_reconnect_state_t *st;
         rd_bool_t found = rd_false;
+        rd_ts_t now     = rd_clock();
 
         mtx_lock(&rk->rk_reconnect_states.lock);
         if ((st = RD_MAP_GET(&rk->rk_reconnect_states.map, key))) {
-                if (!rd_kafka_reconnect_state_expired(rk, st, rd_clock())) {
+                if (!rd_kafka_reconnect_state_expired(rk, st, now)) {
                         *snap = *st;
+                        if (rd_kafka_reconnect_state_backoff_expired(rk, snap,
+                                                                     now)) {
+                                snap->ts_reconnect = 0;
+                                snap->backoff_ms   = 0;
+                        }
+                        if (rd_kafka_reconnect_state_throttle_expired(snap,
+                                                                      now))
+                                snap->ts_throttle_until = 0;
                         found = rd_true;
                 }
                 RD_MAP_DELETE(&rk->rk_reconnect_states.map, key);
@@ -2598,9 +2637,12 @@ rd_kafka_reconnect_state_take(rd_kafka_t *rk,
 }
 
 /**
- * @brief Saves the reconnect backoff of \p rkb, which is being
- *        decommissioned, for the next broker added for the same endpoint
- *        (see rd_kafka_broker_reconnect_state_restore()).
+ * @brief Saves the reconnect backoff and the throttle of \p rkb, which is
+ *        being decommissioned, for the next broker added for the same
+ *        endpoint (see rd_kafka_broker_reconnect_state_restore()).
+ *
+ *        A throttle that a response reports after this call is not saved,
+ *        the broker would throttle the new connection again.
  *
  * @locality any
  * @locks rd_kafka_wrlock() MUST be held
@@ -2610,17 +2652,20 @@ static void rd_kafka_broker_reconnect_state_save(rd_kafka_t *rk,
                                                  rd_kafka_broker_t *rkb) {
         char nodename[RD_KAFKA_NODENAME_SIZE];
         char key[RD_KAFKA_NODENAME_SIZE + 16];
-        rd_kafka_reconnect_state_t snap;
+        rd_kafka_reconnect_state_t snap = RD_ZERO_INIT;
 
         if (!rd_kafka_broker_reconnect_state_tracked(rkb) ||
             rd_kafka_terminating(rk))
                 return;
 
-        /* The broker thread updates these under the broker lock. */
+        /* The broker thread updates these under the broker lock. The throttle
+         * is read with the nodename it belongs to: it's reset when the
+         * nodename changes, see rd_kafka_broker_throttle_apply(). */
         rd_kafka_broker_lock(rkb);
         rd_strlcpy(nodename, rkb->rkb_nodename, sizeof(nodename));
-        snap.ts_reconnect = rkb->rkb_ts_reconnect;
-        snap.backoff_ms   = rkb->rkb_reconnect_backoff_ms;
+        snap.ts_reconnect      = rkb->rkb_ts_reconnect;
+        snap.backoff_ms        = rkb->rkb_reconnect_backoff_ms;
+        snap.ts_throttle_until = rd_kafka_broker_throttle_until(rkb);
         rd_kafka_broker_unlock(rkb);
 
         if (!*nodename)
@@ -2630,9 +2675,14 @@ static void rd_kafka_broker_reconnect_state_save(rd_kafka_t *rk,
 }
 
 /**
- * @brief Continues in the new broker \p rkb the reconnect backoff saved for
- *        the same endpoint by rd_kafka_broker_reconnect_state_save(), and
- *        removes the entry.
+ * @brief Continues in the new broker \p rkb the reconnect backoff and the
+ *        throttle saved for the same endpoint by
+ *        rd_kafka_broker_reconnect_state_save(), and removes the entry.
+ *
+ *        The throttle is continued so that the requests that are held back
+ *        while it lasts are not sent on the new connection: the broker mutes
+ *        a connection, not the client, and the new one is not muted until its
+ *        first request is throttled again.
  *
  * @locality any, before the broker thread is started
  * @locks rd_kafka_wrlock() MUST be held
@@ -2650,18 +2700,37 @@ static void rd_kafka_broker_reconnect_state_restore(rd_kafka_broker_t *rkb) {
         if (!rd_kafka_reconnect_state_take(rkb->rkb_rk, key, &snap))
                 return;
 
+        /* A part that has expired was zeroed by the take: it leaves the
+         * broker as it was created. */
         rkb->rkb_ts_reconnect = snap.ts_reconnect;
         rkb->rkb_reconnect_backoff_ms =
             RD_MAX(rkb->rkb_reconnect_backoff_ms, snap.backoff_ms);
-        rd_rkb_dbg(rkb, BROKER, "RECONNECT",
-                   "Continuing the reconnect backoff of a previous "
-                   "broker for this endpoint: next backoff %dms",
-                   rkb->rkb_reconnect_backoff_ms);
+        if (snap.ts_reconnect)
+                rd_rkb_dbg(rkb, BROKER, "RECONNECT",
+                           "Continuing the reconnect backoff of a previous "
+                           "broker for this endpoint: next backoff %dms",
+                           rkb->rkb_reconnect_backoff_ms);
+
+        if (snap.ts_throttle_until) {
+                /* The broker thread is not started yet: no lock needed. */
+                rd_atomic64_set(&rkb->rkb_ts_throttle_until,
+                                snap.ts_throttle_until);
+                rd_rkb_dbg(
+                    rkb, BROKER, "THROTTLE",
+                    "Continuing the throttle of a previous broker for "
+                    "this endpoint: %dms left",
+                    (int)RD_MAX((snap.ts_throttle_until - rd_clock()) / 1000,
+                                0));
+        }
 }
 
 /**
  * @brief Saves the backoff of \p rkb for its old nodename and continues the
  *        one saved for its new \p nodename, if any, as decommission and add do.
+ *
+ *        The throttle is not saved nor continued: it's reset when the nodename
+ *        changes, see rd_kafka_broker_throttle_apply(). A throttle that is
+ *        in the entry taken for \p nodename is dropped with it.
  *
  * @locality broker thread
  * @locks rd_kafka_broker_lock() MUST be held
@@ -2672,7 +2741,7 @@ static void rd_kafka_broker_reconnect_state_switch(rd_kafka_broker_t *rkb,
         rd_kafka_t *rk    = rkb->rkb_rk;
         rd_bool_t tracked = rd_kafka_broker_reconnect_state_tracked(rkb);
         char key[RD_KAFKA_NODENAME_SIZE + 16];
-        rd_kafka_reconnect_state_t snap;
+        rd_kafka_reconnect_state_t snap = RD_ZERO_INIT;
 
         if (tracked && *rkb->rkb_nodename && !rd_kafka_terminating(rk)) {
                 snap.ts_reconnect = rkb->rkb_ts_reconnect;
@@ -5864,6 +5933,8 @@ rd_kafka_broker_t *rd_kafka_broker_add(rd_kafka_t *rk,
         rd_refcnt_init(&rkb->rkb_refcnt, 0);
         rd_kafka_broker_keep(rkb); /* rk_broker's refcount */
 
+        rd_atomic64_init(&rkb->rkb_ts_throttle_until, 0);
+
         rkb->rkb_reconnect_backoff_ms = rk->rk_conf.reconnect_backoff_ms;
         rd_kafka_broker_reconnect_state_restore(rkb);
         rd_atomic32_init(&rkb->rkb_persistconn.coord, 0);
@@ -5872,7 +5943,6 @@ rd_kafka_broker_t *rd_kafka_broker_add(rd_kafka_t *rk,
 
         rd_atomic64_init(&rkb->rkb_c.ts_send, 0);
         rd_atomic64_init(&rkb->rkb_c.ts_recv, 0);
-        rd_atomic64_init(&rkb->rkb_ts_throttle_until, 0);
 
         /* ApiVersion fallback interval */
         if (rkb->rkb_rk->rk_conf.api_version_request) {
@@ -7872,6 +7942,7 @@ static void rd_ut_reconnect_states_broker(rd_kafka_broker_t *rkb,
         mtx_init(&rkb->rkb_logname_lock, mtx_plain);
         rkb->rkb_logname = rd_strdup(nodename);
         rd_atomic32_init(&rkb->termination_in_progress, 0);
+        rd_atomic64_init(&rkb->rkb_ts_throttle_until, 0);
         rkb->rkb_ts_reconnect         = ts_reconnect;
         rkb->rkb_reconnect_backoff_ms = backoff_ms;
 }
@@ -7884,9 +7955,29 @@ static void rd_ut_reconnect_states_broker_destroy(rd_kafka_broker_t *rkb) {
 
 /**
  * @brief Creates a broker of \p rk with \p source, \p nodeid and
- *        \p nodename and an empty backoff, restores it, and returns its
- *        rkb_ts_reconnect and rkb_reconnect_backoff_ms in \p tsp and
- *        \p backoffp.
+ *        \p nodename, an empty backoff and no throttle, restores it, and
+ *        returns its rkb_ts_reconnect, rkb_reconnect_backoff_ms and
+ *        throttle deadline in \p tsp, \p backoffp and \p throttlep.
+ */
+static void rd_ut_reconnect_states_restore_all(rd_kafka_t *rk,
+                                               rd_kafka_confsource_t source,
+                                               int32_t nodeid,
+                                               const char *nodename,
+                                               rd_ts_t *tsp,
+                                               int *backoffp,
+                                               rd_ts_t *throttlep) {
+        rd_kafka_broker_t n;
+        rd_ut_reconnect_states_broker(&n, rk, source, nodeid, nodename, 0,
+                                      rk->rk_conf.reconnect_backoff_ms);
+        rd_kafka_broker_reconnect_state_restore(&n);
+        *tsp       = n.rkb_ts_reconnect;
+        *backoffp  = n.rkb_reconnect_backoff_ms;
+        *throttlep = rd_kafka_broker_throttle_until(&n);
+        rd_ut_reconnect_states_broker_destroy(&n);
+}
+
+/**
+ * @brief As rd_ut_reconnect_states_restore_all(), without the throttle.
  */
 static void rd_ut_reconnect_states_restore(rd_kafka_t *rk,
                                            rd_kafka_confsource_t source,
@@ -7894,13 +7985,9 @@ static void rd_ut_reconnect_states_restore(rd_kafka_t *rk,
                                            const char *nodename,
                                            rd_ts_t *tsp,
                                            int *backoffp) {
-        rd_kafka_broker_t n;
-        rd_ut_reconnect_states_broker(&n, rk, source, nodeid, nodename, 0,
-                                      rk->rk_conf.reconnect_backoff_ms);
-        rd_kafka_broker_reconnect_state_restore(&n);
-        *tsp      = n.rkb_ts_reconnect;
-        *backoffp = n.rkb_reconnect_backoff_ms;
-        rd_ut_reconnect_states_broker_destroy(&n);
+        rd_ts_t throttle;
+        rd_ut_reconnect_states_restore_all(rk, source, nodeid, nodename, tsp,
+                                           backoffp, &throttle);
 }
 
 /**
@@ -8103,11 +8190,208 @@ static int rd_ut_reconnect_states(void) {
         RD_UT_PASS();
 }
 
+/**
+ * @brief The KIP-219 throttle in rk_reconnect_states: saved on removal and
+ *        continued by the next broker for the same endpoint, until it has
+ *        ended and independently of the reconnect backoff, which expires on
+ *        its own.
+ */
+static int rd_ut_reconnect_states_throttle(void) {
+        rd_kafka_t rk = RD_ZERO_INIT;
+        rd_kafka_broker_t a, c;
+        rd_ts_t now      = rd_clock();
+        rd_ts_t a_ts     = now + 5000 * 1000;
+        rd_ts_t until    = now + 20000 * 1000;
+        rd_ts_t stale_ts = now - 11000 * 1000;
+        rd_ts_t ts, throttle;
+        int backoff;
+        rd_kafka_reconnect_state_t *st;
+
+        rk.rk_conf.reconnect_backoff_ms     = 100;
+        rk.rk_conf.reconnect_backoff_max_ms = 10000;
+        rd_atomic32_init(&rk.rk_broker_up_cnt, 0);
+        rd_atomic32_init(&rk.rk_terminate, 0);
+        mtx_init(&rk.rk_reconnect_states.lock, mtx_plain);
+        RD_MAP_INIT(&rk.rk_reconnect_states.map, 8, rd_map_str_cmp,
+                    rd_map_str_hash, rd_free, rd_free);
+
+        /* A throttled broker removed while backing off: both are continued
+         * by the next broker for the endpoint, which takes the entry. */
+        rd_ut_reconnect_states_broker(&a, &rk, RD_KAFKA_LEARNED, 1, "t1:9092",
+                                      a_ts, 800);
+        rd_atomic64_set(&a.rkb_ts_throttle_until, until);
+        rd_kafka_broker_reconnect_state_save(&rk, &a);
+        RD_UT_ASSERT(RD_MAP_CNT(&rk.rk_reconnect_states.map) == 1,
+                     "expected 1 entry, got %" PRIusz,
+                     RD_MAP_CNT(&rk.rk_reconnect_states.map));
+
+        /* Not for another node id, address or broker source. */
+        rd_ut_reconnect_states_restore_all(&rk, RD_KAFKA_LEARNED, 2, "t1:9092",
+                                           &ts, &backoff, &throttle);
+        RD_UT_ASSERT(throttle == 0, "another node id must not continue it");
+        rd_ut_reconnect_states_restore_all(
+            &rk, RD_KAFKA_LEARNED, 1, "t1new:9092", &ts, &backoff, &throttle);
+        RD_UT_ASSERT(throttle == 0, "another address must not continue it");
+        rd_ut_reconnect_states_restore_all(&rk, RD_KAFKA_CONFIGURED,
+                                           RD_KAFKA_NODEID_UA, "t1:9092", &ts,
+                                           &backoff, &throttle);
+        RD_UT_ASSERT(throttle == 0, "a bootstrap broker must not continue it");
+        RD_UT_ASSERT(RD_MAP_CNT(&rk.rk_reconnect_states.map) == 1,
+                     "the entry must stay");
+
+        rd_ut_reconnect_states_restore_all(&rk, RD_KAFKA_LEARNED, 1, "t1:9092",
+                                           &ts, &backoff, &throttle);
+        RD_UT_ASSERT(throttle == until,
+                     "throttle not continued: expected %" PRId64
+                     ", got %" PRId64,
+                     until, throttle);
+        RD_UT_ASSERT(ts == a_ts && backoff == 800,
+                     "backoff not continued with the throttle");
+        RD_UT_ASSERT(RD_MAP_CNT(&rk.rk_reconnect_states.map) == 0,
+                     "entry not taken on restore");
+        rd_ut_reconnect_states_restore_all(&rk, RD_KAFKA_LEARNED, 1, "t1:9092",
+                                           &ts, &backoff, &throttle);
+        RD_UT_ASSERT(throttle == 0, "a taken entry must not be restored twice");
+
+        /* Throttled but never tried, so no backoff: the entry is kept for the
+         * throttle alone. */
+        a.rkb_ts_reconnect         = 0;
+        a.rkb_reconnect_backoff_ms = 100;
+        rd_kafka_broker_reconnect_state_save(&rk, &a);
+        RD_UT_ASSERT(RD_MAP_CNT(&rk.rk_reconnect_states.map) == 1,
+                     "a throttle alone must be saved");
+        rd_ut_reconnect_states_restore_all(&rk, RD_KAFKA_LEARNED, 1, "t1:9092",
+                                           &ts, &backoff, &throttle);
+        RD_UT_ASSERT(throttle == until, "throttle alone not continued");
+        RD_UT_ASSERT(ts == 0 && backoff == 100,
+                     "no backoff to continue: ts %" PRId64 ", backoff %d", ts,
+                     backoff);
+
+        /* An expired backoff is not continued with a throttle that's not. */
+        a.rkb_ts_reconnect         = stale_ts;
+        a.rkb_reconnect_backoff_ms = 6400;
+        rd_kafka_broker_reconnect_state_save(&rk, &a);
+        rd_ut_reconnect_states_restore_all(&rk, RD_KAFKA_LEARNED, 1, "t1:9092",
+                                           &ts, &backoff, &throttle);
+        RD_UT_ASSERT(throttle == until, "throttle not continued");
+        RD_UT_ASSERT(ts == 0 && backoff == 100,
+                     "an expired backoff must not be continued: ts %" PRId64
+                     ", backoff %d",
+                     ts, backoff);
+
+        /* No throttle: the backoff is continued alone. */
+        rd_atomic64_set(&a.rkb_ts_throttle_until, 0);
+        a.rkb_ts_reconnect = a_ts;
+        rd_kafka_broker_reconnect_state_save(&rk, &a);
+        rd_ut_reconnect_states_restore_all(&rk, RD_KAFKA_LEARNED, 1, "t1:9092",
+                                           &ts, &backoff, &throttle);
+        RD_UT_ASSERT(throttle == 0, "no throttle to continue");
+        RD_UT_ASSERT(ts == a_ts && backoff == 6400, "backoff not continued");
+
+        /* A throttle that has ended is not continued, with or without a
+         * backoff to continue. */
+        rd_atomic64_set(&a.rkb_ts_throttle_until, now - 1000);
+        rd_kafka_broker_reconnect_state_save(&rk, &a);
+        rd_ut_reconnect_states_restore_all(&rk, RD_KAFKA_LEARNED, 1, "t1:9092",
+                                           &ts, &backoff, &throttle);
+        RD_UT_ASSERT(throttle == 0, "an ended throttle must not be continued");
+        RD_UT_ASSERT(ts == a_ts && backoff == 6400,
+                     "backoff not continued with an ended throttle");
+        a.rkb_ts_reconnect = stale_ts;
+        rd_kafka_broker_reconnect_state_save(&rk, &a);
+        RD_UT_ASSERT(RD_MAP_CNT(&rk.rk_reconnect_states.map) == 0,
+                     "nothing must be saved when both have ended");
+
+        /* The throttle ends while the entry is saved: nothing is continued,
+         * and the entry is taken. */
+        rd_atomic64_set(&a.rkb_ts_throttle_until, until);
+        a.rkb_ts_reconnect = 0;
+        rd_kafka_broker_reconnect_state_save(&rk, &a);
+        st = RD_MAP_GET(&rk.rk_reconnect_states.map, "1|t1:9092");
+        RD_UT_ASSERT(st != NULL, "entry not found by its key");
+        st->ts_throttle_until = now - 1000;
+        rd_ut_reconnect_states_restore_all(&rk, RD_KAFKA_LEARNED, 1, "t1:9092",
+                                           &ts, &backoff, &throttle);
+        RD_UT_ASSERT(throttle == 0, "an ended throttle must not be continued");
+        RD_UT_ASSERT(RD_MAP_CNT(&rk.rk_reconnect_states.map) == 0,
+                     "an ended entry must be taken");
+
+        /* A throttle keeps its entry from being pruned by the next save, for
+         * as long as it lasts. */
+        rd_kafka_broker_reconnect_state_save(&rk, &a);
+        rd_ut_reconnect_states_broker(&c, &rk, RD_KAFKA_LEARNED, 2, "t2:9092",
+                                      a_ts, 400);
+        rd_kafka_broker_reconnect_state_save(&rk, &c);
+        RD_UT_ASSERT(RD_MAP_CNT(&rk.rk_reconnect_states.map) == 2,
+                     "a throttled entry must not be pruned: %" PRIusz
+                     " entries",
+                     RD_MAP_CNT(&rk.rk_reconnect_states.map));
+        st = RD_MAP_GET(&rk.rk_reconnect_states.map, "1|t1:9092");
+        RD_UT_ASSERT(st != NULL, "entry not found by its key");
+        st->ts_throttle_until = now - 1000;
+        rd_kafka_broker_reconnect_state_save(&rk, &c);
+        RD_UT_ASSERT(RD_MAP_CNT(&rk.rk_reconnect_states.map) == 1,
+                     "an entry whose throttle has ended must be pruned: "
+                     "%" PRIusz " entries",
+                     RD_MAP_CNT(&rk.rk_reconnect_states.map));
+        rd_ut_reconnect_states_restore(&rk, RD_KAFKA_LEARNED, 2, "t2:9092", &ts,
+                                       &backoff);
+        rd_ut_reconnect_states_broker_destroy(&c);
+
+        /* Logical and internal brokers are not saved, throttled or not. */
+        rd_ut_reconnect_states_broker(&c, &rk, RD_KAFKA_LOGICAL,
+                                      RD_KAFKA_NODEID_UA, "coord:9092", a_ts,
+                                      100);
+        rd_atomic64_set(&c.rkb_ts_throttle_until, until);
+        rd_kafka_broker_reconnect_state_save(&rk, &c);
+        c.rkb_source = RD_KAFKA_INTERNAL;
+        rd_kafka_broker_reconnect_state_save(&rk, &c);
+        RD_UT_ASSERT(RD_MAP_CNT(&rk.rk_reconnect_states.map) == 0,
+                     "logical and internal brokers must not be saved");
+        rd_ut_reconnect_states_broker_destroy(&c);
+
+        /* A nodename change resets the throttle, it's neither saved for the
+         * host left nor continued from an entry of the new one. The caller
+         * resets it, the state is left as it is. */
+        {
+                rd_kafka_broker_t n;
+                rd_ut_reconnect_states_broker(&n, &rk, RD_KAFKA_LEARNED, 7,
+                                              "a:9092", a_ts, 800);
+                rd_atomic64_set(&n.rkb_ts_throttle_until, until);
+                rd_ut_reconnect_states_broker(&c, &rk, RD_KAFKA_LEARNED, 7,
+                                              "b:9092", a_ts, 400);
+                rd_atomic64_set(&c.rkb_ts_throttle_until, until + 1000 * 1000);
+                rd_kafka_broker_reconnect_state_save(&rk, &c);
+                rd_ut_reconnect_states_broker_destroy(&c);
+
+                rd_kafka_broker_reconnect_state_switch(&n, "b:9092");
+                st = RD_MAP_GET(&rk.rk_reconnect_states.map, "7|a:9092");
+                RD_UT_ASSERT(st != NULL, "the host left must be saved");
+                RD_UT_ASSERT(st->ts_throttle_until == 0,
+                             "the throttle of the host left must not be "
+                             "saved");
+                RD_UT_ASSERT(n.rkb_ts_reconnect == a_ts &&
+                                 n.rkb_reconnect_backoff_ms == 400,
+                             "the new host's backoff must be continued");
+                RD_UT_ASSERT(rd_kafka_broker_throttle_until(&n) == until,
+                             "the throttle is not for the state to change: "
+                             "got %" PRId64,
+                             rd_kafka_broker_throttle_until(&n));
+                rd_ut_reconnect_states_broker_destroy(&n);
+        }
+
+        rd_ut_reconnect_states_broker_destroy(&a);
+        RD_MAP_DESTROY(&rk.rk_reconnect_states.map);
+        mtx_destroy(&rk.rk_reconnect_states.lock);
+        RD_UT_PASS();
+}
+
 int unittest_broker(void) {
         int fails = 0;
 
         fails += rd_ut_reconnect_backoff();
         fails += rd_ut_reconnect_states();
+        fails += rd_ut_reconnect_states_throttle();
         fails += rd_ut_ApiVersion_at_least();
         fails += rd_ut_mk_nodename();
         fails += rd_ut_nodename_to_hostname();

@@ -314,7 +314,7 @@ struct rd_kafka_s {
          * reported as down. */
         rd_atomic64_t rk_last_all_brokers_down_reported_ts;
 
-        /** Reconnect backoff of removed brokers, keyed by
+        /** Reconnect backoff and KIP-219 throttle of removed brokers, keyed by
          *  "<node id>|<host:port>", continued by the next broker added for
          *  the same endpoint (re-bootstrap, Metadata purge).
          *  \c lock is a leaf lock. */

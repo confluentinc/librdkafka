@@ -191,9 +191,12 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
                                               * older than the KIP-219 boundary
                                               * of that request type. Only
                                               * moves forward, reset when the
-                                              * nodename changes. Written with
-                                              * rkb_lock held, read without
-                                              * it. */
+                                              * nodename changes. Continued by
+                                              * a new broker for the endpoint
+                                              * of a removed one, see
+                                              * rd_kafka_t.rk_reconnect_states.
+                                              * Written with rkb_lock held,
+                                              * read without it. */
 
         rd_kafka_broker_state_t rkb_state; /**< Current broker state */
 

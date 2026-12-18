@@ -1,5 +1,16 @@
 # librdkafka v2.x.x (Unreleased)
 
+## Security considerations
+
+Bundled OpenSSL was upgraded: 3.5.8 → 3.5.10 (LTS) for source/autoconf
+builds, and 3.6.3 → 3.6.5 for vcpkg-based packages.
+
+ * OpenSSL upgrade (3.5.8 → 3.5.10) addresses CVE-2026-84782.
+
+ * OpenSSL upgrade for vcpkg-based packages (3.6.3 → 3.6.5) addresses
+   CVE-2026-75803 and CVE-2026-84782.
+
+
 ## Enhancements
 
 * Support client-side throttling

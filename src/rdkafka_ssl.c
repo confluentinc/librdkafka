@@ -504,10 +504,12 @@ static int rd_kafka_transport_ssl_set_endpoint_id(rd_kafka_transport_t *rktrans,
          * iPAddress entries and fail verification. Likewise a certificate
          * cannot assert a zone id: an iPAddress entry holds the 4 or 16
          * address octets alone (RFC 5280). */
-        rd_kafka_broker_lock(rktrans->rktrans_rkb);
-        rd_kafka_nodename_to_hostname(rktrans->rktrans_rkb->rkb_nodename, name,
-                                      sizeof(name));
-        rd_kafka_broker_unlock(rktrans->rktrans_rkb);
+        /* Use the nodename the connection was made to: rkb_nodename may have
+         * been changed or cleared by another thread since, e.g. by the cgrp
+         * thread for the coordinator broker. An empty name would fail SNI
+         * and a new one would not match the peer. */
+        rd_kafka_nodename_to_hostname(rktrans->rktrans_rkb->rkb_connect_nodename,
+                                      name, sizeof(name));
 
         /* Normalize hostname (remove trailing dot) for both SNI and certificate
          * verification */
@@ -2233,6 +2235,60 @@ int rd_kafka_ssl_hmac(rd_kafka_broker_t *rkb,
 }
 
 /**
+ * @brief Verify that SNI uses the nodename the connection was made to,
+ *        also when rkb_nodename was cleared before SSL setup (#5727).
+ */
+static int ut_ssl_endpoint_id_cleared_nodename(void) {
+        rd_kafka_t *rk;
+        rd_kafka_conf_t *conf;
+        rd_kafka_broker_t *rkb;
+        rd_kafka_transport_t rktrans = RD_ZERO_INIT;
+        SSL_CTX *ctx;
+        const char *sni;
+        char errstr[256];
+        int r;
+
+        conf = rd_kafka_conf_new();
+        if (rd_kafka_conf_set(conf, "security.protocol", "ssl", errstr,
+                              sizeof(errstr)) != RD_KAFKA_CONF_OK)
+                RD_UT_FAIL("%s", errstr);
+        rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf, errstr, sizeof(errstr));
+        RD_UT_ASSERT(rk, "%s", errstr);
+
+        /* A broker without a thread, as after the coordinator nodename
+         * was cleared between TCP connect and SSL setup. */
+        rkb         = rd_calloc(1, sizeof(*rkb));
+        rkb->rkb_rk = rk;
+        mtx_init(&rkb->rkb_lock, mtx_plain);
+        rd_strlcpy(rkb->rkb_connect_nodename, "broker.example.com:9092",
+                   sizeof(rkb->rkb_connect_nodename));
+
+        ctx = SSL_CTX_new(SSLv23_client_method());
+        RD_UT_ASSERT(ctx, "SSL_CTX_new() failed");
+        rktrans.rktrans_rkb = rkb;
+        rktrans.rktrans_ssl = SSL_new(ctx);
+        RD_UT_ASSERT(rktrans.rktrans_ssl, "SSL_new() failed");
+
+        r = rd_kafka_transport_ssl_set_endpoint_id(&rktrans, errstr,
+                                                   sizeof(errstr));
+        RD_UT_ASSERT(r == 0, "set_endpoint_id() failed");
+
+        sni = SSL_get_servername(rktrans.rktrans_ssl, TLSEXT_NAMETYPE_host_name);
+        RD_UT_ASSERT(sni && !strcmp(sni, "broker.example.com"),
+                     "Expected SNI broker.example.com, not %s",
+                     sni ? sni : "(none)");
+
+        SSL_free(rktrans.rktrans_ssl);
+        SSL_CTX_free(ctx);
+        mtx_destroy(&rkb->rkb_lock);
+        rd_free(rkb);
+        rd_kafka_destroy(rk);
+
+        RD_UT_PASS();
+}
+
+
+/**
  * @brief Unit test for SSL hostname normalization.
  *
  * Tests the rd_kafka_ssl_normalize_hostname() function with various edge cases
@@ -2289,6 +2345,8 @@ int unittest_ssl(void) {
         }
 
         RD_UT_SAY("All %d hostname normalization edge cases passed", i);
+
+        fails += ut_ssl_endpoint_id_cleared_nodename();
 
         return fails;
 }

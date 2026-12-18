@@ -2655,7 +2655,7 @@ rd_kafka_DescribeGroupsRequest(rd_kafka_broker_t *rkb,
 
         rkbuf = rd_kafka_buf_new_flexver_request(
             rkb, RD_KAFKAP_DescribeGroups, 1,
-            4 /* rd_kafka_buf_write_arraycnt_pos */ +
+            5 /* rd_kafka_buf_write_arraycnt_pos */ +
                 1 /* IncludeAuthorizedOperations */ +
                 32 * group_cnt /* Groups */,
             ApiVersion >= 5 /* is_flexver */);
@@ -2956,6 +2956,14 @@ rd_kafka_MetadataRequest0(rd_kafka_broker_t *rkb,
                         rd_kafka_buf_update_i32(rkbuf, of_TopicArrayCnt, -1);
                 }
                 /* v9+: keep 0, varint encoded null, all topics */
+
+                if (ApiVersion >= 9) {
+                        /* The reservation is five bytes for flexible
+                         * versions; retain a single zero byte for null. */
+                        rd_kafka_buf_update_i8(rkbuf, of_TopicArrayCnt, 0);
+                        rd_buf_erase(&rkbuf->rkbuf_buf, of_TopicArrayCnt + 1,
+                                     RD_KAFKA_BUF_FLEX_ARRAYCNT_RESERVE_SIZE - 1);
+                }
 
                 rkbuf->rkbuf_u.Metadata.all_topics = 1;
                 rd_rkb_dbg(rkb, METADATA, "METADATA",
@@ -7421,6 +7429,72 @@ static int unittest_handle_GetTelemetrySubscriptions_bad_arraycnt(void) {
 }
 
 /**
+ * @brief Verify that reserved array counts can be backpatched at every
+ *        compact-array width.
+ */
+static int unittest_finalize_arraycnt(void) {
+        const int log_decode_errors = 0;
+        rd_kafka_buf_t *rkbuf;
+        size_t of;
+        int32_t count;
+        uint64_t ucount;
+        int8_t marker;
+
+        RD_UT_BEGIN();
+
+        rkbuf = rd_kafka_buf_new(0, 0);
+        of    = rd_kafka_buf_write_arraycnt_pos(rkbuf);
+        rd_kafka_buf_write_i8(rkbuf, 0x5a);
+        rd_kafka_buf_finalize_arraycnt(rkbuf, of, 7);
+        RD_UT_ASSERT(rd_buf_len(&rkbuf->rkbuf_buf) == 5,
+                     "Expected 5 bytes for a classic array count, got %zu",
+                     rd_buf_len(&rkbuf->rkbuf_buf));
+        rd_slice_init_full(&rkbuf->rkbuf_reader, &rkbuf->rkbuf_buf);
+        rd_kafka_buf_read_i32(rkbuf, &count);
+        rd_kafka_buf_read_i8(rkbuf, &marker);
+        RD_UT_ASSERT(count == 7 && marker == 0x5a,
+                     "Classic array count backpatch was incorrect");
+        rd_kafka_buf_destroy(rkbuf);
+
+        rkbuf            = rd_kafka_buf_new(0, 0);
+        rkbuf->rkbuf_flags |= RD_KAFKA_OP_F_FLEXVER;
+        of               = rd_kafka_buf_write_arraycnt_pos(rkbuf);
+        rd_kafka_buf_write_i8(rkbuf, 0x5a);
+        rd_kafka_buf_finalize_arraycnt(rkbuf, of, 7);
+        RD_UT_ASSERT(rd_buf_len(&rkbuf->rkbuf_buf) == 2,
+                     "Expected compact array count to shrink to 2 bytes, got %zu",
+                     rd_buf_len(&rkbuf->rkbuf_buf));
+        rd_slice_init_full(&rkbuf->rkbuf_reader, &rkbuf->rkbuf_buf);
+        rd_kafka_buf_read_uvarint(rkbuf, &ucount);
+        rd_kafka_buf_read_i8(rkbuf, &marker);
+        RD_UT_ASSERT(ucount == 8 && marker == 0x5a,
+                     "Small compact array count backpatch was incorrect");
+        rd_kafka_buf_destroy(rkbuf);
+
+        rkbuf            = rd_kafka_buf_new(0, 0);
+        rkbuf->rkbuf_flags |= RD_KAFKA_OP_F_FLEXVER;
+        of               = rd_kafka_buf_write_arraycnt_pos(rkbuf);
+        rd_kafka_buf_write_i8(rkbuf, 0x5a);
+        rd_kafka_buf_finalize_arraycnt(rkbuf, of, (1ULL << 28) - 1);
+        RD_UT_ASSERT(rd_buf_len(&rkbuf->rkbuf_buf) == 6,
+                     "Expected five-byte compact count plus marker, got %zu",
+                     rd_buf_len(&rkbuf->rkbuf_buf));
+        rd_slice_init_full(&rkbuf->rkbuf_reader, &rkbuf->rkbuf_buf);
+        rd_kafka_buf_read_uvarint(rkbuf, &ucount);
+        rd_kafka_buf_read_i8(rkbuf, &marker);
+        RD_UT_ASSERT(ucount == (1ULL << 28) && marker == 0x5a,
+                     "Five-byte compact array count backpatch was incorrect");
+        rd_kafka_buf_destroy(rkbuf);
+
+        RD_UT_PASS();
+        return 0;
+
+err_parse:
+        rd_kafka_buf_destroy(rkbuf);
+        RD_UT_FAIL("Failed to decode a finalized array count");
+}
+
+/**
  * @brief Reject Produce record error counts above the request's batch size.
  */
 static int unittest_handle_Produce_record_errors(void) {
@@ -7498,6 +7572,7 @@ int unittest_request(void) {
         int fails = 0;
 
         fails += unittest_idempotent_producer();
+        fails += unittest_finalize_arraycnt();
         fails += unittest_handle_Produce_record_errors();
         fails += unittest_handle_GetTelemetrySubscriptions();
         fails += unittest_handle_GetTelemetrySubscriptions_bad_arraycnt();

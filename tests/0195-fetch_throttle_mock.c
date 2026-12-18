@@ -673,7 +673,7 @@ static void do_test_held_back_by_other_request(void) {
  *        of the other one are consumed meanwhile.
  */
 static void do_test_per_broker(void) {
-        const int throttle_ms = 4000;
+        const int throttle_ms = tmout_multip(4000);
         const int msgcnt      = 50;
         const int more_cnt    = 10;
         const char *topic     = test_mk_topic_name("0195_per_broker", 1);

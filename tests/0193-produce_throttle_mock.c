@@ -336,15 +336,18 @@ static void produce1(rd_kafka_t *rk,
 }
 
 /**
- * @brief Wait for the delivery report of \p res.
+ * @brief Wait for the delivery report of \p res, up to \p timeout_ms scaled
+ *        with tmout_multip(), as a message can be held back by a throttle
+ *        that is scaled too.
  */
 static void wait_dr(rd_kafka_t *rk, struct msgres *res, int timeout_ms) {
-        int64_t until = test_clock() + (int64_t)timeout_ms * 1000;
+        const int scaled_ms = tmout_multip(timeout_ms);
+        int64_t until       = test_clock() + (int64_t)scaled_ms * 1000;
 
         while (!res->done && test_clock() < until)
                 rd_kafka_poll(rk, 50);
 
-        TEST_ASSERT(res->done, "No delivery report within %dms", timeout_ms);
+        TEST_ASSERT(res->done, "No delivery report within %dms", scaled_ms);
 }
 
 /**
@@ -928,7 +931,7 @@ static void do_test_readded_broker(void) {
         rd_kafka_t *rk;
         struct msgres first, held;
         int added;
-        int64_t abs_timeout;
+        int64_t abs_timeout, first_sent_ts;
 
         SUB_TEST_QUICK();
 
@@ -974,16 +977,19 @@ static void do_test_readded_broker(void) {
                     "time(s)",
                     broker_id, added);
 
-        /* The throttle has not ended, or the test proves nothing. */
+        /* The throttle has not ended, or the test proves nothing. It is
+         * counted from when the first request was sent, before it started. */
+        first_sent_ts = events_sent_ts(broker_id, 0);
         TEST_ASSERT(test_clock() + (int64_t)tmout_multip(2000) * 1000 <
-                        first.dr_ts + (int64_t)throttle_ms * 1000,
+                        first_sent_ts + (int64_t)throttle_ms * 1000,
                     "The throttle of %dms had almost ended %" PRId64
-                    "ms after the first delivery report, the test is too slow",
-                    throttle_ms, (test_clock() - first.dr_ts) / 1000);
+                    "ms after the first ProduceRequest was sent, the test is "
+                    "too slow",
+                    throttle_ms, (test_clock() - first_sent_ts) / 1000);
 
         /* The message is held back by the new broker until it ends. */
         produce1(rk, topic, 0, &held);
-        wait_dr(rk, &held, tmout_multip(30 * 1000));
+        wait_dr(rk, &held, 30 * 1000);
         TEST_ASSERT(!held.err, "Message not delivered: %s",
                     rd_kafka_err2str(held.err));
         TEST_ASSERT(events_sent_cnt() == 2,

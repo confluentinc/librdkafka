@@ -54,7 +54,7 @@
 #define EVENTS_MAX 64
 
 /** Margin for the clocks of the log callback and of the test. */
-#define SLACK_US (150 * 1000)
+#define SLACK_US ((int64_t)tmout_multip(150) * 1000)
 
 /**
  * The log callback is called by the thread that logs, the broker threads and
@@ -385,7 +385,7 @@ static void sleep_until(int64_t ts) {
  *        and the messages produced meanwhile are sent together.
  */
 static void do_test_held_back(void) {
-        const int throttle_ms = 2000;
+        const int throttle_ms = tmout_multip(2000);
         const char *topic     = test_mk_topic_name("0193_held_back", 1);
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -486,7 +486,7 @@ static void do_test_held_back_by_other_request(void) {
  * @brief Only the throttled broker is not sent ProduceRequests.
  */
 static void do_test_per_broker(void) {
-        const int throttle_ms = 3000;
+        const int throttle_ms = tmout_multip(3000);
         const char *topic     = test_mk_topic_name("0193_per_broker", 1);
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -521,7 +521,8 @@ static void do_test_per_broker(void) {
         wait_dr(rk, &other, 30 * 1000);
         TEST_ASSERT(!other.err, "Message not delivered: %s",
                     rd_kafka_err2str(other.err));
-        TEST_ASSERT(other.dr_ts - throttled.dr_ts < 1000 * 1000,
+        TEST_ASSERT(other.dr_ts - throttled.dr_ts <
+                        (int64_t)tmout_multip(1000) * 1000,
                     "The message for the broker that is not throttled took "
                     "%" PRId64 "ms to be delivered",
                     (other.dr_ts - throttled.dr_ts) / 1000);
@@ -538,7 +539,8 @@ static void do_test_per_broker(void) {
                             throttle_ms,
                             "The gap between the throttled and the held back "
                             "ProduceRequest");
-        TEST_ASSERT(events_sent_ts(2, 1) - other.produced_ts < 1000 * 1000,
+        TEST_ASSERT(events_sent_ts(2, 1) - other.produced_ts <
+                        (int64_t)tmout_multip(1000) * 1000,
                     "The ProduceRequest to the broker that is not throttled "
                     "was sent %" PRId64 "ms after the message was produced",
                     (events_sent_ts(2, 1) - other.produced_ts) / 1000);
@@ -555,7 +557,7 @@ static void do_test_per_broker(void) {
  *        that have the KIP-219 semantics.
  */
 static void do_test_version_not_honored(void) {
-        const int throttle_ms = 2000;
+        const int throttle_ms = tmout_multip(2000);
         const char *topic     = test_mk_topic_name("0193_version", 1);
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -591,7 +593,7 @@ static void do_test_version_not_honored(void) {
         TEST_ASSERT(sent_ver[0] == 5 && sent_ver[1] == 5,
                     "Expected Produce v5, got v%d and v%d", sent_ver[0],
                     sent_ver[1]);
-        TEST_ASSERT(events_sent_gap(0, 1) < 500 * 1000,
+        TEST_ASSERT(events_sent_gap(0, 1) < (int64_t)tmout_multip(500) * 1000,
                     "The second ProduceRequest was sent %" PRId64
                     "ms after the first, it must not be held back",
                     events_sent_gap(0, 1) / 1000);
@@ -607,7 +609,7 @@ static void do_test_version_not_honored(void) {
  * @brief The messages that are held back still time out.
  */
 static void do_test_held_back_message_timeout(void) {
-        const int throttle_ms = 3000;
+        const int throttle_ms = tmout_multip(3000);
         const char *topic     = test_mk_topic_name("0193_msg_timeout", 1);
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -633,7 +635,8 @@ static void do_test_held_back_message_timeout(void) {
         TEST_ASSERT(held.err == RD_KAFKA_RESP_ERR__MSG_TIMED_OUT,
                     "Expected the message to time out, got %s",
                     rd_kafka_err2str(held.err));
-        TEST_ASSERT(held.dr_ts - held.produced_ts < 2500 * 1000,
+        TEST_ASSERT(held.dr_ts - held.produced_ts <
+                        (int64_t)tmout_multip(2500) * 1000,
                     "The message timed out after %" PRId64
                     "ms, before the throttle ends",
                     (held.dr_ts - held.produced_ts) / 1000);
@@ -661,7 +664,7 @@ static void do_test_held_back_message_timeout(void) {
  *        they don't get a delivery report.
  */
 static void do_test_destroy_while_held_back(void) {
-        const int throttle_ms = 10000;
+        const int throttle_ms = tmout_multip(10000);
         const char *topic     = test_mk_topic_name("0193_destroy", 1);
         struct msgres first, held;
         rd_kafka_mock_cluster_t *mcluster;
@@ -687,7 +690,7 @@ static void do_test_destroy_while_held_back(void) {
 
         ts = test_clock();
         rd_kafka_destroy(rk);
-        TEST_ASSERT(test_clock() - ts < 3000 * 1000,
+        TEST_ASSERT(test_clock() - ts < (int64_t)tmout_multip(3000) * 1000,
                     "rd_kafka_destroy() took %" PRId64
                     "ms with a throttle of %dms",
                     (test_clock() - ts) / 1000, throttle_ms);
@@ -915,7 +918,7 @@ static void do_test_reconnect_while_throttled(rd_bool_t queued) {
  * the broker is down, and again when it is up at the same address.
  */
 static void do_test_readded_broker(void) {
-        const int throttle_ms = 5000;
+        const int throttle_ms = tmout_multip(5000);
         int32_t broker_id     = 1;
         const char *topic     = test_mk_topic_name("0193_readded", 1);
         rd_kafka_mock_cluster_t *mcluster;
@@ -972,7 +975,7 @@ static void do_test_readded_broker(void) {
                     broker_id, added);
 
         /* The throttle has not ended, or the test proves nothing. */
-        TEST_ASSERT(test_clock() + 2000 * 1000 <
+        TEST_ASSERT(test_clock() + (int64_t)tmout_multip(2000) * 1000 <
                         first.dr_ts + (int64_t)throttle_ms * 1000,
                     "The throttle of %dms had almost ended %" PRId64
                     "ms after the first delivery report, the test is too slow",
@@ -980,7 +983,7 @@ static void do_test_readded_broker(void) {
 
         /* The message is held back by the new broker until it ends. */
         produce1(rk, topic, 0, &held);
-        wait_dr(rk, &held, 30 * 1000);
+        wait_dr(rk, &held, tmout_multip(30 * 1000));
         TEST_ASSERT(!held.err, "Message not delivered: %s",
                     rd_kafka_err2str(held.err));
         TEST_ASSERT(events_sent_cnt() == 2,
@@ -1109,7 +1112,7 @@ static void do_test_request_sent_while_muted(void) {
  *        retried when the throttle has passed, and delivered once and in order.
  */
 static void do_test_idempotent_retry_held_back(void) {
-        const int throttle_ms = 2000;
+        const int throttle_ms = tmout_multip(2000);
         const char *topic     = test_mk_topic_name("0193_retry", 1);
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;

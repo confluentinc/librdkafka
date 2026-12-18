@@ -1,5 +1,16 @@
 # librdkafka v2.x.x (Unreleased)
 
+## Security considerations
+
+Bundled zlib was upgraded from 1.3.2 to 1.4 for source/autoconf builds.
+
+ * zlib upgrade (1.3.2 → 1.4) addresses CVE-2026-85091 (buffer overflow in
+   non-blocking `gzwrite()`) and the other memory-safety fixes of zlib 1.4.
+   librdkafka only uses zlib's `deflate()` and `inflate()`, not the gzip file
+   functions, so CVE-2026-85091 doesn't affect librdkafka, but it can still
+   trigger automatic scanners.
+
+
 ## Enhancements
 
 * Support client-side throttling

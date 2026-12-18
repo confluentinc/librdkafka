@@ -387,6 +387,11 @@ struct rd_kafka_broker_s { /* rd_kafka_broker_t */
          *  Broker thread only. */
         char rkb_reconnect_nodename[RD_KAFKA_NODENAME_SIZE];
 
+        /** Nodename of the current connection attempt, which the transport
+         *  is connected to, while rkb_nodename may have been changed or
+         *  cleared by another thread since. Broker thread only. */
+        char rkb_connect_nodename[RD_KAFKA_NODENAME_SIZE];
+
         /**< Absolute timestamp of next allowed reconnect. */
         rd_ts_t rkb_ts_reconnect;
 

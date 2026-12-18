@@ -534,6 +534,25 @@ rd_kafka_mock_broker_remove_from_metadata(rd_kafka_mock_cluster_t *mcluster,
                                           int32_t broker_id);
 
 /**
+ * @brief Make the broker send Metadata responses as if it has no
+ *        cluster metadata: no brokers, no controller (-1) and
+ *        UNKNOWN_TOPIC_OR_PART for each requested topic.
+ *
+ *        Example: a ZooKeeper broker after a restart, before it gets
+ *        UpdateMetadata from the controller.
+ *
+ * @param mcluster Mock cluster instance.
+ * @param broker_id Use -1 for all brokers, or >= 0 for a specific broker.
+ * @param empty rd_true to send empty Metadata responses, rd_false to stop.
+ *
+ * @returns Error value or 0 if no error occurred.
+ */
+RD_EXPORT rd_kafka_resp_err_t
+rd_kafka_mock_broker_set_metadata_empty(rd_kafka_mock_cluster_t *mcluster,
+                                        int32_t broker_id,
+                                        rd_bool_t empty);
+
+/**
  * @brief Add a new broker to the cluster.
  *        Cluster partition will be reassigned to use the new broker
  *        as well.

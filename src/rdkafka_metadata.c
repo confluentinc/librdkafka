@@ -893,9 +893,14 @@ rd_kafka_parse_Metadata0(rd_kafka_broker_t *rkb,
         /* Entire Metadata response now parsed without errors:
          * update our internal state according to the response. */
 
-        if (md->broker_cnt == 0 && md->topic_cnt == 0) {
+        if (md->broker_cnt == 0) {
+                /* The broker does not have cluster metadata yet.
+                 * Example: a ZooKeeper broker after a restart, before
+                 * it gets UpdateMetadata from the controller.
+                 * Do not use this response. Try again. */
                 rd_rkb_dbg(rkb, METADATA, "METADATA",
-                           "No brokers or topics in metadata: should retry");
+                           "No brokers in metadata (%d topic(s)): try again",
+                           md->topic_cnt);
                 err = RD_KAFKA_RESP_ERR__PARTIAL;
                 goto err;
         }

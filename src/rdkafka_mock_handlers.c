@@ -1329,6 +1329,9 @@ static int rd_kafka_mock_handle_Metadata(rd_kafka_mock_connection_t *mconn,
         rd_bool_t AllowAutoTopicCreation  = rd_true;
         rd_kafka_buf_t *resp = rd_kafka_mock_buf_new_response(rkbuf);
         const rd_kafka_mock_broker_t *mrkb;
+        /* The broker has no cluster metadata: send no brokers,
+         * no controller and unknown topics. */
+        rd_bool_t metadata_empty = mconn->broker->metadata_empty;
         rd_kafka_topic_partition_list_t *requested_topics = NULL;
         rd_bool_t list_all_topics                         = rd_false;
         int32_t TopicsCnt;
@@ -1378,6 +1381,8 @@ static int rd_kafka_mock_handle_Metadata(rd_kafka_mock_connection_t *mconn,
         /* Response: #Brokers */
         of_Brokers_cnt = rd_kafka_buf_write_arraycnt_pos(resp);
         TAILQ_FOREACH(mrkb, &mcluster->brokers, link) {
+                if (metadata_empty)
+                        break;
                 if (!mrkb->up || !mrkb->in_metadata)
                         continue;
                 /* Response: Brokers.Nodeid */
@@ -1403,7 +1408,8 @@ static int rd_kafka_mock_handle_Metadata(rd_kafka_mock_connection_t *mconn,
 
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 1) {
                 /* Response: ControllerId */
-                rd_kafka_buf_write_i32(resp, mcluster->controller_id);
+                rd_kafka_buf_write_i32(
+                    resp, metadata_empty ? -1 : mcluster->controller_id);
         }
 
         /* #Topics */
@@ -1447,7 +1453,11 @@ static int rd_kafka_mock_handle_Metadata(rd_kafka_mock_connection_t *mconn,
                                        &IncludeTopicAuthorizedOperations);
         }
 
-        if (list_all_topics) {
+        if (list_all_topics && metadata_empty) {
+                /* Response: #Topics: no topics are known */
+                rd_kafka_buf_write_arraycnt(resp, 0);
+
+        } else if (list_all_topics) {
                 rd_kafka_mock_topic_t *mtopic;
                 /* Response: #Topics */
                 rd_kafka_buf_write_arraycnt(resp, mcluster->topic_cnt);
@@ -1478,6 +1488,8 @@ static int rd_kafka_mock_handle_Metadata(rd_kafka_mock_connection_t *mconn,
                             RD_KAFKA_UUID_IS_ZERO(topic_id) && !topic_name;
                         if (invalid_before_12 || invalid_after_12) {
                                 err = RD_KAFKA_RESP_ERR_INVALID_REQUEST;
+                        } else if (metadata_empty) {
+                                err = RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART;
                         }
 
                         if (!err) {

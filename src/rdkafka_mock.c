@@ -2230,6 +2230,20 @@ rd_kafka_mock_broker_remove_from_metadata(rd_kafka_mock_cluster_t *mcluster,
             rd_kafka_op_req(mcluster->ops, rko, RD_POLL_INFINITE));
 }
 
+rd_kafka_resp_err_t
+rd_kafka_mock_broker_set_metadata_empty(rd_kafka_mock_cluster_t *mcluster,
+                                        int32_t broker_id,
+                                        rd_bool_t empty) {
+        rd_kafka_op_t *rko = rd_kafka_op_new(RD_KAFKA_OP_MOCK);
+
+        rko->rko_u.mock.broker_id = broker_id;
+        rko->rko_u.mock.lo        = empty;
+        rko->rko_u.mock.cmd       = RD_KAFKA_MOCK_CMD_BROKER_SET_METADATA_EMPTY;
+
+        return rd_kafka_op_err_destroy(
+            rd_kafka_op_req(mcluster->ops, rko, RD_POLL_INFINITE));
+}
+
 rd_kafka_resp_err_t rd_kafka_mock_broker_add(rd_kafka_mock_cluster_t *mcluster,
                                              int32_t broker_id) {
         rd_kafka_op_t *rko = rd_kafka_op_new(RD_KAFKA_OP_MOCK);
@@ -3197,6 +3211,10 @@ rd_kafka_mock_broker_cmd(rd_kafka_mock_cluster_t *mcluster,
                 rd_kafka_mock_cluster_reassign_partitions(mcluster);
                 break;
 
+        case RD_KAFKA_MOCK_CMD_BROKER_SET_METADATA_EMPTY:
+                mrkb->metadata_empty = (rd_bool_t)rko->rko_u.mock.lo;
+                break;
+
         case RD_KAFKA_MOCK_CMD_BROKER_DECOMMISSION:
                 rd_kafka_mock_broker_destroy(mrkb);
                 rd_kafka_mock_cluster_reassign_partitions(mcluster);
@@ -3449,6 +3467,7 @@ rd_kafka_mock_cluster_cmd(rd_kafka_mock_cluster_t *mcluster,
         case RD_KAFKA_MOCK_CMD_BROKER_SET_RACK:
         case RD_KAFKA_MOCK_CMD_BROKER_DECOMMISSION:
         case RD_KAFKA_MOCK_CMD_BROKER_REMOVE_FROM_METADATA:
+        case RD_KAFKA_MOCK_CMD_BROKER_SET_METADATA_EMPTY:
                 return rd_kafka_mock_brokers_cmd(mcluster, rko);
 
         case RD_KAFKA_MOCK_CMD_BROKER_ADD:

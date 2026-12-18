@@ -120,23 +120,28 @@ rd_kafka_resp_err_t rd_kafka_header_add(rd_kafka_headers_t *hdrs,
 
 
 /**
- * @brief header_t(name) to char * comparator
+ * @returns true if the name of \p hdr is exactly the \p name_size bytes
+ *          at \p name.
+ *
+ * A stored name may contain zero bytes, so names are compared by their
+ * size and bytes, never by their null-terminated prefix.
  */
-static int rd_kafka_header_cmp_str(void *_a, void *_b) {
-        const rd_kafka_header_t *a = _a;
-        const char *b              = _b;
-
-        return strcmp(a->rkhdr_name, b);
+static rd_bool_t rd_kafka_header_name_eq(const rd_kafka_header_t *hdr,
+                                         const char *name,
+                                         size_t name_size) {
+        return hdr->rkhdr_name_size == name_size &&
+               !memcmp(hdr->rkhdr_name, name, name_size);
 }
 
 rd_kafka_resp_err_t rd_kafka_header_remove(rd_kafka_headers_t *hdrs,
                                            const char *name) {
-        size_t ser_size = 0;
+        size_t ser_size  = 0;
+        size_t name_size = strlen(name);
         rd_kafka_header_t *hdr;
         int i;
 
         RD_LIST_FOREACH_REVERSE(hdr, &hdrs->rkhdrs_list, i) {
-                if (rd_kafka_header_cmp_str(hdr, (void *)name))
+                if (!rd_kafka_header_name_eq(hdr, name, name_size))
                         continue;
 
                 ser_size += hdr->rkhdr_ser_size;
@@ -162,8 +167,7 @@ rd_kafka_resp_err_t rd_kafka_header_get_last(const rd_kafka_headers_t *hdrs,
         size_t name_size = strlen(name);
 
         RD_LIST_FOREACH_REVERSE(hdr, &hdrs->rkhdrs_list, i) {
-                if (hdr->rkhdr_name_size == name_size &&
-                    !strcmp(hdr->rkhdr_name, name)) {
+                if (rd_kafka_header_name_eq(hdr, name, name_size)) {
                         *valuep = hdr->rkhdr_value;
                         *sizep  = hdr->rkhdr_value_size;
                         return RD_KAFKA_RESP_ERR_NO_ERROR;
@@ -185,8 +189,8 @@ rd_kafka_resp_err_t rd_kafka_header_get(const rd_kafka_headers_t *hdrs,
         size_t name_size = strlen(name);
 
         RD_LIST_FOREACH(hdr, &hdrs->rkhdrs_list, i) {
-                if (hdr->rkhdr_name_size == name_size &&
-                    !strcmp(hdr->rkhdr_name, name) && mi++ == idx) {
+                if (rd_kafka_header_name_eq(hdr, name, name_size) &&
+                    mi++ == idx) {
                         *valuep = hdr->rkhdr_value;
                         *sizep  = hdr->rkhdr_value_size;
                         return RD_KAFKA_RESP_ERR_NO_ERROR;
@@ -202,15 +206,30 @@ rd_kafka_resp_err_t rd_kafka_header_get_all(const rd_kafka_headers_t *hdrs,
                                             const char **namep,
                                             const void **valuep,
                                             size_t *sizep) {
+        size_t name_size;
+
+        return rd_kafka_header_get_all_with_name_size(
+            hdrs, idx, namep, &name_size, valuep, sizep);
+}
+
+
+rd_kafka_resp_err_t
+rd_kafka_header_get_all_with_name_size(const rd_kafka_headers_t *hdrs,
+                                       size_t idx,
+                                       const char **namep,
+                                       size_t *name_sizep,
+                                       const void **valuep,
+                                       size_t *sizep) {
         const rd_kafka_header_t *hdr;
 
         hdr = rd_list_elem(&hdrs->rkhdrs_list, (int)idx);
         if (unlikely(!hdr))
                 return RD_KAFKA_RESP_ERR__NOENT;
 
-        *namep  = hdr->rkhdr_name;
-        *valuep = hdr->rkhdr_value;
-        *sizep  = hdr->rkhdr_value_size;
+        *namep      = hdr->rkhdr_name;
+        *name_sizep = hdr->rkhdr_name_size;
+        *valuep     = hdr->rkhdr_value;
+        *sizep      = hdr->rkhdr_value_size;
         return RD_KAFKA_RESP_ERR_NO_ERROR;
 }
 

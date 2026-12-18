@@ -840,6 +840,10 @@ transactional EOS application.
 **Warning**
 If the broker version is older than Apache Kafka 2.5.0 then one transactional
 producer instance per consumed input partition is required.
+Pass only the group ID to `rd_kafka_send_offsets_to_transaction()` using
+`rd_kafka_consumer_group_metadata_new()`, as shown in
+[examples/transactions-older-broker.c](examples/transactions-older-broker.c).
+These brokers cannot validate consumer group membership.
 For 2.5.0 and later a single producer instance may be used regardless of
 the number of input partitions.
 See KIP-447 for more information.

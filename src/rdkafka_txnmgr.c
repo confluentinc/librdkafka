@@ -1489,7 +1489,13 @@ static void rd_kafka_txn_handle_TxnOffsetCommit(rd_kafka_t *rk,
         rd_kafka_topic_partition_list_t *partitions = NULL;
         char errstr[512];
 
-        *errstr = '\0';
+        if (err == RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE)
+                rd_snprintf(errstr, sizeof(errstr),
+                            "Coordinator does not support the required "
+                            "TxnOffsetCommit version (group membership "
+                            "requires v3)");
+        else
+                *errstr = '\0';
 
         if (err)
                 goto done;
@@ -1654,6 +1660,9 @@ rd_kafka_txn_send_TxnOffsetCommitRequest(rd_kafka_broker_t *rkb,
         rd_kafka_pid_t pid;
         const rd_kafka_consumer_group_metadata_t *cgmetadata =
             rko->rko_u.txn.cgmetadata;
+        const rd_bool_t has_membership = cgmetadata->generation_id != -1 ||
+                                         *cgmetadata->member_id ||
+                                         cgmetadata->group_instance_id;
         int cnt;
 
         rd_kafka_rdlock(rk);
@@ -1674,8 +1683,9 @@ rd_kafka_txn_send_TxnOffsetCommitRequest(rd_kafka_broker_t *rkb,
                 return RD_KAFKA_RESP_ERR__STATE;
         }
 
+        /* Earlier versions would silently drop the KIP-447 fields. */
         ApiVersion = rd_kafka_broker_ApiVersion_supported(
-            rkb, RD_KAFKAP_TxnOffsetCommit, 0, 3, NULL);
+            rkb, RD_KAFKAP_TxnOffsetCommit, has_membership ? 3 : 0, 3, NULL);
         if (ApiVersion == -1) {
                 /* Do not free the rko, it is passed as the reply_opaque
                  * on the reply queue by coord_req_fsm() when we return

@@ -173,6 +173,7 @@ set(
     0194-produce_throttle.c
     0195-fetch_throttle_mock.c
     0196-fetch_throttle.c
+    0197-cgrp_close_leave_group_mock.c
     8000-idle.cpp
     8001-fetch_from_follower_mock_manual.c
     test.c

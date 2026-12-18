@@ -100,6 +100,8 @@ int test_write_report              = 0;    /**< Write test report file */
 static int show_summary = 1;
 static int test_summary(int do_lock);
 
+rd_kafka_resp_err_t test_0197_allocator_setup(void);
+
 /**
  * Protects shared state, such as tests[]
  */
@@ -321,6 +323,7 @@ _TEST_DECL(0193_produce_throttle_mock);
 _TEST_DECL(0194_produce_throttle);
 _TEST_DECL(0195_fetch_throttle_mock);
 _TEST_DECL(0196_fetch_throttle);
+_TEST_DECL(0197_allocator_test);
 
 /* Manual tests */
 _TEST_DECL(8000_idle);
@@ -626,6 +629,7 @@ struct test tests[] = {
     _TEST(0194_produce_throttle, 0, TEST_BRKVER(3, 0, 0, 0)),
     _TEST(0195_fetch_throttle_mock, TEST_F_LOCAL),
     _TEST(0196_fetch_throttle, 0, TEST_BRKVER(3, 0, 0, 0)),
+    _TEST(0197_allocator_test, TEST_F_LOCAL),
 
     /* Manual tests */
     _TEST(8000_idle, TEST_F_MANUAL),
@@ -2008,6 +2012,19 @@ int main(int argc, char **argv) {
         test_timing_t t_all;
         int a, b, c, d;
         const char *tmpver;
+        rd_kafka_resp_err_t allocator_err;
+
+        if (!getenv("TEST_ALLOCATOR_LATE_SET")) {
+                /* The allocator is process-wide and must be set before tests.
+                 */
+                allocator_err = test_0197_allocator_setup();
+                if (allocator_err != RD_KAFKA_RESP_ERR_NO_ERROR) {
+                        fprintf(stderr,
+                                "Failed to set allocator for test 0197: %s\n",
+                                rd_kafka_err2str(allocator_err));
+                        return 1;
+                }
+        }
 
         mtx_init(&test_mtx, mtx_plain);
         cnd_init(&test_cnd);

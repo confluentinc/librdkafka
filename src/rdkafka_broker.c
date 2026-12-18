@@ -7052,11 +7052,13 @@ int32_t *rd_kafka_brokers_learned_ids(rd_kafka_t *rk, size_t *cntp) {
         rd_kafka_broker_t *rkb;
         int32_t *ids, *p;
         int32_t i;
+        size_t ids_cnt;
 
         *cntp = 0;
         rd_kafka_rdlock(rk);
-        ids = malloc(sizeof(*ids) * rd_list_cnt(&rk->rk_broker_by_id));
-        p   = ids;
+        ids_cnt = rd_list_cnt(&rk->rk_broker_by_id);
+        ids     = ids_cnt ? rd_malloc(sizeof(*ids) * ids_cnt) : NULL;
+        p       = ids;
         RD_LIST_FOREACH(rkb, &rk->rk_broker_by_id, i) {
                 *p++ = rkb->rkb_nodeid;
                 (*cntp)++;

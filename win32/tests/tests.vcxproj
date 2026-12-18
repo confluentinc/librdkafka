@@ -266,6 +266,7 @@
     <ClCompile Include="..\..\tests\0194-produce_throttle.c" />
     <ClCompile Include="..\..\tests\0195-fetch_throttle_mock.c" />
     <ClCompile Include="..\..\tests\0196-fetch_throttle.c" />
+    <ClCompile Include="..\..\tests\0197-allocator_test.c" />
     <ClCompile Include="..\..\tests\8000-idle.cpp" />
     <ClCompile Include="..\..\tests\8001-fetch_from_follower_mock_manual.c" />
     <ClCompile Include="..\..\tests\test.c" />
@@ -273,6 +274,7 @@
     <ClCompile Include="..\..\tests\rusage.c" />
     <ClCompile Include="..\..\src\tinycthread.c" />
     <ClCompile Include="..\..\src\tinycthread_extra.c" />
+    <ClCompile Include="..\..\src\rdallocator.c" />
     <ClCompile Include="..\..\src\rdlist.c" />
   </ItemGroup>
   <ItemGroup>

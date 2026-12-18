@@ -224,7 +224,6 @@ typedef enum rd_kafka_timestamp_type_t {
 } rd_kafka_timestamp_type_t;
 
 
-
 /**
  * @brief Retrieve supported debug contexts for use with the \c \"debug\"
  *        configuration property. (runtime)
@@ -703,6 +702,49 @@ typedef enum {
         RD_KAFKA_RESP_ERR_SHARE_SESSION_LIMIT_REACHED = 133,
         RD_KAFKA_RESP_ERR_END_ALL,
 } rd_kafka_resp_err_t;
+
+
+/**
+ * @brief Callback types for the allocator installed with
+ *        rd_kafka_set_allocator().
+ *
+ * The \p opaque value is passed to every callback and must remain valid for
+ * the lifetime of the librdkafka process.
+ */
+typedef void *(*rd_kafka_malloc_cb_t)(size_t size, void *opaque);
+typedef void *(*rd_kafka_calloc_cb_t)(size_t num, size_t size, void *opaque);
+typedef void *(*rd_kafka_realloc_cb_t)(void *ptr, size_t size, void *opaque);
+typedef char *(*rd_kafka_strdup_cb_t)(const char *str, void *opaque);
+typedef char *(*rd_kafka_strndup_cb_t)(const char *str,
+                                       size_t len,
+                                       void *opaque);
+typedef void (*rd_kafka_free_cb_t)(void *ptr, void *opaque);
+
+/**
+ * @brief Set the process-wide allocator used by librdkafka.
+ *
+ * This function must be called before any other librdkafka function and may
+ * only be called once. The allocator is locked on the first librdkafka
+ * allocation; later calls return RD_KAFKA_RESP_ERR__STATE.
+ *
+ * All callbacks are required and must be a compatible allocator family.
+ * The callbacks must be thread-safe. \p opaque must remain valid until the
+ * process exits.
+ *
+ * @returns RD_KAFKA_RESP_ERR_NO_ERROR on success,
+ *          RD_KAFKA_RESP_ERR__INVALID_ARG if any callback is NULL, or
+ *          RD_KAFKA_RESP_ERR__STATE if the allocator has already been set or
+ *          used.
+ */
+RD_EXPORT
+rd_kafka_resp_err_t
+rd_kafka_set_allocator(rd_kafka_malloc_cb_t f_malloc,
+                       rd_kafka_calloc_cb_t f_calloc,
+                       rd_kafka_realloc_cb_t f_realloc,
+                       rd_kafka_strdup_cb_t f_strdup,
+                       rd_kafka_strndup_cb_t f_strndup,
+                       rd_kafka_free_cb_t f_free,
+                       void *opaque);
 
 
 /**
@@ -3330,8 +3372,7 @@ rd_kafka_type_t rd_kafka_type(const rd_kafka_t *rk);
  *
  * @returns An allocated string containing the current broker-assigned group
  *          member id, or NULL if not available.
- *          The application must free the string with \p free() or
- *          rd_kafka_mem_free()
+ *          The application must free the string with rd_kafka_mem_free().
  */
 RD_EXPORT
 char *rd_kafka_memberid(const rd_kafka_t *rk);
@@ -4999,7 +5040,9 @@ RD_EXPORT rd_kafka_error_t *rd_kafka_consumer_group_metadata_read(
  * equiv.) from a separate thread when F_BLOCK is used. See WARNING on \c
  * RD_KAFKA_MSG_F_BLOCK above.
  *
- *    RD_KAFKA_MSG_F_FREE - rdkafka will free(3) \p payload when it is done
+ *    RD_KAFKA_MSG_F_FREE - librdkafka will release \p payload with its
+ *    configured free callback when it is done. If a custom allocator is set,
+ *    \p payload must be allocated by the matching allocator.
  *                          with it.
  *    RD_KAFKA_MSG_F_COPY - the \p payload data will be copied and the
  *                          \p payload pointer will not be used by rdkafka
@@ -6491,9 +6534,10 @@ int rd_kafka_brokers_add(rd_kafka_t *rk, const char *brokerlist);
  * @param rk Instance to use.
  * @param cntp Will be updated to the number of brokers returned.
  *
- * @returns a malloc:ed list of int32_t broker ids.
+ * @returns a librdkafka-allocated list of int32_t broker ids, or NULL if
+ *          no brokers have been learned.
  *
- * @remark The returned pointer must be freed.
+ * @remark The returned pointer must be freed with rd_kafka_mem_free(rk, ids).
  */
 RD_EXPORT
 int32_t *rd_kafka_brokers_learned_ids(rd_kafka_t *rk, size_t *cntp);

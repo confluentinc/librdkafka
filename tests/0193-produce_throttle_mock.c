@@ -57,6 +57,14 @@
 #define SLACK_US ((int64_t)tmout_multip(150) * 1000)
 
 /**
+ * @returns the margin for a throttle of \p throttle_ms: SLACK_US, but at most
+ *          half of it, or a request sent right away would be within it.
+ */
+static int64_t slack_us(int throttle_ms) {
+        return RD_MIN(SLACK_US, (int64_t)throttle_ms * 1000 / 2);
+}
+
+/**
  * The log callback is called by the thread that logs, the broker threads and
  * the main thread, so events is only accessed with events_lock held.
  */
@@ -378,7 +386,7 @@ static void sleep_until(int64_t ts) {
  *             expected at least Mms" when the assertion fails.
  */
 #define ASSERT_GAP_AT_LEAST(gap_us, min_ms, what)                              \
-        TEST_ASSERT((gap_us) + SLACK_US >= (int64_t)(min_ms) * 1000,           \
+        TEST_ASSERT((gap_us) + slack_us(min_ms) >= (int64_t)(min_ms) * 1000,   \
                     "%s was %" PRId64 "ms, expected at least %dms", what,      \
                     (int64_t)(gap_us) / 1000, (int)(min_ms))
 

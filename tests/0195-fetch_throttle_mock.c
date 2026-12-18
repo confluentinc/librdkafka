@@ -59,6 +59,14 @@
 #define SLACK_US ((int64_t)tmout_multip(150) * 1000)
 
 /**
+ * @returns the margin for a throttle of \p throttle_ms: SLACK_US, but at most
+ *          half of it, or a request sent right away would be within it.
+ */
+static int64_t slack_us(int throttle_ms) {
+        return RD_MIN(SLACK_US, (int64_t)throttle_ms * 1000 / 2);
+}
+
+/**
  * How long after the end of a throttle the next FetchRequest can be sent: the
  * broker thread is woken up when the throttle ends, it does not wait for its
  * next scheduled wakeup, that is up to a second away.
@@ -529,7 +537,7 @@ consumer_poll_until_cnt(rd_kafka_t *rk, int cnt, int ms, struct consumed *c) {
  *             expected at least Mms" when the assertion fails.
  */
 #define ASSERT_GAP_AT_LEAST(gap_us, min_ms, what)                              \
-        TEST_ASSERT((gap_us) + SLACK_US >= (int64_t)(min_ms) * 1000,           \
+        TEST_ASSERT((gap_us) + slack_us(min_ms) >= (int64_t)(min_ms) * 1000,   \
                     "%s was %" PRId64 "ms, expected at least %dms", what,      \
                     (int64_t)(gap_us) / 1000, (int)(min_ms))
 
@@ -673,7 +681,7 @@ static void do_test_held_back_by_other_request(void) {
  *        of the other one are consumed meanwhile.
  */
 static void do_test_per_broker(void) {
-        const int throttle_ms = tmout_multip(4000);
+        const int throttle_ms = 4000;
         const int msgcnt      = 50;
         const int more_cnt    = 10;
         const char *topic     = test_mk_topic_name("0195_per_broker", 1);
@@ -682,7 +690,7 @@ static void do_test_per_broker(void) {
         test_conf_log_interceptor_t *interceptor;
         rd_kafka_t *rk;
         struct consumed c;
-        int64_t t0, deadline, first;
+        int64_t t0, deadline, window_end, first;
         int ms, broker;
 
         SUB_TEST_QUICK();
@@ -725,11 +733,11 @@ static void do_test_per_broker(void) {
                     "that is not throttled, got %d",
                     msgcnt + more_cnt, c.part_cnt[1]);
 
-        TEST_ASSERT(
-            events_sent_between(2, t0 + 100 * 1000, deadline - SLACK_US) >= 3,
-            "Expected FetchRequests to be sent to the broker that is "
-            "not throttled meanwhile, got %d",
-            events_sent_between(2, t0 + 100 * 1000, deadline - SLACK_US));
+        window_end = deadline - slack_us(throttle_ms);
+        TEST_ASSERT(events_sent_between(2, t0 + 100 * 1000, window_end) >= 3,
+                    "Expected FetchRequests to be sent to the broker that is "
+                    "not throttled meanwhile, got %d",
+                    events_sent_between(2, t0 + 100 * 1000, window_end));
 
         /* The throttled broker is fetched from when the throttle has passed. */
         consumer_poll_until_cnt(rk, 2 * msgcnt + more_cnt, 15 * 1000, &c);

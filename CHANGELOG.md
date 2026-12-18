@@ -34,7 +34,7 @@
   a re-bootstrap re-created it with a reshuffled address list before it
   tried the next one, so connecting could take several seconds. It's now
   counted as down only after trying all its addresses.
-  Happening since 2.16.0 (#NNNN).
+  Happening since 2.16.0 (#5730).
 
 * Fix building the self-contained static library with GNU ar when the
   source directory path contains a character that ar's script parser

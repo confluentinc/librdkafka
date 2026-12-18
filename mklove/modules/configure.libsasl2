@@ -24,6 +24,7 @@ function manual_checks {
     mkl_meta_set "libsasl2" "deb" "libsasl2-dev"
     mkl_meta_set "libsasl2" "rpm" "cyrus-sasl"
     mkl_meta_set "libsasl2" "apk" "cyrus-sasl-dev"
+    mkl_meta_set "libsasl2" "suse" "cyrus-sasl-devel"
 
     local sasl_includes="
 #include <stddef.h>

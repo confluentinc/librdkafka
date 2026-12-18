@@ -35,6 +35,7 @@ affiliation with and is not endorsed by The Apache Software Foundation.
   * [Statistics](STATISTICS.md) metrics
   * Debian package: librdkafka1 and librdkafka-dev in Debian and Ubuntu
   * RPM package: librdkafka and librdkafka-devel
+  * openSUSE package: librdkafka1 and librdkafka-devel
   * Gentoo package: dev-libs/librdkafka
   * Portable: runs on Linux, MacOS X, Windows, Solaris, FreeBSD, AIX, ...
 
@@ -75,6 +76,12 @@ instructions [here](https://docs.confluent.io/current/installation/installing_cp
 $ yum install librdkafka-devel
 ```
 
+On openSUSE, install librdkafka from the distribution repositories:
+
+```bash
+$ zypper install librdkafka-devel
+```
+
 On Windows, reference [librdkafka.redist](https://www.nuget.org/packages/librdkafka.redist/) NuGet package in your Visual Studio project.
 
 
@@ -111,6 +118,7 @@ If the version is out of date, please [create an issue or pull request](https://
 	libsasl2-dev (optional, for SASL GSSAPI support)
 	libzstd-dev (optional, for ZStd compression support)
 	libcurl-dev (optional, for SASL OAUTHBEARER OIDC support)
+	SLES/openSUSE equivalents: zlib-devel, libopenssl-devel, cyrus-sasl-devel, libzstd-devel, libcurl-devel
 
 **NOTE**: Static linking of ZStd (requires zstd >= 1.2.1) in the producer
           enables encoding the original size in the compression frame header,

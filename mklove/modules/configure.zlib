@@ -20,6 +20,7 @@ function manual_checks {
     esac
 
     mkl_meta_set "zlib" "apk" "zlib-dev"
+    mkl_meta_set "zlib" "suse" "zlib-devel"
     mkl_meta_set "zlib" "static" "libz.a"
     mkl_lib_check "zlib" "WITH_ZLIB" $action CC "-lz" \
                   "

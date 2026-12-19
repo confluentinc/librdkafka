@@ -4958,6 +4958,8 @@ static void rd_kafka_cgrp_incr_unassign_done(rd_kafka_cgrp_t *rkcg) {
                              "unassign",
                              rkcg->rkcg_group_id->str);
                 rd_kafka_cgrp_unassign(rkcg);
+                if (!rd_kafka_assignment_in_progress(rkcg->rkcg_rk))
+                        rd_kafka_cgrp_leave_maybe(rkcg);
                 return;
         }
 
@@ -5739,12 +5741,24 @@ static void rd_kafka_cgrp_revoke_all_rejoin(rd_kafka_cgrp_t *rkcg,
         }
 
         if (terminating) {
-                /* If terminating, then don't rejoin group. */
+                /* If terminating, then don't rejoin group.
+                 * The group assignment is emptied as soon as a revoke is
+                 * scheduled, so a revoke may still be pending or in progress:
+                 * leave from its unassign completion instead, after the
+                 * revoke-time commit. Otherwise there is nothing to revoke
+                 * and this is the last chance to send the LeaveGroupRequest. */
                 rd_kafka_dbg(rkcg->rkcg_rk, CONSUMER | RD_KAFKA_DBG_CGRP,
                              "REBALANCE",
                              "Group \"%.*s\": consumer is "
                              "terminating, skipping rejoin",
                              RD_KAFKAP_STR_PR(rkcg->rkcg_group_id));
+                if (rkcg->rkcg_join_state !=
+                        RD_KAFKA_CGRP_JOIN_STATE_WAIT_UNASSIGN_CALL &&
+                    rkcg->rkcg_join_state !=
+                        RD_KAFKA_CGRP_JOIN_STATE_WAIT_INCR_UNASSIGN_TO_COMPLETE &&
+                    rkcg->rkcg_join_state !=
+                        RD_KAFKA_CGRP_JOIN_STATE_WAIT_UNASSIGN_TO_COMPLETE)
+                        rd_kafka_cgrp_leave_maybe(rkcg);
                 return;
         }
 
@@ -7248,21 +7262,18 @@ void rd_kafka_cgrp_consumer_expedite_next_heartbeat(rd_kafka_cgrp_t *rkcg,
         if (rkcg->rkcg_group_protocol != RD_KAFKA_GROUP_PROTOCOL_CONSUMER)
                 return;
 
-        rd_kafka_t *rk = rkcg->rkcg_rk;
-        /* Calculate the exponential backoff. */
+        rd_kafka_t *rk  = rkcg->rkcg_rk;
+        int jitter      = rd_jitter(100 - RD_KAFKA_RETRY_JITTER_PERCENT,
+                                    100 + RD_KAFKA_RETRY_JITTER_PERCENT);
         int64_t backoff = 0;
+
+        /* Calculate the exponential backoff, starting from 1ms and
+         * limited by retry_backoff_max_ms. No backoff before the first
+         * heartbeat retry. */
         if (rkcg->rkcg_expedite_heartbeat_retries)
-                backoff = 1 << (rkcg->rkcg_expedite_heartbeat_retries - 1);
-
-        /* We are multiplying by 10 as (backoff_ms * percent * 1000)/100 ->
-         * backoff_ms * jitter * 10 */
-        backoff = rd_jitter(100 - RD_KAFKA_RETRY_JITTER_PERCENT,
-                            100 + RD_KAFKA_RETRY_JITTER_PERCENT) *
-                  backoff * 10;
-
-        /* Backoff is limited by retry_backoff_max_ms. */
-        if (backoff > rk->rk_conf.retry_backoff_max_ms * 1000)
-                backoff = rk->rk_conf.retry_backoff_max_ms * 1000;
+                backoff = rd_kafka_retry_backoff_us(
+                    rkcg->rkcg_expedite_heartbeat_retries, 1,
+                    rk->rk_conf.retry_backoff_max_ms, jitter);
 
         /* Reset the interval as it happened `rkcg_heartbeat_intvl_ms`
          * milliseconds ago. */

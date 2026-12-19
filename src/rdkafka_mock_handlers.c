@@ -194,7 +194,7 @@ static int rd_kafka_mock_handle_Produce(rd_kafka_mock_connection_t *mconn,
                                         /* Response: LogAppendTimeMs */
                                         rd_kafka_buf_write_i64(resp, -1);
                                 }
-                                if (rkbuf->rkbuf_reqhdr.ApiVersion >= 6) {
+                                if (rkbuf->rkbuf_reqhdr.ApiVersion >= 5) {
                                         /* Response: LogStartOffset */
                                         rd_kafka_buf_write_i64(resp, -1);
                                 }
@@ -207,7 +207,7 @@ static int rd_kafka_mock_handle_Produce(rd_kafka_mock_connection_t *mconn,
                                         /* Response: LogAppendTimeMs */
                                         rd_kafka_buf_write_i64(resp, 1234);
                                 }
-                                if (rkbuf->rkbuf_reqhdr.ApiVersion >= 6) {
+                                if (rkbuf->rkbuf_reqhdr.ApiVersion >= 5) {
                                         /* Response: LogStartOffset */
                                         rd_kafka_buf_write_i64(
                                             resp, mpart->start_offset);
@@ -265,7 +265,7 @@ static int rd_kafka_mock_handle_Produce(rd_kafka_mock_connection_t *mconn,
 
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 1) {
                 /* Response: ThrottleTime */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         }
 
         /* Response: Top level tags */
@@ -367,6 +367,8 @@ static int rd_kafka_mock_handle_Fetch(rd_kafka_mock_connection_t *mconn,
                 SessionId = -1, Epoch, TopicsCnt;
         int8_t IsolationLevel;
         size_t totsize = 0;
+        int throttle_ms;
+        size_t of_topics;
 
         int32_t tags_to_write[1]   = {0};
         uint64_t tags_to_write_cnt = 0;
@@ -389,9 +391,15 @@ static int rd_kafka_mock_handle_Fetch(rd_kafka_mock_connection_t *mconn,
                 rd_kafka_buf_read_i32(rkbuf, &Epoch);
         }
 
+        /* Whether the request is throttled, whatever its version: a broker
+         * does not look at the version, only the field is not in all of
+         * them. */
+        throttle_ms = rd_kafka_mock_connection_request_throttle(
+            mconn, rkbuf->rkbuf_reqhdr.CorrId, rd_false /*keep*/);
+
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 1) {
                 /* Response: ThrottleTime */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         }
 
 
@@ -407,6 +415,9 @@ static int rd_kafka_mock_handle_Fetch(rd_kafka_mock_connection_t *mconn,
         }
 
         rd_kafka_buf_read_arraycnt(rkbuf, &TopicsCnt, RD_KAFKAP_TOPICS_MAX);
+
+        /* Where the topics start, to drop them if the request is throttled. */
+        of_topics = rd_buf_write_pos(&resp->rkbuf_buf);
 
         /* Response: #Topics */
         rd_kafka_buf_write_arraycnt(resp, TopicsCnt);
@@ -669,6 +680,22 @@ static int rd_kafka_mock_handle_Fetch(rd_kafka_mock_connection_t *mconn,
                 /* Matt might do something sensible with this */
         }
 
+        /* A broker answers a throttled Fetch with an empty response, without
+         * any topic, whatever it found for them (KIP-219). Drop them here, so
+         * that the errors, and the data that the partitions had, are still
+         * seen as without a throttle: totsize decides below whether the
+         * response is delayed, as when the broker has no data to return. */
+        if (throttle_ms > 0) {
+                int r = rd_buf_write_seek(&resp->rkbuf_buf, of_topics);
+
+                /* The position was taken from this buffer, it can't fail, and
+                 * a response that kept its topics would only fail the test
+                 * that looks at the throttle in a confusing way. */
+                rd_assert(!r);
+                rd_kafka_buf_write_arraycnt(resp, 0);
+                changed_leaders_cnt = 0;
+        }
+
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 16 && changed_leaders_cnt) {
                 tags_to_write[tags_to_write_cnt] = 0 /* NodeEndpoints */;
                 tags_to_write_cnt++;
@@ -717,7 +744,7 @@ static int rd_kafka_mock_handle_ListOffsets(rd_kafka_mock_connection_t *mconn,
 
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 2) {
                 /* Response: ThrottleTime */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         }
 
 
@@ -881,7 +908,7 @@ static int rd_kafka_mock_handle_OffsetFetch(rd_kafka_mock_connection_t *mconn,
 
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 3) {
                 /* Response: ThrottleTime */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         }
 
         rd_kafka_buf_read_str(rkbuf, &GroupId);
@@ -1016,7 +1043,7 @@ static int rd_kafka_mock_handle_OffsetCommit(rd_kafka_mock_connection_t *mconn,
 
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 3) {
                 /* Response: ThrottleTime */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         }
 
         rd_kafka_buf_read_str(rkbuf, &GroupId);
@@ -1312,7 +1339,7 @@ static int rd_kafka_mock_handle_Metadata(rd_kafka_mock_connection_t *mconn,
 
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 3) {
                 /* Response: ThrottleTime */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         }
 
         /* Consume the next pushed err+rtt for ApiKey=Metadata so an
@@ -1555,7 +1582,7 @@ rd_kafka_mock_handle_FindCoordinator(rd_kafka_mock_connection_t *mconn,
          */
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 1) {
                 /* Response: Throttle */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         }
 
         /* Inject error, if any */
@@ -1655,7 +1682,7 @@ static int rd_kafka_mock_handle_JoinGroup(rd_kafka_mock_connection_t *mconn,
          */
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 2) {
                 /* Response: Throttle */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         }
 
         /* Inject error, if any */
@@ -1738,7 +1765,7 @@ static int rd_kafka_mock_handle_Heartbeat(rd_kafka_mock_connection_t *mconn,
          */
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 1) {
                 /* Response: Throttle */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         }
 
         /* Inject error, if any */
@@ -1808,7 +1835,7 @@ static int rd_kafka_mock_handle_LeaveGroup(rd_kafka_mock_connection_t *mconn,
 
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 1) {
                 /* Response: Throttle */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         }
 
         /* Inject error, if any */
@@ -1885,7 +1912,7 @@ static int rd_kafka_mock_handle_SyncGroup(rd_kafka_mock_connection_t *mconn,
          */
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 1) {
                 /* Response: Throttle */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         }
 
         /* Inject error, if any */
@@ -2129,7 +2156,7 @@ rd_kafka_mock_handle_InitProducerId(rd_kafka_mock_connection_t *mconn,
          */
 
         /* ThrottleTimeMs */
-        rd_kafka_buf_write_i32(resp, 0);
+        rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
 
         /* Inject error */
         err = rd_kafka_mock_next_request_error(mconn, resp);
@@ -2195,7 +2222,7 @@ rd_kafka_mock_handle_AddPartitionsToTxn(rd_kafka_mock_connection_t *mconn,
         int32_t TopicsCnt;
 
         /* Response: ThrottleTimeMs */
-        rd_kafka_buf_write_i32(resp, 0);
+        rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
 
         /* TransactionalId */
         rd_kafka_buf_read_str(rkbuf, &TransactionalId);
@@ -2310,7 +2337,7 @@ rd_kafka_mock_handle_AddOffsetsToTxn(rd_kafka_mock_connection_t *mconn,
         rd_kafka_buf_read_str(rkbuf, &GroupId);
 
         /* Response: ThrottleTimeMs */
-        rd_kafka_buf_write_i32(resp, 0);
+        rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
 
         /* Inject error */
         err = rd_kafka_mock_next_request_error(mconn, resp);
@@ -2351,7 +2378,7 @@ rd_kafka_mock_handle_TxnOffsetCommit(rd_kafka_mock_connection_t *mconn,
         int32_t TopicsCnt;
 
         /* Response: ThrottleTimeMs */
-        rd_kafka_buf_write_i32(resp, 0);
+        rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
 
         /* TransactionalId */
         rd_kafka_buf_read_str(rkbuf, &TransactionalId);
@@ -2495,7 +2522,7 @@ static int rd_kafka_mock_handle_EndTxn(rd_kafka_mock_connection_t *mconn,
          */
 
         /* ThrottleTimeMs */
-        rd_kafka_buf_write_i32(resp, 0);
+        rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
 
         /* Inject error */
         err = rd_kafka_mock_next_request_error(mconn, resp);
@@ -2610,7 +2637,7 @@ rd_kafka_mock_handle_OffsetForLeaderEpoch(rd_kafka_mock_connection_t *mconn,
         int32_t TopicsCnt, i;
 
         /* Response: ThrottleTimeMs */
-        rd_kafka_buf_write_i32(resp, 0);
+        rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
 
         /* #Topics */
         rd_kafka_buf_read_arraycnt(rkbuf, &TopicsCnt, RD_KAFKAP_TOPICS_MAX);
@@ -2714,7 +2741,7 @@ static int rd_kafka_mock_handle_GetTelemetrySubscriptions(
         }
 
         /* Response: ThrottleTimeMs */
-        rd_kafka_buf_write_i32(resp, 0);
+        rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
 
         /* Inject error */
         err = rd_kafka_mock_next_request_error(mconn, resp);
@@ -2887,7 +2914,7 @@ static int rd_kafka_mock_handle_PushTelemetry(rd_kafka_mock_connection_t *mconn,
                 rd_free(uncompressed_payload);
 
         /* ThrottleTime */
-        rd_kafka_buf_write_i32(resp, 0);
+        rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
 
         /* ErrorCode */
         err = rd_kafka_mock_next_request_error(mconn, resp);
@@ -3096,7 +3123,7 @@ rd_kafka_mock_handle_ConsumerGroupHeartbeat(rd_kafka_mock_connection_t *mconn,
          * Construct response
          */
         /* Response: Throttle */
-        rd_kafka_buf_write_i32(resp, 0);
+        rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
 
         /* Response: ErrorCode */
         rd_kafka_buf_write_i16(resp, err);
@@ -3337,7 +3364,7 @@ rd_kafka_mock_handle_ShareGroupHeartbeat(rd_kafka_mock_connection_t *mconn,
 build_response:
 
         /* ThrottleTimeMs */
-        rd_kafka_buf_write_i32(resp, 0);
+        rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
 
         /* ErrorCode */
         rd_kafka_buf_write_i16(resp, err);
@@ -4457,7 +4484,7 @@ static int rd_kafka_mock_handle_ShareFetch(rd_kafka_mock_connection_t *mconn,
                              acquired_cnt, acquired_bytes);
 
                 /* Response: ThrottleTimeMs */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
                 /* Response: ErrorCode */
                 rd_kafka_buf_write_i16(resp, err);
                 /* Response: ErrorMessage */
@@ -4700,7 +4727,7 @@ static int rd_kafka_mock_handle_ShareFetch(rd_kafka_mock_connection_t *mconn,
         }
 
         /* Error response */
-        rd_kafka_buf_write_i32(resp, 0);
+        rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         rd_kafka_buf_write_i16(resp, err);
         rd_kafka_buf_write_str(resp, rd_kafka_err2str(err), -1);
         rd_kafka_buf_write_i32(resp, 0);
@@ -4967,7 +4994,7 @@ rd_kafka_mock_handle_ShareAcknowledge(rd_kafka_mock_connection_t *mconn,
                 /* ---- Write success response ---- */
 
                 /* ThrottleTimeMs */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
                 /* ErrorCode */
                 rd_kafka_buf_write_i16(resp, err);
                 /* ErrorMessage */
@@ -5141,8 +5168,8 @@ rd_kafka_mock_handle_ShareAcknowledge(rd_kafka_mock_connection_t *mconn,
         }
 
         /* ---- Error response ---- */
-        rd_kafka_buf_write_i32(resp, 0);   /* ThrottleTimeMs */
-        rd_kafka_buf_write_i16(resp, err); /* ErrorCode */
+        rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
+        rd_kafka_buf_write_i16(resp, err);                       /* ErrorCode */
         rd_kafka_buf_write_str(resp, rd_kafka_err2str(err), -1); /* ErrorMsg */
         rd_kafka_buf_write_arraycnt(resp, 0); /* Responses (empty) */
         rd_kafka_buf_write_arraycnt(resp, 0); /* NodeEndpoints (empty) */
@@ -5276,7 +5303,7 @@ static int rd_kafka_mock_handle_ApiVersion(rd_kafka_mock_connection_t *mconn,
 
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 1) {
                 /* ThrottletimeMs */
-                rd_kafka_buf_write_i32(resp, 0);
+                rd_kafka_mock_buf_write_ThrottleTime(mconn, resp);
         }
 
         rd_kafka_mock_connection_send_response(mconn, resp);

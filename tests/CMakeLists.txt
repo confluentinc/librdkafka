@@ -169,6 +169,11 @@ set(
     0190-share_consumer_telemetry.c
     0191-ipv6_nodename_mock.c
     0192-cgrp_static_session_timeout_mock.c
+    0193-produce_throttle_mock.c
+    0194-produce_throttle.c
+    0195-fetch_throttle_mock.c
+    0196-fetch_throttle.c
+    0197-cgrp_close_leave_group_mock.c
     8000-idle.cpp
     8001-fetch_from_follower_mock_manual.c
     test.c
@@ -182,7 +187,15 @@ else()
     list(APPEND sources ../src/tinycthread.c ../src/tinycthread_extra.c)
 endif()
 
+if(NOT CMAKE_CURRENT_BINARY_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    # Tests open ./fixtures, so copy it for out-of-source builds.
+    file(COPY ${CMAKE_CURRENT_SOURCE_DIR}/fixtures
+         DESTINATION ${CMAKE_CURRENT_BINARY_DIR})
+endif()
+
 add_executable(test-runner ${sources})
+# Let dlopen()ed plugins resolve test-runner symbols (e.g. test_level).
+set_target_properties(test-runner PROPERTIES ENABLE_EXPORTS ON)
 target_link_libraries(test-runner PUBLIC rdkafka++)
 
 add_test(NAME RdKafkaTestInParallel COMMAND test-runner -p5)

@@ -80,6 +80,20 @@
   message was retried immediately instead of after `retry.backoff.max.ms`
   (#5646).
 
+### Transactional producer fixes
+
+* `abort_transaction()` no longer sends `EndTxn` when it is known that no
+  partition was added to the transaction, e.g. when every
+  `AddPartitionsToTxn` request failed with `CONCURRENT_TRANSACTIONS`. The
+  coordinator had not started the transaction, so `EndTxn` failed with a
+  fatal `INVALID_TXN_STATE` error (#4849, #5678).
+
+* `abort_transaction()` now waits for an in-flight `AddPartitionsToTxn`
+  response before deciding whether to send `EndTxn`. Previously it could
+  send `EndTxn` for a transaction the coordinator never started (fatal
+  `INVALID_TXN_STATE`), or skip it for one that was started, leaving the
+  transaction open until the coordinator timed it out (#4849, #5678).
+
 ### Consumer fixes
 
 * Fix an integer overflow in the exponential backoff between heartbeat

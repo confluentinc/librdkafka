@@ -37,11 +37,11 @@
 
 ### Transactional producer fixes
 
-* `abort_transaction()` no longer sends `EndTxn` when every partition in
-  `AddPartitionsToTxn` was rejected by the transaction coordinator, e.g.
-  while retrying `CONCURRENT_TRANSACTIONS`. The coordinator had not started
-  the transaction, so `EndTxn` failed with a fatal `INVALID_TXN_STATE`
-  error (#4849, #5678).
+* `abort_transaction()` no longer sends `EndTxn` when it is known that no
+  partition was added to the transaction, e.g. when every
+  `AddPartitionsToTxn` request failed with `CONCURRENT_TRANSACTIONS`. The
+  coordinator had not started the transaction, so `EndTxn` failed with a
+  fatal `INVALID_TXN_STATE` error (#4849, #5678).
 
 * `abort_transaction()` now waits for an in-flight `AddPartitionsToTxn`
   response before deciding whether to send `EndTxn`. Previously it could

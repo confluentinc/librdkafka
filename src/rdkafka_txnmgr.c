@@ -982,6 +982,9 @@ static void rd_kafka_txn_handle_AddPartitionsToTxn0(rd_kafka_t *rk,
                             rk, RD_DO_LOCK, abort_err,
                             "Failed to add partitions to transaction: %s",
                             rd_kafka_err2str(abort_err));
+                        /* The fatal error is the abort's result:
+                         * don't continue the abort. */
+                        rk->rk_eos.txn_abort_wait_addparts = rd_false;
                 } else if (require_bump) {
                         rd_kafka_idemp_drain_epoch_bump(
                             rk, abort_err,
@@ -995,7 +998,8 @@ static void rd_kafka_txn_handle_AddPartitionsToTxn0(rd_kafka_t *rk,
                         rd_rkb_dbg(rkb, EOS, "ADDPARTS",
                                    "AddPartitionsToTxn response in state %s: "
                                    "partition(s) added, or possibly added, "
-                                   "to the transaction: EndTxn is required",
+                                   "to the transaction: keeping the request "
+                                   "counted",
                                    rd_kafka_txn_state2str(txn_state));
                         return;
                 }

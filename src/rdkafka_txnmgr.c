@@ -48,7 +48,6 @@ static rd_kafka_op_res_t
 rd_kafka_txn_op_abort_transaction_resume(rd_kafka_t *rk,
                                          rd_kafka_q_t *rkq,
                                          rd_kafka_op_t *rko);
-static void rd_kafka_txn_abort_resolve_addoffsets(rd_kafka_t *rk);
 
 #define rd_kafka_txn_curr_api_set_result(rk, actions, error)                   \
         rd_kafka_txn_curr_api_set_result0(__FUNCTION__, __LINE__, rk, actions, \
@@ -807,38 +806,25 @@ static void rd_kafka_txn_partition_registered(rd_kafka_toppar_t *rktp) {
 
 
 /**
- * @returns true if an AddPartitionsToTxn or AddOffsetsToTxn request has no
- *          definite outcome yet, so it is not known whether the
- *          coordinator started the transaction.
- *
- * @locality rdkafka main thread
- */
-static rd_bool_t rd_kafka_txn_unresolved(rd_kafka_t *rk) {
-        return rk->rk_eos.txn_addparts_unresolved ||
-               rk->rk_eos.txn_addoffsets_unresolved;
-}
-
-
-/**
- * @brief Continue abort_transaction() if it was waiting for an
- *        AddPartitionsToTxn or AddOffsetsToTxn outcome and all are now
- *        definite.
+ * @brief Continue abort_transaction() if it was waiting for the
+ *        AddPartitionsToTxn outcome and it is now definite.
  *
  * @locality rdkafka main thread
  * @locks none
  */
 static void rd_kafka_txn_abort_maybe_resume(rd_kafka_t *rk) {
-        if (!rk->rk_eos.txn_abort_wait_resolve || rd_kafka_txn_unresolved(rk))
+        if (!rk->rk_eos.txn_abort_wait_resolve ||
+            rk->rk_eos.txn_addparts_unresolved)
                 return;
 
         rd_kafka_dbg(rk, EOS, "TXNABORT",
-                     "Transaction requests completed (%s): continuing abort",
+                     "AddPartitionsToTxn completed (%s): continuing abort",
                      rk->rk_eos.txn_started ? "transaction started"
                                             : "transaction not started");
-        rd_kafka_q_enq(rk->rk_ops,
-                       rd_kafka_op_new_cb(
-                           rk, RD_KAFKA_OP_TXN,
-                           rd_kafka_txn_op_abort_transaction_resume));
+        rd_kafka_q_enq(
+            rk->rk_ops,
+            rd_kafka_op_new_cb(rk, RD_KAFKA_OP_TXN,
+                               rd_kafka_txn_op_abort_transaction_resume));
 }
 
 
@@ -1120,6 +1106,15 @@ done:
                             "on broker %s: %s (after %d ms)",
                             rd_kafka_broker_name(rkb), rd_kafka_err2str(err),
                             (int)(request->rkbuf_ts_sent / 1000));
+                else if (rk->rk_eos.txn_state == RD_KAFKA_TXN_STATE_BEGIN_ABORT)
+                        /* Already aborting: abort_transaction() purged
+                         * the messages. Raising the error would purge
+                         * again, asynchronously, possibly the messages
+                         * of the next transaction. */
+                        rd_kafka_dbg(rk, EOS, "ADDPARTS",
+                                     "Failed to add partition(s) to "
+                                     "transaction while aborting: %s",
+                                     rd_kafka_err2str(err));
                 else
                         rd_kafka_txn_set_abortable_error(
                             rk, err,
@@ -1489,7 +1484,6 @@ static rd_kafka_op_res_t rd_kafka_txn_op_begin_transaction(rd_kafka_t *rk,
 
                 rd_assert(!rk->rk_eos.txn_started);
                 rd_assert(!rk->rk_eos.txn_addparts_unresolved);
-                rd_assert(!rk->rk_eos.txn_addoffsets_unresolved);
                 rd_atomic64_set(&rk->rk_eos.txn_dr_fails, 0);
                 rk->rk_eos.txn_err = RD_KAFKA_RESP_ERR_NO_ERROR;
                 RD_IF_FREE(rk->rk_eos.txn_errstr, rd_free);
@@ -1803,43 +1797,6 @@ rd_kafka_txn_send_TxnOffsetCommitRequest(rd_kafka_broker_t *rkb,
 
 
 /**
- * @returns the error actions for an AddOffsetsToTxnResponse error \p err
- *          (other than NO_ERROR, __DESTROY and __OUTDATED).
- */
-static int rd_kafka_txn_AddOffsetsToTxn_err_actions(rd_kafka_resp_err_t err) {
-        switch (err) {
-        case RD_KAFKA_RESP_ERR__TRANSPORT:
-        case RD_KAFKA_RESP_ERR__TIMED_OUT:
-        case RD_KAFKA_RESP_ERR__TIMED_OUT_QUEUE:
-        case RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE:
-        case RD_KAFKA_RESP_ERR_NOT_COORDINATOR:
-        case RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT:
-                return RD_KAFKA_ERR_ACTION_RETRY | RD_KAFKA_ERR_ACTION_REFRESH;
-
-        case RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED:
-        case RD_KAFKA_RESP_ERR_CLUSTER_AUTHORIZATION_FAILED:
-        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_EPOCH:
-        case RD_KAFKA_RESP_ERR_INVALID_TXN_STATE:
-        case RD_KAFKA_RESP_ERR_UNSUPPORTED_FOR_MESSAGE_FORMAT:
-                return RD_KAFKA_ERR_ACTION_FATAL;
-
-        case RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED:
-        case RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED:
-                return RD_KAFKA_ERR_ACTION_PERMANENT;
-
-        case RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART:
-        case RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS:
-        case RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS:
-                return RD_KAFKA_ERR_ACTION_RETRY;
-
-        default:
-                /* All unhandled errors are permanent */
-                return RD_KAFKA_ERR_ACTION_PERMANENT;
-        }
-}
-
-
-/**
  * @brief Handle AddOffsetsToTxnResponse
  *
  * @locality rdkafka main thread
@@ -1878,8 +1835,7 @@ done:
         if (!err) {
                 /* The coordinator started the transaction, even if the
                  * API timed out meanwhile. */
-                rk->rk_eos.txn_started               = rd_true;
-                rk->rk_eos.txn_addoffsets_unresolved = rd_false;
+                rk->rk_eos.txn_started = rd_true;
         }
 
         remains_ms = rd_timeout_remains(rko->rko_u.txn.abs_timeout);
@@ -1899,17 +1855,47 @@ done:
                 actions = RD_KAFKA_ERR_ACTION_SPECIAL;
                 break;
 
+        case RD_KAFKA_RESP_ERR__TRANSPORT:
+        case RD_KAFKA_RESP_ERR__TIMED_OUT:
+                /* For these errors we can't be sure if the
+                 * request was received by the broker or not,
+                 * so consider the transaction started, as if it
+                 * was received, so that an EndTxnRequest is sent on
+                 * abort_transaction(). */
+                rk->rk_eos.txn_started = rd_true;
+                /* FALLTHRU */
+        case RD_KAFKA_RESP_ERR__TIMED_OUT_QUEUE:
+        case RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE:
+        case RD_KAFKA_RESP_ERR_NOT_COORDINATOR:
+        case RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT:
+                actions |=
+                    RD_KAFKA_ERR_ACTION_RETRY | RD_KAFKA_ERR_ACTION_REFRESH;
+                break;
+
+        case RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED:
+        case RD_KAFKA_RESP_ERR_CLUSTER_AUTHORIZATION_FAILED:
+        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_EPOCH:
+        case RD_KAFKA_RESP_ERR_INVALID_TXN_STATE:
+        case RD_KAFKA_RESP_ERR_UNSUPPORTED_FOR_MESSAGE_FORMAT:
+                actions |= RD_KAFKA_ERR_ACTION_FATAL;
+                break;
+
+        case RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED:
+        case RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED:
+                actions |= RD_KAFKA_ERR_ACTION_PERMANENT;
+                break;
+
+        case RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART:
+        case RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS:
+        case RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS:
+                actions |= RD_KAFKA_ERR_ACTION_RETRY;
+                break;
+
         default:
-                actions |= rd_kafka_txn_AddOffsetsToTxn_err_actions(err);
+                /* All unhandled errors are permanent */
+                actions |= RD_KAFKA_ERR_ACTION_PERMANENT;
                 break;
         }
-
-        /* A fatal or permanent error is definite: the coordinator did not
-         * start the transaction for these offsets.
-         * After a retriable error the outcome stays unknown until the
-         * request is retried, here or by abort_transaction(). */
-        if (actions & (RD_KAFKA_ERR_ACTION_FATAL | RD_KAFKA_ERR_ACTION_PERMANENT))
-                rk->rk_eos.txn_addoffsets_unresolved = rd_false;
 
         err = rd_kafka_txn_normalize_err(err);
 
@@ -1996,130 +1982,6 @@ done:
 
 
 /**
- * @brief Handle the AddOffsetsToTxnResponse of a request sent by
- *        abort_transaction() to resolve an AddOffsetsToTxn without a
- *        definite outcome.
- *
- * @locality rdkafka main thread
- * @locks none
- */
-static void rd_kafka_txn_handle_AddOffsetsToTxn_abort(rd_kafka_t *rk,
-                                                      rd_kafka_broker_t *rkb,
-                                                      rd_kafka_resp_err_t err,
-                                                      rd_kafka_buf_t *rkbuf,
-                                                      rd_kafka_buf_t *request,
-                                                      void *opaque) {
-        const int log_decode_errors = LOG_ERR;
-        int16_t ErrorCode;
-        int actions;
-
-        rk->rk_eos.txn_addoffsets_inflight = rd_false;
-
-        if (err == RD_KAFKA_RESP_ERR__DESTROY)
-                return;
-
-        if (err)
-                goto done;
-
-        rd_kafka_buf_read_throttle_time(rkbuf);
-        rd_kafka_buf_read_i16(rkbuf, &ErrorCode);
-        err = ErrorCode;
-        goto done;
-
-err_parse:
-        err = rkbuf->rkbuf_err;
-
-done:
-        rd_kafka_dbg(rk, EOS, "ADDOFFSETS",
-                     "AddOffsetsToTxn response from %s while aborting: %s",
-                     rkb ? rd_kafka_broker_name(rkb) : "(none)",
-                     rd_kafka_err2name(err));
-
-        if (!err) {
-                rk->rk_eos.txn_started               = rd_true;
-                rk->rk_eos.txn_addoffsets_unresolved = rd_false;
-                rd_kafka_txn_abort_maybe_resume(rk);
-                return;
-        }
-
-        actions = rd_kafka_txn_AddOffsetsToTxn_err_actions(err);
-
-        if (actions & RD_KAFKA_ERR_ACTION_FATAL) {
-                err = rd_kafka_txn_normalize_err(err);
-                rd_kafka_txn_set_fatal_error(rk, RD_DO_LOCK, err,
-                                             "Failed to add offsets to "
-                                             "transaction: %s",
-                                             rd_kafka_err2str(err));
-                rk->rk_eos.txn_addoffsets_unresolved = rd_false;
-
-        } else if (actions & RD_KAFKA_ERR_ACTION_PERMANENT) {
-                /* The coordinator did not add the offsets */
-                rk->rk_eos.txn_addoffsets_unresolved = rd_false;
-
-        } else {
-                /* Retry until the outcome is definite */
-                if (actions & RD_KAFKA_ERR_ACTION_REFRESH)
-                        rd_kafka_txn_coord_timer_start(rk, 50);
-
-                if (rd_kafka_buf_retry(rk->rk_eos.txn_coord, request)) {
-                        rk->rk_eos.txn_addoffsets_inflight = rd_true;
-                        return;
-                }
-
-                /* Retries exhausted: send a new request */
-                rd_kafka_txn_abort_resolve_addoffsets(rk);
-                return;
-        }
-
-        rd_kafka_txn_abort_maybe_resume(rk);
-}
-
-
-/**
- * @brief Send AddOffsetsToTxn again for the last consumer group, so that
- *        abort_transaction() knows if the coordinator started the
- *        transaction: an earlier request has no definite outcome
- *        (send_offsets_to_transaction() returned a retriable error).
- *
- * @locality rdkafka main thread
- * @locks none
- */
-static void rd_kafka_txn_abort_resolve_addoffsets(rd_kafka_t *rk) {
-        rd_kafka_resp_err_t err;
-        char errstr[512];
-        rd_kafka_pid_t pid;
-
-        if (!rk->rk_eos.txn_addoffsets_unresolved ||
-            rk->rk_eos.txn_addoffsets_inflight)
-                return;
-
-        pid = rd_kafka_idemp_get_pid0(rk, RD_DO_LOCK, rd_false);
-
-        rd_kafka_dbg(rk, EOS, "ADDOFFSETS",
-                     "Sending AddOffsetsToTxn for group \"%s\" again to "
-                     "know if the transaction was started before aborting",
-                     rk->rk_eos.txn_addoffsets_group_id);
-
-        err = rd_kafka_AddOffsetsToTxnRequest(
-            rk->rk_eos.txn_coord, rk->rk_conf.eos.transactional_id, pid,
-            rk->rk_eos.txn_addoffsets_group_id, errstr, sizeof(errstr),
-            RD_KAFKA_REPLYQ(rk->rk_ops, 0),
-            rd_kafka_txn_handle_AddOffsetsToTxn_abort, NULL);
-        if (err) {
-                /* Not supported by the broker: the earlier request could
-                 * not have added the offsets either. */
-                rd_kafka_dbg(rk, EOS, "ADDOFFSETS",
-                             "Not sending AddOffsetsToTxn: %s", errstr);
-                rk->rk_eos.txn_addoffsets_unresolved = rd_false;
-                rd_kafka_txn_abort_maybe_resume(rk);
-                return;
-        }
-
-        rk->rk_eos.txn_addoffsets_inflight = rd_true;
-}
-
-
-/**
  * @brief Async handler for send_offsets_to_transaction()
  *
  * @locks none
@@ -2173,11 +2035,6 @@ rd_kafka_txn_op_send_offsets_to_transaction(rd_kafka_t *rk,
                 error = rd_kafka_error_new_retriable(err, "%s", errstr);
                 goto err;
         }
-
-        rk->rk_eos.txn_addoffsets_unresolved = rd_true;
-        RD_IF_FREE(rk->rk_eos.txn_addoffsets_group_id, rd_free);
-        rk->rk_eos.txn_addoffsets_group_id =
-            rd_strdup(rko->rko_u.txn.cgmetadata->group_id);
 
         return RD_KAFKA_OP_RES_KEEP; /* the rko is passed to AddOffsetsToTxn */
 
@@ -2257,10 +2114,9 @@ static void rd_kafka_txn_complete(rd_kafka_t *rk, rd_bool_t is_commit) {
         rd_kafka_txn_clear_partitions(rk);
 
         rk->rk_eos.txn_requires_epoch_bump = rd_false;
-        rk->rk_eos.txn_started               = rd_false;
-        rk->rk_eos.txn_addparts_unresolved   = rd_false;
-        rk->rk_eos.txn_addoffsets_unresolved = rd_false;
-        rk->rk_eos.txn_abort_wait_resolve    = rd_false;
+        rk->rk_eos.txn_started             = rd_false;
+        rk->rk_eos.txn_addparts_unresolved = rd_false;
+        rk->rk_eos.txn_abort_wait_resolve  = rd_false;
 
         rd_kafka_txn_set_state(rk, RD_KAFKA_TXN_STATE_READY);
 }
@@ -2585,8 +2441,7 @@ rd_kafka_txn_op_commit_transaction(rd_kafka_t *rk,
                 goto done;
         }
 
-        if (!rk->rk_eos.txn_started &&
-            !rk->rk_eos.txn_addoffsets_unresolved) {
+        if (!rk->rk_eos.txn_started) {
                 /* If there were no messages produced, or no send_offsets,
                  * in this transaction, simply complete the transaction
                  * without sending anything to the transaction coordinator
@@ -2891,30 +2746,19 @@ static rd_kafka_op_res_t rd_kafka_txn_op_abort_transaction(rd_kafka_t *rk,
                 return RD_KAFKA_OP_RES_HANDLED;
         }
 
-        if (rd_kafka_txn_unresolved(rk)) {
-                /* An AddPartitionsToTxn or AddOffsetsToTxn request has no
-                 * definite outcome yet: complete it, retrying it if needed,
-                 * to know if the coordinator started the transaction.
-                 * The abort is continued from the response handler. */
+        if (rk->rk_eos.txn_addparts_unresolved) {
+                /* An AddPartitionsToTxn request has no definite outcome
+                 * yet: complete it, retrying it if needed, to know if the
+                 * coordinator started the transaction.
+                 * The abort is continued from the response handler.
+                 * No AddOffsetsToTxn request can be in flight:
+                 * send_offsets_to_transaction() waits for it. */
                 rd_kafka_dbg(rk, EOS, "TXNABORT",
-                             "Waiting for %s%s%s to complete "
-                             "before deciding whether to send EndTxn",
-                             rk->rk_eos.txn_addparts_unresolved
-                                 ? "AddPartitionsToTxn"
-                                 : "",
-                             rk->rk_eos.txn_addparts_unresolved &&
-                                     rk->rk_eos.txn_addoffsets_unresolved
-                                 ? " and "
-                                 : "",
-                             rk->rk_eos.txn_addoffsets_unresolved
-                                 ? "AddOffsetsToTxn"
-                                 : "");
+                             "Waiting for AddPartitionsToTxn to complete "
+                             "before deciding whether to send EndTxn");
                 rk->rk_eos.txn_abort_wait_resolve = rd_true;
                 rd_kafka_wrunlock(rk);
-                if (rk->rk_eos.txn_addparts_unresolved)
-                        rd_kafka_txn_schedule_register_partitions(rk,
-                                                                  1 /*ASAP*/);
-                rd_kafka_txn_abort_resolve_addoffsets(rk);
+                rd_kafka_txn_schedule_register_partitions(rk, 1 /*ASAP*/);
                 return RD_KAFKA_OP_RES_HANDLED;
         }
 
@@ -2998,8 +2842,11 @@ static rd_kafka_op_res_t
 rd_kafka_txn_op_abort_transaction_resume(rd_kafka_t *rk,
                                          rd_kafka_q_t *rkq,
                                          rd_kafka_op_t *rko) {
+        /* The abort may have been completed meanwhile by an epoch bump
+         * (ABORT_NOT_ACKED). */
         if (rko->rko_err == RD_KAFKA_RESP_ERR__DESTROY ||
-            !rk->rk_eos.txn_abort_wait_resolve)
+            !rk->rk_eos.txn_abort_wait_resolve ||
+            rk->rk_eos.txn_state != RD_KAFKA_TXN_STATE_BEGIN_ABORT)
                 return RD_KAFKA_OP_RES_HANDLED;
 
         return rd_kafka_txn_op_abort_transaction(rk, rkq, rko);
@@ -3458,7 +3305,6 @@ void rd_kafka_txn_coord_monitor_cb(rd_kafka_broker_t *rkb) {
 void rd_kafka_txns_term(rd_kafka_t *rk) {
 
         RD_IF_FREE(rk->rk_eos.txn_errstr, rd_free);
-        RD_IF_FREE(rk->rk_eos.txn_addoffsets_group_id, rd_free);
         RD_IF_FREE(rk->rk_eos.txn_curr_api.error, rd_kafka_error_destroy);
 
         mtx_destroy(&rk->rk_eos.txn_curr_api.lock);

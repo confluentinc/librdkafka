@@ -1615,7 +1615,7 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
 
         addparts_cnt =
             count_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn);
-        endtxn_cnt = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
+        endtxn_cnt     = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
         exp_endtxn_cnt = err == RD_KAFKA_RESP_ERR_NO_ERROR || exp_retry ? 1 : 0;
         /* Request tracking was started after init_transactions():
          * an epoch bump is the only InitProducerId request expected. */
@@ -1680,25 +1680,31 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
 
 
 /**
- * @brief Abort a transaction after send_offsets_to_transaction() returned
- *        before the outcome of its AddOffsetsToTxn request was known.
+ * @brief Abort a transaction whose only request was AddOffsetsToTxn,
+ *        after send_offsets_to_transaction() failed.
  *
- *        If \p late_success is true the coordinator returns NO_ERROR after
- *        the send_offsets_to_transaction() timeout: the transaction was
- *        started, so abort_transaction() must send EndTxn without sending
- *        AddOffsetsToTxn again.
+ *        abort_transaction() does not send AddOffsetsToTxn again:
+ *        it sends EndTxn if the coordinator started, or may have started,
+ *        the transaction.
  *
- *        Otherwise the AddOffsetsToTxn request times out locally, so its
- *        outcome is unknown: abort_transaction() must send it again until
- *        the coordinator returns a definite outcome, as the Java producer
- *        does, then only send EndTxn if the coordinator added the offsets.
- *        The coordinator responds to the requests sent by
- *        abort_transaction() with \p resend_err, followed by NO_ERROR if
- *        \p resend_err is retriable.
+ *        - LATE_SUCCESS: the coordinator returns NO_ERROR after the
+ *          send_offsets_to_transaction() timeout: EndTxn is sent.
+ *        - LOCAL_TIMEOUT: the request times out locally, its outcome is
+ *          unknown: EndTxn is sent.
+ *        - DEFINITE_ERROR: the coordinator returns
+ *          GROUP_AUTHORIZATION_FAILED, it did not start the transaction:
+ *          EndTxn is not sent.
  */
+typedef enum {
+        ADDOFFSETS_LATE_SUCCESS,
+        ADDOFFSETS_LOCAL_TIMEOUT,
+        ADDOFFSETS_DEFINITE_ERROR,
+} addoffsets_outcome_t;
+
 static void
-do_test_txn_abort_after_addoffsets_unresolved(rd_bool_t late_success,
-                                              rd_kafka_resp_err_t resend_err) {
+do_test_txn_abort_after_addoffsets_failed(addoffsets_outcome_t outcome) {
+        static const char *names[] = {"late success", "local timeout",
+                                      "definite error"};
         rd_kafka_t *rk;
         rd_kafka_mock_cluster_t *mcluster;
         rd_kafka_error_t *error;
@@ -1706,42 +1712,39 @@ do_test_txn_abort_after_addoffsets_unresolved(rd_bool_t late_success,
         rd_kafka_consumer_group_metadata_t *cgmetadata;
         const char *txnid      = "myTxnId";
         const int32_t coord_id = 1;
-        const rd_bool_t resend_retriable =
-            resend_err == RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS;
-        size_t exp_addoffsets_cnt, exp_endtxn_cnt, addoffsets_cnt, endtxn_cnt;
+        const size_t exp_endtxn_cnt =
+            outcome == ADDOFFSETS_DEFINITE_ERROR ? 0 : 1;
+        size_t addoffsets_cnt, endtxn_cnt;
 
-        SUB_TEST_QUICK("%s", late_success ? "late success"
-                                          : rd_kafka_err2name(resend_err));
+        SUB_TEST_QUICK("%s", names[outcome]);
 
-        rk = create_txn_producer(&mcluster, txnid, 3, "socket.timeout.ms",
-                                 late_success ? "5000" : "1000", NULL);
+        rk = create_txn_producer(
+            &mcluster, txnid, 3, "socket.timeout.ms",
+            outcome == ADDOFFSETS_LOCAL_TIMEOUT ? "1000" : "5000", NULL);
 
         rd_kafka_mock_coordinator_set(mcluster, "transaction", txnid, coord_id);
 
         TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 5000));
 
-        if (late_success) {
+        switch (outcome) {
+        case ADDOFFSETS_LATE_SUCCESS:
                 /* NO_ERROR after the send_offsets_to_transaction()
                  * timeout, before the request times out locally. */
                 TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_error_rtts(
                     mcluster, coord_id, RD_KAFKAP_AddOffsetsToTxn, 1,
                     RD_KAFKA_RESP_ERR_NO_ERROR, 1500));
-                exp_addoffsets_cnt = 1;
-                exp_endtxn_cnt     = 1;
-        } else if (resend_retriable) {
-                /* First response is delayed beyond socket.timeout.ms */
+                break;
+        case ADDOFFSETS_LOCAL_TIMEOUT:
+                /* Response delayed beyond socket.timeout.ms */
                 TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_error_rtts(
-                    mcluster, coord_id, RD_KAFKAP_AddOffsetsToTxn, 3,
-                    RD_KAFKA_RESP_ERR_NO_ERROR, 10000, resend_err, 0,
-                    RD_KAFKA_RESP_ERR_NO_ERROR, 0));
-                exp_addoffsets_cnt = 3;
-                exp_endtxn_cnt     = 1;
-        } else {
+                    mcluster, coord_id, RD_KAFKAP_AddOffsetsToTxn, 1,
+                    RD_KAFKA_RESP_ERR_NO_ERROR, 10000));
+                break;
+        case ADDOFFSETS_DEFINITE_ERROR:
                 TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_error_rtts(
-                    mcluster, coord_id, RD_KAFKAP_AddOffsetsToTxn, 2,
-                    RD_KAFKA_RESP_ERR_NO_ERROR, 10000, resend_err, 0));
-                exp_addoffsets_cnt = 2;
-                exp_endtxn_cnt     = resend_err == RD_KAFKA_RESP_ERR_NO_ERROR;
+                    mcluster, coord_id, RD_KAFKAP_AddOffsetsToTxn, 1,
+                    RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED, 0));
+                break;
         }
 
         rd_kafka_mock_start_request_tracking(mcluster);
@@ -1752,23 +1755,24 @@ do_test_txn_abort_after_addoffsets_unresolved(rd_bool_t late_success,
         rd_kafka_topic_partition_list_add(offsets, "srctopic4", 0)->offset = 12;
         cgmetadata = rd_kafka_consumer_group_metadata_new("mygroupid");
 
-        error = rd_kafka_send_offsets_to_transaction(rk, offsets, cgmetadata,
-                                                     500);
+        error =
+            rd_kafka_send_offsets_to_transaction(rk, offsets, cgmetadata, 500);
         TEST_ASSERT(error != NULL,
                     "Expected send_offsets_to_transaction() to fail");
         TEST_SAY("send_offsets_to_transaction() failed: %s\n",
                  rd_kafka_error_string(error));
-        TEST_ASSERT(rd_kafka_error_is_retriable(error),
-                    "Expected a retriable error, got %s",
-                    rd_kafka_error_string(error));
+        if (outcome == ADDOFFSETS_DEFINITE_ERROR)
+                TEST_ASSERT(rd_kafka_error_txn_requires_abort(error),
+                            "Expected an abortable error, got %s",
+                            rd_kafka_error_string(error));
+        else
+                TEST_ASSERT(rd_kafka_error_is_retriable(error),
+                            "Expected a retriable error, got %s",
+                            rd_kafka_error_string(error));
         rd_kafka_error_destroy(error);
 
         rd_kafka_consumer_group_metadata_destroy(cgmetadata);
         rd_kafka_topic_partition_list_destroy(offsets);
-
-        TEST_ASSERT(
-            count_mock_requests(mcluster, RD_KAFKAP_AddOffsetsToTxn) == 1,
-            "Expected one AddOffsetsToTxn request before abort");
 
         TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
 
@@ -1780,10 +1784,9 @@ do_test_txn_abort_after_addoffsets_unresolved(rd_bool_t late_success,
                  " EndTxn requests sent\n",
                  addoffsets_cnt, endtxn_cnt);
 
-        TEST_ASSERT(addoffsets_cnt == exp_addoffsets_cnt,
-                    "Expected %" PRIusz
-                    " AddOffsetsToTxn request(s), got %" PRIusz,
-                    exp_addoffsets_cnt, addoffsets_cnt);
+        TEST_ASSERT(addoffsets_cnt == 1,
+                    "Expected 1 AddOffsetsToTxn request, got %" PRIusz,
+                    addoffsets_cnt);
         TEST_ASSERT(endtxn_cnt == exp_endtxn_cnt,
                     "Expected %" PRIusz " EndTxn request(s), got %" PRIusz,
                     exp_endtxn_cnt, endtxn_cnt);
@@ -4941,14 +4944,9 @@ int main_0105_transactions_mock(int argc, char **argv) {
 
         do_test_txn_abort_addparts_inflight_destroy();
 
-        do_test_txn_abort_after_addoffsets_unresolved(
-            rd_true, RD_KAFKA_RESP_ERR_NO_ERROR);
-        do_test_txn_abort_after_addoffsets_unresolved(
-            rd_false, RD_KAFKA_RESP_ERR_NO_ERROR);
-        do_test_txn_abort_after_addoffsets_unresolved(
-            rd_false, RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS);
-        do_test_txn_abort_after_addoffsets_unresolved(
-            rd_false, RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED);
+        do_test_txn_abort_after_addoffsets_failed(ADDOFFSETS_LATE_SUCCESS);
+        do_test_txn_abort_after_addoffsets_failed(ADDOFFSETS_LOCAL_TIMEOUT);
+        do_test_txn_abort_after_addoffsets_failed(ADDOFFSETS_DEFINITE_ERROR);
 
         /* Bring down the coordinator */
         do_test_txn_broker_down_in_txn(rd_true);

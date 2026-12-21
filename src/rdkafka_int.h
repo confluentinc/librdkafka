@@ -613,33 +613,15 @@ struct rd_kafka_s {
                 } txn_curr_api;
 
 
-                /** The coordinator started the current transaction:
-                 *  an AddPartitionsToTxn response returned NO_ERROR
-                 *  for at least one partition, or an AddOffsetsToTxn
-                 *  response returned NO_ERROR.
+                /** The coordinator started, or may have started, the
+                 *  current transaction: an AddPartitionsToTxn response
+                 *  returned NO_ERROR for at least one partition, or an
+                 *  AddOffsetsToTxn request returned NO_ERROR or failed
+                 *  locally (timeout, transport error) without a definite
+                 *  outcome.
                  *  EndTxn is only sent if it is set.
                  *  @locality rdkafka main thread */
                 rd_bool_t txn_started;
-
-                /** An AddOffsetsToTxn request was sent and has no
-                 *  definite outcome yet: send_offsets_to_transaction()
-                 *  returned before the coordinator returned NO_ERROR or
-                 *  an error that is not retried.
-                 *  abort_transaction() sends it again, for
-                 *  txn_addoffsets_group_id, until it has one.
-                 *  @locality rdkafka main thread */
-                rd_bool_t txn_addoffsets_unresolved;
-
-                /** abort_transaction() sent an AddOffsetsToTxn request
-                 *  to resolve txn_addoffsets_unresolved and is waiting
-                 *  for its response.
-                 *  @locality rdkafka main thread */
-                rd_bool_t txn_addoffsets_inflight;
-
-                /** Consumer group id of the last AddOffsetsToTxn
-                 *  request.
-                 *  @locality rdkafka main thread */
-                char *txn_addoffsets_group_id;
 
                 /** An AddPartitionsToTxn request was sent and has no
                  *  definite outcome yet: it is in flight, or it failed
@@ -650,7 +632,7 @@ struct rd_kafka_s {
                 rd_bool_t txn_addparts_unresolved;
 
                 /** abort_transaction() is waiting for the unresolved
-                 *  AddPartitionsToTxn or AddOffsetsToTxn request.
+                 *  AddPartitionsToTxn request.
                  *  @locality rdkafka main thread */
                 rd_bool_t txn_abort_wait_resolve;
 

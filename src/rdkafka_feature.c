@@ -228,8 +228,9 @@ static const struct rd_kafka_feature_map {
         .feature = RD_KAFKA_FEATURE_SASL_AUTH_REQ,
         .depends =
             {
-                {RD_KAFKAP_SaslHandshake, 1, RD_KAFKAP_RPC_VERSION_MAX},
-                {RD_KAFKAP_SaslAuthenticate, 0, RD_KAFKAP_RPC_VERSION_MAX},
+                {RD_KAFKAP_SaslHandshake, 1, 1},
+                {RD_KAFKAP_SaslAuthenticate, 0,
+                 RD_KAFKA_SASL_AUTHENTICATE_MAXVER},
                 {-1},
             },
     },

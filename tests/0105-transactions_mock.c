@@ -1297,14 +1297,15 @@ static void wait_mock_requests(rd_kafka_mock_cluster_t *mcluster,
  *
  *        A retriable \p err fails the first 3 requests, then
  *        TOPIC_AUTHORIZATION_FAILED, which is not retried, fails the last
- *        one, so that the number of requests is known.
+ *        one, so that the number of requests is known. An \p err that is
+ *        not retried fails the only request.
  *
- *        For most errors the coordinator never started the transaction,
- *        so abort_transaction() must not send EndTxn: a real broker would
- *        respond with a fatal INVALID_TXN_STATE.
- *        A coordinator error, such as NOT_COORDINATOR, does not tell
- *        whether the coordinator started the transaction, so EndTxn must
- *        be sent.
+ *        For errors such as CONCURRENT_TRANSACTIONS the coordinator never
+ *        started the transaction, so abort_transaction() must not send
+ *        EndTxn: a real broker would respond with a fatal INVALID_TXN_STATE.
+ *        Other errors, such as NOT_COORDINATOR or an error not handled
+ *        explicitly (TRANSACTION_ABORTABLE), do not tell whether the
+ *        coordinator started the transaction, so EndTxn must be sent.
  */
 static void
 do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
@@ -1313,12 +1314,15 @@ do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
         const char *txnid = "myTxnId";
         rd_kafka_resp_err_t errors[4];
         size_t error_cnt = 0, addparts_cnt, endtxn_cnt;
+        const rd_bool_t retriable =
+            err != RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED &&
+            err != RD_KAFKA_RESP_ERR_TRANSACTION_ABORTABLE;
         const size_t exp_endtxn_cnt =
-            err == RD_KAFKA_RESP_ERR_NOT_COORDINATOR ||
-                    err == RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE ||
-                    err == RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS
-                ? 1
-                : 0;
+            err == RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS ||
+                    err == RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART ||
+                    err == RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED
+                ? 0
+                : 1;
 
         SUB_TEST("%s", rd_kafka_err2name(err));
 
@@ -1329,12 +1333,15 @@ do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
 
         TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 5000));
 
-        if (err != RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED) {
+        if (retriable) {
                 errors[error_cnt++] = err;
                 errors[error_cnt++] = err;
+                errors[error_cnt++] = err;
+                errors[error_cnt++] =
+                    RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED;
+        } else {
                 errors[error_cnt++] = err;
         }
-        errors[error_cnt++] = RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED;
         rd_kafka_mock_push_request_errors_array(
             mcluster, RD_KAFKAP_AddPartitionsToTxn, error_cnt, errors);
 
@@ -1463,7 +1470,8 @@ static void do_test_txn_abort_after_addparts_timeout(void) {
  *
  *        abort_transaction() must wait for the response and only send
  *        EndTxn if the coordinator added the partition (\p err is
- *        NO_ERROR) or may have added it (\p err is NOT_COORDINATOR):
+ *        NO_ERROR) or may have added it (\p err is NOT_COORDINATOR or
+ *        TRANSACTION_ABORTABLE, an error not handled explicitly):
  *        a real broker would respond to an EndTxn for a transaction it
  *        never started with a fatal INVALID_TXN_STATE.
  *
@@ -1561,9 +1569,11 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
 
         addparts_cnt =
             count_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn);
-        endtxn_cnt = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
-        exp_endtxn_cnt =
-            !err || err == RD_KAFKA_RESP_ERR_NOT_COORDINATOR ? 1 : 0;
+        endtxn_cnt     = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
+        exp_endtxn_cnt = !err || err == RD_KAFKA_RESP_ERR_NOT_COORDINATOR ||
+                                 err == RD_KAFKA_RESP_ERR_TRANSACTION_ABORTABLE
+                             ? 1
+                             : 0;
         /* Request tracking was started after init_transactions():
          * an epoch bump is the only InitProducerId request expected. */
         initpid_cnt = count_mock_requests(mcluster, RD_KAFKAP_InitProducerId);
@@ -4738,6 +4748,10 @@ int main_0105_transactions_mock(int argc, char **argv) {
             RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE);
         do_test_txn_abort_after_addparts_broker_errors(
             RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED);
+        do_test_txn_abort_after_addparts_broker_errors(
+            RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART);
+        do_test_txn_abort_after_addparts_broker_errors(
+            RD_KAFKA_RESP_ERR_TRANSACTION_ABORTABLE);
 
         do_test_txn_abort_addparts_mixed_result();
 
@@ -4749,6 +4763,8 @@ int main_0105_transactions_mock(int argc, char **argv) {
                                             rd_false);
         do_test_txn_abort_addparts_inflight(RD_KAFKA_RESP_ERR_NOT_COORDINATOR,
                                             rd_false);
+        do_test_txn_abort_addparts_inflight(
+            RD_KAFKA_RESP_ERR_TRANSACTION_ABORTABLE, rd_false);
         do_test_txn_abort_addparts_inflight(
             RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, rd_true);
         do_test_txn_abort_addparts_inflight(RD_KAFKA_RESP_ERR_PRODUCER_FENCED,

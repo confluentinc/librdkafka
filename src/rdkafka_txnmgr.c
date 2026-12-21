@@ -833,16 +833,28 @@ rd_kafka_txn_AddPartitionsToTxn_fatal_or_bump(rd_kafka_resp_err_t ErrorCode,
 
 /**
  * @returns true if the AddPartitionsToTxnResponse partition error
- *          \p ErrorCode does not tell whether the coordinator added the
- *          partition: the coordinator also returns these errors after
- *          writing the transaction state to its log, if it then lost its
- *          role or the write was not acknowledged in time.
+ *          \p ErrorCode means the partition was not added: the broker
+ *          returns these errors before the coordinator writes the
+ *          transaction state to its log.
+ *          Any other error may come after the partition was added, e.g.
+ *          a local error, a coordinator error such as NOT_COORDINATOR, or
+ *          an error not known here.
  */
-static rd_bool_t rd_kafka_txn_AddPartitionsToTxn_err_is_uncertain(
+static rd_bool_t rd_kafka_txn_AddPartitionsToTxn_err_means_not_added(
     rd_kafka_resp_err_t ErrorCode) {
-        return ErrorCode == RD_KAFKA_RESP_ERR_NOT_COORDINATOR ||
-               ErrorCode == RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE ||
-               ErrorCode == RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS;
+        switch (ErrorCode) {
+        case RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS:
+        case RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART:
+        case RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED:
+        case RD_KAFKA_RESP_ERR_OPERATION_NOT_ATTEMPTED:
+        case RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED:
+        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING:
+        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_EPOCH:
+        case RD_KAFKA_RESP_ERR_PRODUCER_FENCED:
+                return rd_true;
+        default:
+                return rd_false;
+        }
 }
 
 
@@ -890,7 +902,7 @@ rd_kafka_txn_AddPartitionsToTxn_any_added(rd_kafka_buf_t *rkbuf,
                         rd_kafka_buf_read_i16(rkbuf, &ErrorCode);
 
                         if (ErrorCode == RD_KAFKA_RESP_ERR_NO_ERROR ||
-                            rd_kafka_txn_AddPartitionsToTxn_err_is_uncertain(
+                            !rd_kafka_txn_AddPartitionsToTxn_err_means_not_added(
                                 ErrorCode)) {
                                 added = rd_true;
                         } else if (!*actionsp) {
@@ -1184,20 +1196,16 @@ done:
                 break;
 
         default:
-                /* Local error (err < 0), e.g. the response could not be
-                 * parsed, or a coordinator error that does not tell
-                 * whether the coordinator added the partitions: count
-                 * this request, as for __TRANSPORT and __TIMED_OUT.
-                 * Other broker errors: the coordinator did not add the
-                 * failed partitions. Only count this request if at least
-                 * one other partition in the response was added, otherwise
-                 * abort_transaction() would send an EndTxnRequest for a
-                 * transaction the coordinator never started and fail
-                 * with INVALID_TXN_STATE.
+                /* Count this request, as for __TRANSPORT and __TIMED_OUT,
+                 * unless the error means the coordinator did not add the
+                 * failed partitions and no other partition in the response
+                 * was added: abort_transaction() would then send an
+                 * EndTxnRequest for a transaction the coordinator never
+                 * started and fail with INVALID_TXN_STATE.
                  * Retry, permanent and fatal actions were set per
                  * partition above. */
-                if (err < 0 || partition_registered ||
-                    rd_kafka_txn_AddPartitionsToTxn_err_is_uncertain(err))
+                if (partition_registered ||
+                    !rd_kafka_txn_AddPartitionsToTxn_err_means_not_added(err))
                         rk->rk_eos.txn_req_cnt++;
                 actions |= RD_KAFKA_ERR_ACTION_RETRY;
                 break;

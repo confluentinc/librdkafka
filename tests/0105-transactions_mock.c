@@ -1292,6 +1292,20 @@ static void wait_mock_requests(rd_kafka_mock_cluster_t *mcluster,
 
 
 /**
+ * @brief Run a transaction that produces one message to \p topic
+ *        partition 0 and commits it, to check that after an abort the
+ *        next transaction can register its partition and commit.
+ */
+static void txn_produce_and_commit(rd_kafka_t *rk, const char *topic) {
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+        TEST_CALL_ERR__(rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+            RD_KAFKA_V_VALUE("hi", 2), RD_KAFKA_V_END));
+        TEST_CALL_ERROR__(rd_kafka_commit_transaction(rk, 5000));
+}
+
+
+/**
  * @brief Abort a transaction after every AddPartitionsToTxn request for
  *        its single partition failed with an error returned by the broker.
  *
@@ -1376,6 +1390,8 @@ do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
                     "Expected %" PRIusz " EndTxn request(s), got %" PRIusz,
                     exp_endtxn_cnt, endtxn_cnt);
 
+        txn_produce_and_commit(rk, "mytopic");
+
         rd_kafka_mock_stop_request_tracking(mcluster);
         rd_kafka_destroy(rk);
 
@@ -1457,6 +1473,8 @@ static void do_test_txn_abort_after_addparts_timeout(void) {
                     "timed out AddPartitionsToTxn is unknown, got %" PRIusz,
                     endtxn_cnt);
 
+        txn_produce_and_commit(rk, "mytopic");
+
         rd_kafka_mock_stop_request_tracking(mcluster);
         rd_kafka_destroy(rk);
 
@@ -1470,14 +1488,20 @@ static void do_test_txn_abort_after_addparts_timeout(void) {
  *
  *        abort_transaction() must wait for the response and only send
  *        EndTxn if the coordinator added the partition (\p err is
- *        NO_ERROR) or may have added it (\p err is NOT_COORDINATOR or
- *        TRANSACTION_ABORTABLE, an error not handled explicitly):
+ *        NO_ERROR) or may have added it (any error other than
+ *        CONCURRENT_TRANSACTIONS, INVALID_PRODUCER_ID_MAPPING and
+ *        PRODUCER_FENCED here, e.g. NOT_COORDINATOR or an error not
+ *        handled explicitly such as TRANSACTION_ABORTABLE):
  *        a real broker would respond to an EndTxn for a transaction it
  *        never started with a fatal INVALID_TXN_STATE.
  *
- *        If \p err is PRODUCER_FENCED abort_transaction() must fail with
- *        a fatal error, and if \p err requires an epoch bump the epoch
- *        must be bumped before abort_transaction() completes.
+ *        If \p err is fatal (PRODUCER_FENCED, INVALID_TXN_STATE)
+ *        abort_transaction() must fail with a fatal error and not send
+ *        EndTxn, and if \p err requires an epoch bump (UNKNOWN_PRODUCER_ID,
+ *        INVALID_PRODUCER_ID_MAPPING) the epoch must be bumped before
+ *        abort_transaction() completes, as during the transaction.
+ *        Otherwise the next transaction must be able to register its
+ *        partition and commit.
  *
  * @param short_abort_timeout If true, the first abort_transaction() call
  *        times out while waiting for the response and must return a
@@ -1488,10 +1512,16 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
         rd_kafka_t *rk;
         rd_kafka_mock_cluster_t *mcluster;
         rd_kafka_error_t *error;
-        const char *txnid         = "myTxnId";
-        const int32_t coord_id    = 1;
-        const int rtt_ms          = 2000;
-        const rd_bool_t exp_fatal = err == RD_KAFKA_RESP_ERR_PRODUCER_FENCED;
+        const char *txnid      = "myTxnId";
+        const int32_t coord_id = 1;
+        const int rtt_ms       = 2000;
+        /* PRODUCER_FENCED is raised as a fatal __FENCED error */
+        const rd_kafka_resp_err_t exp_fatal_err =
+            err == RD_KAFKA_RESP_ERR_PRODUCER_FENCED ? RD_KAFKA_RESP_ERR__FENCED
+            : err == RD_KAFKA_RESP_ERR_INVALID_TXN_STATE
+                ? err
+                : RD_KAFKA_RESP_ERR_NO_ERROR;
+        const rd_bool_t exp_fatal = exp_fatal_err != RD_KAFKA_RESP_ERR_NO_ERROR;
         const rd_bool_t exp_bump =
             err == RD_KAFKA_RESP_ERR_UNKNOWN_PRODUCER_ID ||
             err == RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING;
@@ -1508,9 +1538,8 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
         test_curr->ignore_dr_err = rd_true;
 
         if (exp_fatal) {
-                /* PRODUCER_FENCED is raised as a fatal __FENCED error */
                 test_curr->is_fatal_cb = error_is_fatal_cb;
-                allowed_error          = RD_KAFKA_RESP_ERR__FENCED;
+                allowed_error          = exp_fatal_err;
         }
 
         TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 5000));
@@ -1559,9 +1588,10 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
                             "Expected abort_transaction() to fail with a "
                             "fatal error, got %s",
                             error ? rd_kafka_error_string(error) : "success");
-                TEST_ASSERT(
-                    rd_kafka_error_code(error) == RD_KAFKA_RESP_ERR__FENCED,
-                    "Expected __FENCED, got %s", rd_kafka_error_name(error));
+                TEST_ASSERT(rd_kafka_error_code(error) == exp_fatal_err,
+                            "Expected %s, got %s",
+                            rd_kafka_err2name(exp_fatal_err),
+                            rd_kafka_error_name(error));
                 rd_kafka_error_destroy(error);
         } else {
                 TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
@@ -1569,11 +1599,12 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
 
         addparts_cnt =
             count_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn);
-        endtxn_cnt     = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
-        exp_endtxn_cnt = !err || err == RD_KAFKA_RESP_ERR_NOT_COORDINATOR ||
-                                 err == RD_KAFKA_RESP_ERR_TRANSACTION_ABORTABLE
-                             ? 1
-                             : 0;
+        endtxn_cnt = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
+        exp_endtxn_cnt =
+            !exp_fatal && err != RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS &&
+                    err != RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING
+                ? 1
+                : 0;
         /* Request tracking was started after init_transactions():
          * an epoch bump is the only InitProducerId request expected. */
         initpid_cnt = count_mock_requests(mcluster, RD_KAFKAP_InitProducerId);
@@ -1616,13 +1647,13 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
                     exp_bump ? 1 : 0, initpid_cnt);
 
         if (exp_fatal) {
-                TEST_ASSERT(rd_kafka_fatal_error(rk, NULL, 0) ==
-                                RD_KAFKA_RESP_ERR__FENCED,
-                            "Expected a __FENCED fatal error to be raised");
+                TEST_ASSERT(rd_kafka_fatal_error(rk, NULL, 0) == exp_fatal_err,
+                            "Expected a %s fatal error to be raised",
+                            rd_kafka_err2name(exp_fatal_err));
         } else {
-                /* The producer must be able to run a new transaction */
-                TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
-                TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
+                /* The next transaction must be able to register its
+                 * partition and commit, after the epoch bump if any. */
+                txn_produce_and_commit(rk, "mytopic");
         }
 
         rd_kafka_mock_stop_request_tracking(mcluster);
@@ -1870,6 +1901,8 @@ static void do_test_txn_abort_addparts_mixed_result(void) {
                     "Expected one EndTxn request since the coordinator "
                     "added a partition, got %" PRIusz,
                     endtxn_cnt);
+
+        txn_produce_and_commit(rk, topic);
 
         rd_kafka_mock_stop_request_tracking(mcluster);
         rd_kafka_destroy(rk);
@@ -4773,6 +4806,10 @@ int main_0105_transactions_mock(int argc, char **argv) {
                                             rd_true);
         do_test_txn_abort_addparts_inflight(
             RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING, rd_false);
+        do_test_txn_abort_addparts_inflight(
+            RD_KAFKA_RESP_ERR_UNKNOWN_PRODUCER_ID, rd_false);
+        do_test_txn_abort_addparts_inflight(RD_KAFKA_RESP_ERR_INVALID_TXN_STATE,
+                                            rd_false);
 
         do_test_txn_abort_addparts_inflight_destroy();
 

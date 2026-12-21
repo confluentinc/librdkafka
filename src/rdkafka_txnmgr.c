@@ -901,17 +901,22 @@ rd_kafka_txn_AddPartitionsToTxn_any_added(rd_kafka_buf_t *rkbuf,
                         rd_kafka_buf_read_i32(rkbuf, &Partition);
                         rd_kafka_buf_read_i16(rkbuf, &ErrorCode);
 
-                        if (ErrorCode == RD_KAFKA_RESP_ERR_NO_ERROR ||
-                            !rd_kafka_txn_AddPartitionsToTxn_err_means_not_added(
-                                ErrorCode)) {
-                                added = rd_true;
-                        } else if (!*actionsp) {
+                        /* Fatal and epoch bump errors are handled whether
+                         * or not the partition was added, as during the
+                         * transaction. */
+                        if (ErrorCode != RD_KAFKA_RESP_ERR_NO_ERROR &&
+                            !*actionsp) {
                                 *actionsp =
                                     rd_kafka_txn_AddPartitionsToTxn_fatal_or_bump(
                                         ErrorCode, require_bumpp);
                                 if (*actionsp)
                                         *errp = ErrorCode;
                         }
+
+                        if (ErrorCode == RD_KAFKA_RESP_ERR_NO_ERROR ||
+                            !rd_kafka_txn_AddPartitionsToTxn_err_means_not_added(
+                                ErrorCode))
+                                added = rd_true;
                 }
         }
 
@@ -968,8 +973,9 @@ static void rd_kafka_txn_handle_AddPartitionsToTxn0(rd_kafka_t *rk,
                     rkbuf, &abort_err, &abort_actions, &require_bump);
 
                 /* Handle fatal (e.g., fenced) and epoch bump errors as
-                 * during the transaction: if no partition was added EndTxn
-                 * is not sent, so it can't fail with the same error. */
+                 * during the transaction, whether or not a partition was
+                 * added: if none was, EndTxn is not sent, so it can't fail
+                 * with the same error. */
                 if (abort_actions & RD_KAFKA_ERR_ACTION_FATAL) {
                         abort_err = rd_kafka_txn_normalize_err(abort_err);
                         rd_kafka_txn_set_fatal_error(

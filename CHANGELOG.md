@@ -35,6 +35,11 @@
   source directory path contains a character that ar's script parser
   rejects, such as the `@` in an npm scoped package path (@maschwenk, #5657).
 
+* Issues: #5650.
+  Fix build failure on platforms without `fenv.h` (e.g., uClibc toolchains without FENV support).
+  `fenv.h` is now detected at configure time (`HAVE_FENV`) and only used by the histogram unit test when available.
+  Happening since 2.16.0.
+
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned
@@ -87,6 +92,22 @@
   backoff could become negative or restart from 1ms, so heartbeats were sent
   immediately or in quick bursts instead of after `retry.backoff.max.ms`.
   Happening since 2.4.0, and since 2.15.0 for share consumers (#5656).
+
+* A consumer using the `classic` group protocol with a cooperative assignor
+  (`partition.assignment.strategy=cooperative-sticky`) now sends a
+  `LeaveGroupRequest` on `rd_kafka_consumer_close()` when its current
+  assignment is empty. There is nothing to revoke for such a member, so the
+  close path reached `rd_kafka_cgrp_revoke_all_rejoin()` and returned early
+  while terminating without ever acting on the pending leave, and the
+  coordinator only evicted the member after `session.timeout.ms`. Every
+  rebalance in the group stalled until then, and under the cooperative
+  protocol the partitions of any other member that left in that window stayed
+  unconsumed. The same consumer closed while holding partitions, without a
+  rebalance callback, also never sent a `LeaveGroupRequest`; it now leaves
+  once the revoke-time commit has completed. When closed while a revoke is
+  still pending, the leave is likewise deferred until after that commit.
+  Eager assignors and the KIP-848 `consumer` protocol were not affected.
+  Happening since 1.6.0 (#5613).
 
 
 # librdkafka v2.16.0

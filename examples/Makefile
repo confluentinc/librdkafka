@@ -1,3 +1,5 @@
+-include ../Makefile.config
+
 EXAMPLES ?= rdkafka_example rdkafka_performance rdkafka_example_cpp \
 	rdkafka_complex_consumer_example rdkafka_complex_consumer_example_cpp \
 	kafkatest_verifiable_client \
@@ -17,6 +19,10 @@ EXAMPLES ?= rdkafka_example rdkafka_performance rdkafka_example_cpp \
 	list_offsets \
 	elect_leaders \
 	misc
+
+ifeq ($(WITH_CXX),n)
+EXAMPLES := $(filter-out %_cpp kafkatest_verifiable_client,$(EXAMPLES))
+endif
 
 all: $(EXAMPLES)
 

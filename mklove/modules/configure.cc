@@ -23,7 +23,7 @@ function checks {
     export CC="${CC}"
     mkl_mkvar_set CC CC "$CC"
 
-    if [[ $MKL_CC_WANT_CXX == 1 ]]; then
+    if [[ $MKL_CC_WANT_CXX == 1 && $WITH_CXX != n ]]; then
     # C++ compiler
         mkl_meta_set "cxxenv" "name" "C++ compiler from CXX env"
         if ! mkl_command_check "cxxenv" "WITH_CXX" cont "$CXX --version" ; then

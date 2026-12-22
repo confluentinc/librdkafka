@@ -37,15 +37,13 @@
 
 ### Transactional producer fixes
 
-* `abort_transaction()` no longer sends `EndTxn` when the coordinator did
-  not start the transaction, e.g. when every `AddPartitionsToTxn` request
-  failed with `CONCURRENT_TRANSACTIONS`. `EndTxn` then failed with a fatal
-  `INVALID_TXN_STATE` error (#4849, #5678).
-
-* `abort_transaction()` now completes an `AddPartitionsToTxn` request whose
-  outcome is unknown (still in flight, timed out or disconnected), retrying
-  it if needed, before deciding whether to send `EndTxn`, as the Java
-  producer does (#4849, #5678).
+* Fix `abort_transaction()` failing with a fatal `INVALID_TXN_STATE` error
+  when an `AddPartitionsToTxn` request had not succeeded, e.g. after it
+  failed with `CONCURRENT_TRANSACTIONS`: `EndTxn` was sent for a
+  transaction the coordinator had not started. `abort_transaction()` now
+  first completes an `AddPartitionsToTxn` request whose outcome is
+  unknown, retrying it if needed as the Java producer does, and sends
+  `EndTxn` only if the coordinator started the transaction (#4849, #5678).
 
 ### Consumer fixes
 

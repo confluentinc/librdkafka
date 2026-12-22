@@ -78,6 +78,7 @@ static struct {
         int sent_cnt;
         int reqtmout_cnt; /**< Requests that timed out */
         int bump_cnt;     /**< Epoch bumps of the idempotent producer */
+        int pid_cnt;      /**< PIDs that the idempotent producer acquired */
 
         /** How many times the brokers (ids 0 to 3) were added to the client,
          *  the throttle is kept by the broker. */
@@ -190,6 +191,8 @@ static void events_log_cb(const rd_kafka_t *rk,
                         events.broker_added_cnt[id]++;
         } else if (!strcmp(fac, "DRAIN") && strstr(buf, "bumped epoch")) {
                 events.bump_cnt++;
+        } else if (!strcmp(fac, "GETPID") && strstr(buf, "Acquired PID{")) {
+                events.pid_cnt++;
         } else if ((p = strstr(buf, sent)) && events.sent_cnt < EVENTS_MAX) {
                 events.sent_broker[events.sent_cnt] = broker_id_before(buf, p);
                 events.sent_ver[events.sent_cnt]    = atoi(p + strlen(sent));
@@ -323,6 +326,27 @@ static void producer_destroy(rd_kafka_t *rk,
                              test_conf_log_interceptor_t *interceptor) {
         rd_kafka_destroy(rk);
         rd_free(interceptor);
+}
+
+/**
+ * @brief Wait until the idempotent producer \p rk has a PID.
+ *
+ *        No message is sent before that, and an attempt to get one that fails,
+ *        as when no broker is connected yet, is only retried 500ms later. Call
+ *        it before producing with a short message.timeout.ms.
+ */
+static void wait_pid(rd_kafka_t *rk) {
+        int64_t until = test_clock() + (int64_t)tmout_multip(30 * 1000) * 1000;
+        int cnt;
+
+        do {
+                rd_kafka_poll(rk, 10);
+                mtx_lock(&events_lock);
+                cnt = events.pid_cnt;
+                mtx_unlock(&events_lock);
+        } while (!cnt && test_clock() < until);
+
+        TEST_ASSERT(cnt > 0, "The idempotent producer did not acquire a PID");
 }
 
 /**
@@ -638,6 +662,8 @@ static void do_test_held_back_message_timeout(void) {
 
         rk = producer_new(bootstraps, &interceptor, "message.timeout.ms",
                           "1000", NULL);
+        if (test_idempotent_producer) /* test-runner -P */
+                wait_pid(rk);
 
         produce_ok(rk, topic, 0, &first);
 
@@ -1196,6 +1222,7 @@ static void do_test_idempotent_held_back_timeout(void) {
 
         rk = producer_new(bootstraps, &interceptor, "enable.idempotence",
                           "true", "message.timeout.ms", "1000", NULL);
+        wait_pid(rk);
 
         produce_ok(rk, topic, 0, &first);
 

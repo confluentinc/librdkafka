@@ -603,30 +603,28 @@ struct rd_kafka_s {
                 } txn_curr_api;
 
 
-                int txn_req_cnt; /**< Number of transaction
-                                  *   requests sent.
-                                  *   This is incremented when a
-                                  *   AddPartitionsToTxn or
-                                  *   AddOffsetsToTxn request
-                                  *   has been sent for the
-                                  *   current transaction,
-                                  *   to keep track of
-                                  *   whether the broker is
-                                  *   aware of the current
-                                  *   transaction and thus
-                                  *   requires an EndTxn request
-                                  *   on abort or not. */
-
-                /** An AddPartitionsToTxn request has been sent and its
-                 *  response has not been handled yet.
+                /** The coordinator started, or may have started, the
+                 *  current transaction: an AddPartitionsToTxn response
+                 *  returned NO_ERROR for at least one partition, or an
+                 *  AddOffsetsToTxn request returned NO_ERROR or failed
+                 *  locally (timeout, transport error) without a definite
+                 *  outcome.
+                 *  EndTxn is only sent if it is set.
                  *  @locality rdkafka main thread */
-                rd_bool_t txn_addparts_inflight;
+                rd_bool_t txn_started;
 
-                /** abort_transaction() is waiting for the response to the
-                 *  in-flight AddPartitionsToTxn request before deciding
-                 *  whether EndTxn is needed.
+                /** An AddPartitionsToTxn request was sent and has no
+                 *  definite outcome yet: it is in flight, or it failed
+                 *  with a retriable error and will be sent again.
+                 *  abort_transaction() waits for it to be resolved
+                 *  before deciding whether EndTxn is needed.
                  *  @locality rdkafka main thread */
-                rd_bool_t txn_abort_wait_addparts;
+                rd_bool_t txn_addparts_unresolved;
+
+                /** abort_transaction() is waiting for the unresolved
+                 *  AddPartitionsToTxn request.
+                 *  @locality rdkafka main thread */
+                rd_bool_t txn_abort_wait_resolve;
 
                 /**< Timer to trigger registration of pending partitions */
                 rd_kafka_timer_t txn_register_parts_tmr;

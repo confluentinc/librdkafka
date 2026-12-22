@@ -44,9 +44,10 @@
 
 
 static void rd_kafka_txn_coord_timer_start(rd_kafka_t *rk, int timeout_ms);
-static rd_kafka_op_res_t rd_kafka_txn_op_abort_transaction(rd_kafka_t *rk,
-                                                           rd_kafka_q_t *rkq,
-                                                           rd_kafka_op_t *rko);
+static rd_kafka_op_res_t
+rd_kafka_txn_op_abort_transaction_resume(rd_kafka_t *rk,
+                                         rd_kafka_q_t *rkq,
+                                         rd_kafka_op_t *rko);
 
 #define rd_kafka_txn_curr_api_set_result(rk, actions, error)                   \
         rd_kafka_txn_curr_api_set_result0(__FUNCTION__, __LINE__, rk, actions, \
@@ -803,127 +804,27 @@ static void rd_kafka_txn_partition_registered(rd_kafka_toppar_t *rktp) {
 }
 
 
-/**
- * @returns RD_KAFKA_ERR_ACTION_FATAL if the AddPartitionsToTxnResponse
- *          partition error \p ErrorCode is fatal, or
- *          RD_KAFKA_ERR_ACTION_PERMANENT and sets \p *require_bumpp to true
- *          if it requires an epoch bump, else 0.
- */
-static int
-rd_kafka_txn_AddPartitionsToTxn_fatal_or_bump(rd_kafka_resp_err_t ErrorCode,
-                                              rd_bool_t *require_bumpp) {
-        switch (ErrorCode) {
-        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_EPOCH:
-        case RD_KAFKA_RESP_ERR_PRODUCER_FENCED:
-        case RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED:
-        case RD_KAFKA_RESP_ERR_INVALID_TXN_STATE:
-        case RD_KAFKA_RESP_ERR_CLUSTER_AUTHORIZATION_FAILED:
-                return RD_KAFKA_ERR_ACTION_FATAL;
-
-        case RD_KAFKA_RESP_ERR_UNKNOWN_PRODUCER_ID:
-        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING:
-                *require_bumpp = rd_true;
-                return RD_KAFKA_ERR_ACTION_PERMANENT;
-
-        default:
-                return 0;
-        }
-}
-
 
 /**
- * @returns true if the AddPartitionsToTxnResponse partition error
- *          \p ErrorCode means the partition was not added: the broker
- *          returns these errors before the coordinator writes the
- *          transaction state to its log.
- *          Any other error may come after the partition was added, e.g.
- *          a local error, a coordinator error such as NOT_COORDINATOR, or
- *          an error not known here.
- */
-static rd_bool_t rd_kafka_txn_AddPartitionsToTxn_err_means_not_added(
-    rd_kafka_resp_err_t ErrorCode) {
-        switch (ErrorCode) {
-        case RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS:
-        case RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART:
-        case RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED:
-        case RD_KAFKA_RESP_ERR_OPERATION_NOT_ATTEMPTED:
-        case RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED:
-        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING:
-        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_EPOCH:
-        case RD_KAFKA_RESP_ERR_PRODUCER_FENCED:
-                return rd_true;
-        default:
-                return rd_false;
-        }
-}
-
-
-/**
- * @brief Parse an AddPartitionsToTxnResponse only to find out whether the
- *        coordinator added any partition to the transaction, and whether
- *        it returned a fatal error or an error that requires an epoch bump.
- *
- * @param errp is set to that error, if any.
- * @param actionsp (0 on input) is set to its error actions, if any.
- * @param require_bumpp is set to true if it requires an epoch bump.
- *
- * @returns true if at least one partition was added, or if the outcome is
- *          unknown: the response could not be parsed, or the error does
- *          not tell whether the partition was added.
+ * @brief Continue abort_transaction() if it was waiting for the
+ *        AddPartitionsToTxn outcome and it is now definite.
  *
  * @locality rdkafka main thread
  * @locks none
  */
-static rd_bool_t
-rd_kafka_txn_AddPartitionsToTxn_any_added(rd_kafka_buf_t *rkbuf,
-                                          rd_kafka_resp_err_t *errp,
-                                          int *actionsp,
-                                          rd_bool_t *require_bumpp) {
-        const int log_decode_errors = LOG_ERR;
-        int32_t TopicCnt;
-        rd_bool_t added = rd_false;
+static void rd_kafka_txn_abort_maybe_resume(rd_kafka_t *rk) {
+        if (!rk->rk_eos.txn_abort_wait_resolve ||
+            rk->rk_eos.txn_addparts_unresolved)
+                return;
 
-        rd_kafka_buf_read_throttle_time(rkbuf);
-
-        rd_kafka_buf_read_i32(rkbuf, &TopicCnt);
-
-        while (TopicCnt-- > 0) {
-                rd_kafkap_str_t Topic;
-                int32_t PartCnt;
-
-                rd_kafka_buf_read_str(rkbuf, &Topic);
-                rd_kafka_buf_read_i32(rkbuf, &PartCnt);
-
-                while (PartCnt-- > 0) {
-                        int32_t Partition;
-                        int16_t ErrorCode;
-
-                        rd_kafka_buf_read_i32(rkbuf, &Partition);
-                        rd_kafka_buf_read_i16(rkbuf, &ErrorCode);
-
-                        /* Fatal and epoch bump errors are handled whether
-                         * or not the partition was added, as during the
-                         * transaction. */
-                        if (ErrorCode != RD_KAFKA_RESP_ERR_NO_ERROR &&
-                            !*actionsp) {
-                                *actionsp =
-                                    rd_kafka_txn_AddPartitionsToTxn_fatal_or_bump(
-                                        ErrorCode, require_bumpp);
-                                if (*actionsp)
-                                        *errp = ErrorCode;
-                        }
-
-                        if (ErrorCode == RD_KAFKA_RESP_ERR_NO_ERROR ||
-                            !rd_kafka_txn_AddPartitionsToTxn_err_means_not_added(
-                                ErrorCode))
-                                added = rd_true;
-                }
-        }
-
-        return added;
-
-err_parse:
-        return rd_true;
+        rd_kafka_dbg(rk, EOS, "TXNABORT",
+                     "AddPartitionsToTxn completed (%s): continuing abort",
+                     rk->rk_eos.txn_started ? "transaction started"
+                                            : "transaction not started");
+        rd_kafka_q_enq(
+            rk->rk_ops,
+            rd_kafka_op_new_cb(rk, RD_KAFKA_OP_TXN,
+                               rd_kafka_txn_op_abort_transaction_resume));
 }
 
 
@@ -933,20 +834,18 @@ err_parse:
  * @locality rdkafka main thread
  * @locks none
  */
-static void rd_kafka_txn_handle_AddPartitionsToTxn0(rd_kafka_t *rk,
-                                                    rd_kafka_broker_t *rkb,
-                                                    rd_kafka_resp_err_t err,
-                                                    rd_kafka_buf_t *rkbuf,
-                                                    rd_kafka_buf_t *request,
-                                                    void *opaque) {
+static void rd_kafka_txn_handle_AddPartitionsToTxn(rd_kafka_t *rk,
+                                                   rd_kafka_broker_t *rkb,
+                                                   rd_kafka_resp_err_t err,
+                                                   rd_kafka_buf_t *rkbuf,
+                                                   rd_kafka_buf_t *request,
+                                                   void *opaque) {
         const int log_decode_errors = LOG_ERR;
         int32_t TopicCnt;
         int actions                         = 0;
         int retry_backoff_ms                = 500; /* retry backoff */
         rd_kafka_resp_err_t reset_coord_err = RD_KAFKA_RESP_ERR_NO_ERROR;
         rd_bool_t require_bump              = rd_false;
-        /* At least one partition in this response was added */
-        rd_bool_t partition_registered = rd_false;
 
         if (err)
                 goto done;
@@ -955,66 +854,15 @@ static void rd_kafka_txn_handle_AddPartitionsToTxn0(rd_kafka_t *rk,
         rd_assert(rk->rk_eos.txn_state !=
                   RD_KAFKA_TXN_STATE_COMMITTING_TRANSACTION);
 
-        if (rk->rk_eos.txn_state == RD_KAFKA_TXN_STATE_ABORTABLE_ERROR ||
-            rk->rk_eos.txn_state == RD_KAFKA_TXN_STATE_BEGIN_ABORT) {
-                /* The transaction failed or is being aborted, and
-                 * abort_transaction() has not decided yet whether EndTxn
-                 * is needed.
-                 * Don't register the partitions or retry, but keep this
-                 * request counted if the coordinator added, or may have
-                 * added, any partition, so that EndTxn is sent. */
-                rd_kafka_txn_state_t txn_state = rk->rk_eos.txn_state;
-                rd_kafka_resp_err_t abort_err  = RD_KAFKA_RESP_ERR_NO_ERROR;
-                int abort_actions              = 0;
-                rd_bool_t added;
-                rd_kafka_rdunlock(rk);
-
-                added = rd_kafka_txn_AddPartitionsToTxn_any_added(
-                    rkbuf, &abort_err, &abort_actions, &require_bump);
-
-                /* Handle fatal (e.g., fenced) and epoch bump errors as
-                 * during the transaction, whether or not a partition was
-                 * added: if none was, EndTxn is not sent, so it can't fail
-                 * with the same error. */
-                if (abort_actions & RD_KAFKA_ERR_ACTION_FATAL) {
-                        abort_err = rd_kafka_txn_normalize_err(abort_err);
-                        rd_kafka_txn_set_fatal_error(
-                            rk, RD_DO_LOCK, abort_err,
-                            "Failed to add partitions to transaction: %s",
-                            rd_kafka_err2str(abort_err));
-                        /* The fatal error is the abort's result:
-                         * don't continue the abort. */
-                        rk->rk_eos.txn_abort_wait_addparts = rd_false;
-                } else if (require_bump) {
-                        rd_kafka_idemp_drain_epoch_bump(
-                            rk, abort_err,
-                            "Failed to add partition(s) to transaction "
-                            "on broker %s: %s",
-                            rd_kafka_broker_name(rkb),
-                            rd_kafka_err2str(abort_err));
-                }
-
-                if (added) {
-                        rd_rkb_dbg(rkb, EOS, "ADDPARTS",
-                                   "AddPartitionsToTxn response in state %s: "
-                                   "partition(s) added, or possibly added, "
-                                   "to the transaction: keeping the request "
-                                   "counted",
-                                   rd_kafka_txn_state2str(txn_state));
-                        return;
-                }
-
-                rd_rkb_dbg(rkb, EOS, "ADDPARTS",
-                           "AddPartitionsToTxn response in state %s: "
-                           "no partitions added to the transaction",
-                           rd_kafka_txn_state2str(txn_state));
-                err = RD_KAFKA_RESP_ERR__OUTDATED;
-                goto done;
-        }
-
+        /* While the transaction is failed or being aborted the response
+         * is still handled, as during the transaction: abort_transaction()
+         * waits for its outcome to know if the coordinator started the
+         * transaction, and thus if EndTxn is needed. */
         if (rk->rk_eos.txn_state != RD_KAFKA_TXN_STATE_IN_TRANSACTION &&
-            rk->rk_eos.txn_state != RD_KAFKA_TXN_STATE_BEGIN_COMMIT) {
-                /* Response received after aborting transaction */
+            rk->rk_eos.txn_state != RD_KAFKA_TXN_STATE_BEGIN_COMMIT &&
+            rk->rk_eos.txn_state != RD_KAFKA_TXN_STATE_ABORTABLE_ERROR &&
+            rk->rk_eos.txn_state != RD_KAFKA_TXN_STATE_BEGIN_ABORT) {
+                /* Response received after the transaction was completed */
                 rd_rkb_dbg(rkb, EOS, "ADDPARTS",
                            "Ignoring outdated AddPartitionsToTxn response in "
                            "state %s",
@@ -1070,15 +918,13 @@ static void rd_kafka_txn_handle_AddPartitionsToTxn0(rd_kafka_t *rk,
                         case RD_KAFKA_RESP_ERR_NO_ERROR:
                                 /* Move rktp from pending to proper list */
                                 rd_kafka_txn_partition_registered(rktp);
-                                partition_registered = rd_true;
+                                rk->rk_eos.txn_started = rd_true;
                                 break;
 
                                 /* Request-level errors.
                                  * As soon as any of these errors are seen
                                  * the rest of the partitions are ignored
-                                 * since they will have the same error.
-                                 * So are fatal and epoch bump errors, see
-                                 * default below. */
+                                 * since they will have the same error. */
                         case RD_KAFKA_RESP_ERR_NOT_COORDINATOR:
                         case RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE:
                                 reset_coord_err = ErrorCode;
@@ -1093,6 +939,24 @@ static void rd_kafka_txn_handle_AddPartitionsToTxn0(rd_kafka_t *rk,
                         case RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS:
                         case RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART:
                                 p_actions |= RD_KAFKA_ERR_ACTION_RETRY;
+                                err           = ErrorCode;
+                                request_error = rd_true;
+                                break;
+
+                        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_EPOCH:
+                        case RD_KAFKA_RESP_ERR_PRODUCER_FENCED:
+                        case RD_KAFKA_RESP_ERR_TRANSACTIONAL_ID_AUTHORIZATION_FAILED:
+                        case RD_KAFKA_RESP_ERR_INVALID_TXN_STATE:
+                        case RD_KAFKA_RESP_ERR_CLUSTER_AUTHORIZATION_FAILED:
+                                p_actions |= RD_KAFKA_ERR_ACTION_FATAL;
+                                err           = ErrorCode;
+                                request_error = rd_true;
+                                break;
+
+                        case RD_KAFKA_RESP_ERR_UNKNOWN_PRODUCER_ID:
+                        case RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING:
+                                require_bump = rd_true;
+                                p_actions |= RD_KAFKA_ERR_ACTION_PERMANENT;
                                 err           = ErrorCode;
                                 request_error = rd_true;
                                 break;
@@ -1113,14 +977,8 @@ static void rd_kafka_txn_handle_AddPartitionsToTxn0(rd_kafka_t *rk,
                                 break;
 
                         default:
-                                p_actions =
-                                    rd_kafka_txn_AddPartitionsToTxn_fatal_or_bump(
-                                        ErrorCode, &require_bump);
-                                if (p_actions)
-                                        request_error = rd_true;
-                                else /* Other partition error */
-                                        p_actions =
-                                            RD_KAFKA_ERR_ACTION_PERMANENT;
+                                /* Other partition error */
+                                p_actions |= RD_KAFKA_ERR_ACTION_PERMANENT;
                                 err = ErrorCode;
                                 break;
                         }
@@ -1179,47 +1037,36 @@ err_parse:
         actions |= RD_KAFKA_ERR_ACTION_PERMANENT;
 
 done:
-        if (err) {
-                rd_assert(rk->rk_eos.txn_req_cnt > 0);
-                rk->rk_eos.txn_req_cnt--;
-        }
-
         /* Handle local request-level errors */
         switch (err) {
         case RD_KAFKA_RESP_ERR_NO_ERROR:
                 break;
 
         case RD_KAFKA_RESP_ERR__DESTROY:
+                /* Terminating, ignore response */
+                return;
+
         case RD_KAFKA_RESP_ERR__OUTDATED:
-                /* Terminating or outdated, ignore response */
+                /* The transaction is completed, ignore response */
+                rk->rk_eos.txn_addparts_unresolved = rd_false;
                 return;
 
         case RD_KAFKA_RESP_ERR__TRANSPORT:
         case RD_KAFKA_RESP_ERR__TIMED_OUT:
-                /* For these errors we can't be sure if the
-                 * request was received by the broker or not,
-                 * so increase the txn_req_cnt back up as if
-                 * they were received so that and EndTxnRequest
-                 * is sent on abort_transaction(). */
-                rk->rk_eos.txn_req_cnt++;
-                actions |= RD_KAFKA_ERR_ACTION_RETRY;
-                break;
-
         default:
-                /* Count this request, as for __TRANSPORT and __TIMED_OUT,
-                 * unless the error means the coordinator did not add the
-                 * failed partitions and no other partition in the response
-                 * was added: abort_transaction() would then send an
-                 * EndTxnRequest for a transaction the coordinator never
-                 * started and fail with INVALID_TXN_STATE.
-                 * Retry, permanent and fatal actions were set per
-                 * partition above. */
-                if (partition_registered ||
-                    !rd_kafka_txn_AddPartitionsToTxn_err_means_not_added(err))
-                        rk->rk_eos.txn_req_cnt++;
+                /* Retry until the coordinator returns a definite
+                 * outcome: for local errors we can't be sure if the
+                 * request was received by the broker or not. */
                 actions |= RD_KAFKA_ERR_ACTION_RETRY;
                 break;
         }
+
+        /* The outcome is definite unless the request will be retried:
+         * fatal and permanent errors are not retried. */
+        rk->rk_eos.txn_addparts_unresolved =
+            (actions & RD_KAFKA_ERR_ACTION_RETRY) &&
+            !(actions &
+              (RD_KAFKA_ERR_ACTION_FATAL | RD_KAFKA_ERR_ACTION_PERMANENT));
 
         if (reset_coord_err) {
                 rd_kafka_wrlock(rk);
@@ -1259,6 +1106,15 @@ done:
                             "on broker %s: %s (after %d ms)",
                             rd_kafka_broker_name(rkb), rd_kafka_err2str(err),
                             (int)(request->rkbuf_ts_sent / 1000));
+                else if (rk->rk_eos.txn_state == RD_KAFKA_TXN_STATE_BEGIN_ABORT)
+                        /* Already aborting: abort_transaction() purged
+                         * the messages. Raising the error would purge
+                         * again, asynchronously, possibly the messages
+                         * of the next transaction. */
+                        rd_kafka_dbg(rk, EOS, "ADDPARTS",
+                                     "Failed to add partition(s) to "
+                                     "transaction while aborting: %s",
+                                     rd_kafka_err2str(err));
                 else
                         rd_kafka_txn_set_abortable_error(
                             rk, err,
@@ -1274,63 +1130,8 @@ done:
                             ? retry_backoff_ms
                             : 1 /*immediate*/);
         }
-}
 
-
-/**
- * @brief Continue abort_transaction() after the AddPartitionsToTxn
- *        response it was waiting for, unless a retried
- *        abort_transaction() call has done so already.
- *
- * @locality rdkafka main thread
- * @locks none
- */
-static rd_kafka_op_res_t
-rd_kafka_txn_op_abort_transaction_resume(rd_kafka_t *rk,
-                                         rd_kafka_q_t *rkq,
-                                         rd_kafka_op_t *rko) {
-        if (rko->rko_err == RD_KAFKA_RESP_ERR__DESTROY ||
-            !rk->rk_eos.txn_abort_wait_addparts)
-                return RD_KAFKA_OP_RES_HANDLED;
-
-        return rd_kafka_txn_op_abort_transaction(rk, rkq, rko);
-}
-
-
-/**
- * @brief Handle AddPartitionsToTxnResponse, then continue
- *        abort_transaction() if it was waiting for this response.
- *
- * @locality rdkafka main thread
- * @locks none
- */
-static void rd_kafka_txn_handle_AddPartitionsToTxn(rd_kafka_t *rk,
-                                                   rd_kafka_broker_t *rkb,
-                                                   rd_kafka_resp_err_t err,
-                                                   rd_kafka_buf_t *rkbuf,
-                                                   rd_kafka_buf_t *request,
-                                                   void *opaque) {
-        rk->rk_eos.txn_addparts_inflight = rd_false;
-
-        rd_kafka_txn_handle_AddPartitionsToTxn0(rk, rkb, err, rkbuf, request,
-                                                opaque);
-
-        if (err == RD_KAFKA_RESP_ERR__DESTROY ||
-            !rk->rk_eos.txn_abort_wait_addparts)
-                return;
-
-        /* The request counter now reflects this response:
-         * let abort_transaction() decide whether EndTxn is needed.
-         * The flag is cleared when the abort decides, which a retried
-         * abort_transaction() call may do before the continuation runs. */
-        rd_kafka_dbg(rk, EOS, "TXNABORT",
-                     "AddPartitionsToTxn response handled: "
-                     "continuing abort");
-
-        rd_kafka_q_enq(
-            rk->rk_ops,
-            rd_kafka_op_new_cb(rk, RD_KAFKA_OP_TXN,
-                               rd_kafka_txn_op_abort_transaction_resume));
+        rd_kafka_txn_abort_maybe_resume(rk);
 }
 
 
@@ -1346,11 +1147,19 @@ static void rd_kafka_txn_register_partitions(rd_kafka_t *rk) {
         rd_kafka_error_t *error;
         rd_kafka_pid_t pid;
 
-        /* Require operational state */
+        /* Require operational state.
+         * While aborting, only a request without a definite outcome is
+         * sent again, so that abort_transaction() knows if the coordinator
+         * started the transaction: partitions not sent yet are not
+         * registered. */
         rd_kafka_rdlock(rk);
-        error =
-            rd_kafka_txn_require_state(rk, RD_KAFKA_TXN_STATE_IN_TRANSACTION,
-                                       RD_KAFKA_TXN_STATE_BEGIN_COMMIT);
+        if (rk->rk_eos.txn_state == RD_KAFKA_TXN_STATE_BEGIN_ABORT &&
+            rk->rk_eos.txn_addparts_unresolved)
+                error = NULL;
+        else
+                error = rd_kafka_txn_require_state(
+                    rk, RD_KAFKA_TXN_STATE_IN_TRANSACTION,
+                    RD_KAFKA_TXN_STATE_BEGIN_COMMIT);
 
         if (unlikely(error != NULL)) {
                 rd_kafka_rdunlock(rk);
@@ -1422,8 +1231,7 @@ static void rd_kafka_txn_register_partitions(rd_kafka_t *rk) {
 
         mtx_unlock(&rk->rk_eos.txn_pending_lock);
 
-        rk->rk_eos.txn_req_cnt++;
-        rk->rk_eos.txn_addparts_inflight = rd_true;
+        rk->rk_eos.txn_addparts_unresolved = rd_true;
 
         rd_rkb_dbg(rk->rk_eos.txn_coord, EOS, "ADDPARTS",
                    "Registering partitions with transaction");
@@ -1674,7 +1482,8 @@ static rd_kafka_op_res_t rd_kafka_txn_op_begin_transaction(rd_kafka_t *rk,
 
                 rd_kafka_txn_set_state(rk, RD_KAFKA_TXN_STATE_IN_TRANSACTION);
 
-                rd_assert(rk->rk_eos.txn_req_cnt == 0);
+                rd_assert(!rk->rk_eos.txn_started);
+                rd_assert(!rk->rk_eos.txn_addparts_unresolved);
                 rd_atomic64_set(&rk->rk_eos.txn_dr_fails, 0);
                 rk->rk_eos.txn_err = RD_KAFKA_RESP_ERR_NO_ERROR;
                 RD_IF_FREE(rk->rk_eos.txn_errstr, rd_free);
@@ -2023,9 +1832,10 @@ err_parse:
         err = rkbuf->rkbuf_err;
 
 done:
-        if (err) {
-                rd_assert(rk->rk_eos.txn_req_cnt > 0);
-                rk->rk_eos.txn_req_cnt--;
+        if (!err) {
+                /* The coordinator started the transaction, even if the
+                 * API timed out meanwhile. */
+                rk->rk_eos.txn_started = rd_true;
         }
 
         remains_ms = rd_timeout_remains(rko->rko_u.txn.abs_timeout);
@@ -2049,10 +1859,10 @@ done:
         case RD_KAFKA_RESP_ERR__TIMED_OUT:
                 /* For these errors we can't be sure if the
                  * request was received by the broker or not,
-                 * so increase the txn_req_cnt back up as if
-                 * they were received so that and EndTxnRequest
-                 * is sent on abort_transaction(). */
-                rk->rk_eos.txn_req_cnt++;
+                 * so consider the transaction started, as if it
+                 * was received, so that an EndTxnRequest is sent on
+                 * abort_transaction(). */
+                rk->rk_eos.txn_started = rd_true;
                 /* FALLTHRU */
         case RD_KAFKA_RESP_ERR__TIMED_OUT_QUEUE:
         case RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE:
@@ -2117,10 +1927,8 @@ done:
                             (int)(request->rkbuf_ts_sent / 1000), remains_ms);
 
                         if (!rd_timeout_expired(remains_ms) &&
-                            rd_kafka_buf_retry(rk->rk_eos.txn_coord, request)) {
-                                rk->rk_eos.txn_req_cnt++;
+                            rd_kafka_buf_retry(rk->rk_eos.txn_coord, request))
                                 return;
-                        }
 
                         /* Propagate as retriable error through
                          * api_reply() below */
@@ -2228,8 +2036,6 @@ rd_kafka_txn_op_send_offsets_to_transaction(rd_kafka_t *rk,
                 goto err;
         }
 
-        rk->rk_eos.txn_req_cnt++;
-
         return RD_KAFKA_OP_RES_KEEP; /* the rko is passed to AddOffsetsToTxn */
 
 err:
@@ -2308,8 +2114,9 @@ static void rd_kafka_txn_complete(rd_kafka_t *rk, rd_bool_t is_commit) {
         rd_kafka_txn_clear_partitions(rk);
 
         rk->rk_eos.txn_requires_epoch_bump = rd_false;
-        rk->rk_eos.txn_req_cnt             = 0;
-        rk->rk_eos.txn_abort_wait_addparts = rd_false;
+        rk->rk_eos.txn_started             = rd_false;
+        rk->rk_eos.txn_addparts_unresolved = rd_false;
+        rk->rk_eos.txn_abort_wait_resolve  = rd_false;
 
         rd_kafka_txn_set_state(rk, RD_KAFKA_TXN_STATE_READY);
 }
@@ -2634,7 +2441,7 @@ rd_kafka_txn_op_commit_transaction(rd_kafka_t *rk,
                 goto done;
         }
 
-        if (!rk->rk_eos.txn_req_cnt) {
+        if (!rk->rk_eos.txn_started) {
                 /* If there were no messages produced, or no send_offsets,
                  * in this transaction, simply complete the transaction
                  * without sending anything to the transaction coordinator
@@ -2878,7 +2685,10 @@ static rd_kafka_op_res_t rd_kafka_txn_op_begin_abort(rd_kafka_t *rk,
                 /* Transition to ABORTING_TRANSACTION state if no error and
                  * abort not already started. */
                 rd_kafka_txn_set_state(rk, RD_KAFKA_TXN_STATE_BEGIN_ABORT);
-                clear_pending = rd_true;
+                /* Keep the partitions of an AddPartitionsToTxn request
+                 * without a definite outcome: it is completed before
+                 * deciding whether EndTxn is needed. */
+                clear_pending = !rk->rk_eos.txn_addparts_unresolved;
         }
 
         rd_kafka_wrunlock(rk);
@@ -2936,26 +2746,26 @@ static rd_kafka_op_res_t rd_kafka_txn_op_abort_transaction(rd_kafka_t *rk,
                 return RD_KAFKA_OP_RES_HANDLED;
         }
 
-        if (rk->rk_eos.txn_addparts_inflight) {
-                /* An AddPartitionsToTxn request is still awaiting its
-                 * response: the coordinator may or may not add the
-                 * partitions, so wait for the response before deciding
-                 * whether EndTxn is needed.
-                 * The abort is continued from the AddPartitionsToTxn
-                 * response handler. */
+        if (rk->rk_eos.txn_addparts_unresolved) {
+                /* An AddPartitionsToTxn request has no definite outcome
+                 * yet: complete it, retrying it if needed, to know if the
+                 * coordinator started the transaction.
+                 * The abort is continued from the response handler.
+                 * No AddOffsetsToTxn request can be in flight:
+                 * send_offsets_to_transaction() waits for it. */
                 rd_kafka_dbg(rk, EOS, "TXNABORT",
-                             "Waiting for in-flight AddPartitionsToTxn "
-                             "response before deciding whether to send "
-                             "EndTxn");
-                rk->rk_eos.txn_abort_wait_addparts = rd_true;
+                             "Waiting for AddPartitionsToTxn to complete "
+                             "before deciding whether to send EndTxn");
+                rk->rk_eos.txn_abort_wait_resolve = rd_true;
                 rd_kafka_wrunlock(rk);
+                rd_kafka_txn_schedule_register_partitions(rk, 1 /*ASAP*/);
                 return RD_KAFKA_OP_RES_HANDLED;
         }
 
         /* Deciding now: a queued continuation has nothing left to do */
-        rk->rk_eos.txn_abort_wait_addparts = rd_false;
+        rk->rk_eos.txn_abort_wait_resolve = rd_false;
 
-        if (!rk->rk_eos.txn_req_cnt) {
+        if (!rk->rk_eos.txn_started) {
                 rd_kafka_dbg(rk, EOS, "TXNABORT",
                              "No partitions registered: not sending EndTxn");
                 rd_kafka_wrunlock(rk);
@@ -3017,6 +2827,29 @@ done:
         rd_kafka_txn_curr_api_set_result(rk, 0, error);
 
         return RD_KAFKA_OP_RES_HANDLED;
+}
+
+
+/**
+ * @brief Continue abort_transaction() after the AddPartitionsToTxn
+ *        request it was waiting for completed, unless a retried
+ *        abort_transaction() call has done so already.
+ *
+ * @locality rdkafka main thread
+ * @locks none
+ */
+static rd_kafka_op_res_t
+rd_kafka_txn_op_abort_transaction_resume(rd_kafka_t *rk,
+                                         rd_kafka_q_t *rkq,
+                                         rd_kafka_op_t *rko) {
+        /* The abort may have been completed meanwhile by an epoch bump
+         * (ABORT_NOT_ACKED). */
+        if (rko->rko_err == RD_KAFKA_RESP_ERR__DESTROY ||
+            !rk->rk_eos.txn_abort_wait_resolve ||
+            rk->rk_eos.txn_state != RD_KAFKA_TXN_STATE_BEGIN_ABORT)
+                return RD_KAFKA_OP_RES_HANDLED;
+
+        return rd_kafka_txn_op_abort_transaction(rk, rkq, rko);
 }
 
 

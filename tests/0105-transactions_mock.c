@@ -1331,12 +1331,10 @@ do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
         const rd_bool_t retriable =
             err != RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED &&
             err != RD_KAFKA_RESP_ERR_TRANSACTION_ABORTABLE;
-        const size_t exp_endtxn_cnt =
-            err == RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS ||
-                    err == RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART ||
-                    err == RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED
-                ? 0
-                : 1;
+        /* No AddPartitionsToTxn request succeeded, so the coordinator
+         * did not start the transaction: as in the Java producer,
+         * EndTxn is not sent whatever the error was. */
+        const size_t exp_endtxn_cnt = 0;
 
         SUB_TEST("%s", rd_kafka_err2name(err));
 
@@ -1472,9 +1470,12 @@ static void do_test_txn_abort_after_addparts_timeout(void) {
                     "Expected %" PRIusz
                     " AddPartitionsToTxn requests, got %" PRIusz,
                     exp_addparts_cnt, addparts_cnt);
-        TEST_ASSERT(endtxn_cnt == 1,
-                    "Expected one EndTxn request since the outcome of the "
-                    "timed out AddPartitionsToTxn is unknown, got %" PRIusz,
+        /* The timed out request is retried until the coordinator
+         * returns a definite outcome: here it did not add the partition,
+         * so EndTxn is not sent. */
+        TEST_ASSERT(endtxn_cnt == 0,
+                    "Expected no EndTxn request since the retries of the "
+                    "timed out AddPartitionsToTxn failed, got %" PRIusz,
                     endtxn_cnt);
 
         txn_produce_and_commit(rk, "mytopic");
@@ -1531,6 +1532,15 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
         const rd_bool_t exp_bump =
             err == RD_KAFKA_RESP_ERR_UNKNOWN_PRODUCER_ID ||
             err == RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING;
+        /* A retriable error is retried until the coordinator returns a
+         * definite outcome, as in the Java producer: here the retry
+         * succeeds (no more errors are pushed), so the transaction is
+         * started and EndTxn is sent. Other errors are definite: the
+         * partition was not added and EndTxn is not sent. */
+        const rd_bool_t exp_retry =
+            err == RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS ||
+            err == RD_KAFKA_RESP_ERR_NOT_COORDINATOR;
+        const size_t exp_addparts_cnt = exp_retry ? 2 : 1;
         size_t addparts_cnt, endtxn_cnt, exp_endtxn_cnt, initpid_cnt;
 
         SUB_TEST_QUICK("%s%s", rd_kafka_err2name(err),
@@ -1605,12 +1615,8 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
 
         addparts_cnt =
             count_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn);
-        endtxn_cnt = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
-        exp_endtxn_cnt =
-            !exp_fatal && err != RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS &&
-                    err != RD_KAFKA_RESP_ERR_INVALID_PRODUCER_ID_MAPPING
-                ? 1
-                : 0;
+        endtxn_cnt     = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
+        exp_endtxn_cnt = err == RD_KAFKA_RESP_ERR_NO_ERROR || exp_retry ? 1 : 0;
         /* Request tracking was started after init_transactions():
          * an epoch bump is the only InitProducerId request expected. */
         initpid_cnt = count_mock_requests(mcluster, RD_KAFKAP_InitProducerId);
@@ -1619,9 +1625,10 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
                  " EndTxn and %" PRIusz " InitProducerId requests sent\n",
                  addparts_cnt, endtxn_cnt, initpid_cnt);
 
-        TEST_ASSERT(addparts_cnt == 1,
-                    "Expected one AddPartitionsToTxn request, got %" PRIusz,
-                    addparts_cnt);
+        TEST_ASSERT(addparts_cnt == exp_addparts_cnt,
+                    "Expected %" PRIusz
+                    " AddPartitionsToTxn request(s), got %" PRIusz,
+                    exp_addparts_cnt, addparts_cnt);
         /* Without waiting for the response abort_transaction() would
          * send EndTxn whatever the response, since the in-flight request
          * is counted. */
@@ -1667,6 +1674,128 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
 
         allowed_error          = RD_KAFKA_RESP_ERR_NO_ERROR;
         test_curr->is_fatal_cb = NULL;
+
+        SUB_TEST_PASS();
+}
+
+
+/**
+ * @brief Abort a transaction whose only request was AddOffsetsToTxn,
+ *        after send_offsets_to_transaction() failed.
+ *
+ *        abort_transaction() does not send AddOffsetsToTxn again:
+ *        it sends EndTxn if the coordinator started, or may have started,
+ *        the transaction.
+ *
+ *        - LATE_SUCCESS: the coordinator returns NO_ERROR after the
+ *          send_offsets_to_transaction() timeout: EndTxn is sent.
+ *        - LOCAL_TIMEOUT: the request times out locally, its outcome is
+ *          unknown: EndTxn is sent.
+ *        - DEFINITE_ERROR: the coordinator returns
+ *          GROUP_AUTHORIZATION_FAILED, it did not start the transaction:
+ *          EndTxn is not sent.
+ */
+typedef enum {
+        ADDOFFSETS_LATE_SUCCESS,
+        ADDOFFSETS_LOCAL_TIMEOUT,
+        ADDOFFSETS_DEFINITE_ERROR,
+} addoffsets_outcome_t;
+
+static void
+do_test_txn_abort_after_addoffsets_failed(addoffsets_outcome_t outcome) {
+        static const char *names[] = {"late success", "local timeout",
+                                      "definite error"};
+        rd_kafka_t *rk;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_error_t *error;
+        rd_kafka_topic_partition_list_t *offsets;
+        rd_kafka_consumer_group_metadata_t *cgmetadata;
+        const char *txnid      = "myTxnId";
+        const int32_t coord_id = 1;
+        const size_t exp_endtxn_cnt =
+            outcome == ADDOFFSETS_DEFINITE_ERROR ? 0 : 1;
+        size_t addoffsets_cnt, endtxn_cnt;
+
+        SUB_TEST_QUICK("%s", names[outcome]);
+
+        rk = create_txn_producer(
+            &mcluster, txnid, 3, "socket.timeout.ms",
+            outcome == ADDOFFSETS_LOCAL_TIMEOUT ? "1000" : "5000", NULL);
+
+        rd_kafka_mock_coordinator_set(mcluster, "transaction", txnid, coord_id);
+
+        TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 5000));
+
+        switch (outcome) {
+        case ADDOFFSETS_LATE_SUCCESS:
+                /* NO_ERROR after the send_offsets_to_transaction()
+                 * timeout, before the request times out locally. */
+                TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_error_rtts(
+                    mcluster, coord_id, RD_KAFKAP_AddOffsetsToTxn, 1,
+                    RD_KAFKA_RESP_ERR_NO_ERROR, 1500));
+                break;
+        case ADDOFFSETS_LOCAL_TIMEOUT:
+                /* Response delayed beyond socket.timeout.ms */
+                TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_error_rtts(
+                    mcluster, coord_id, RD_KAFKAP_AddOffsetsToTxn, 1,
+                    RD_KAFKA_RESP_ERR_NO_ERROR, 10000));
+                break;
+        case ADDOFFSETS_DEFINITE_ERROR:
+                TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_error_rtts(
+                    mcluster, coord_id, RD_KAFKAP_AddOffsetsToTxn, 1,
+                    RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED, 0));
+                break;
+        }
+
+        rd_kafka_mock_start_request_tracking(mcluster);
+
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+
+        offsets = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(offsets, "srctopic4", 0)->offset = 12;
+        cgmetadata = rd_kafka_consumer_group_metadata_new("mygroupid");
+
+        error =
+            rd_kafka_send_offsets_to_transaction(rk, offsets, cgmetadata, 500);
+        TEST_ASSERT(error != NULL,
+                    "Expected send_offsets_to_transaction() to fail");
+        TEST_SAY("send_offsets_to_transaction() failed: %s\n",
+                 rd_kafka_error_string(error));
+        if (outcome == ADDOFFSETS_DEFINITE_ERROR)
+                TEST_ASSERT(rd_kafka_error_txn_requires_abort(error),
+                            "Expected an abortable error, got %s",
+                            rd_kafka_error_string(error));
+        else
+                TEST_ASSERT(rd_kafka_error_is_retriable(error),
+                            "Expected a retriable error, got %s",
+                            rd_kafka_error_string(error));
+        rd_kafka_error_destroy(error);
+
+        rd_kafka_consumer_group_metadata_destroy(cgmetadata);
+        rd_kafka_topic_partition_list_destroy(offsets);
+
+        TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
+
+        addoffsets_cnt =
+            count_mock_requests(mcluster, RD_KAFKAP_AddOffsetsToTxn);
+        endtxn_cnt = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
+
+        TEST_SAY("%" PRIusz " AddOffsetsToTxn and %" PRIusz
+                 " EndTxn requests sent\n",
+                 addoffsets_cnt, endtxn_cnt);
+
+        TEST_ASSERT(addoffsets_cnt == 1,
+                    "Expected 1 AddOffsetsToTxn request, got %" PRIusz,
+                    addoffsets_cnt);
+        TEST_ASSERT(endtxn_cnt == exp_endtxn_cnt,
+                    "Expected %" PRIusz " EndTxn request(s), got %" PRIusz,
+                    exp_endtxn_cnt, endtxn_cnt);
+
+        /* The next transaction must commit */
+        txn_produce_and_commit(rk, "mytopic");
+
+        rd_kafka_mock_stop_request_tracking(mcluster);
+        rd_kafka_destroy(rk);
 
         SUB_TEST_PASS();
 }
@@ -4814,6 +4943,10 @@ int main_0105_transactions_mock(int argc, char **argv) {
                                             rd_false);
 
         do_test_txn_abort_addparts_inflight_destroy();
+
+        do_test_txn_abort_after_addoffsets_failed(ADDOFFSETS_LATE_SUCCESS);
+        do_test_txn_abort_after_addoffsets_failed(ADDOFFSETS_LOCAL_TIMEOUT);
+        do_test_txn_abort_after_addoffsets_failed(ADDOFFSETS_DEFINITE_ERROR);
 
         /* Bring down the coordinator */
         do_test_txn_broker_down_in_txn(rd_true);

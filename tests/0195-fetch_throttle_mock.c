@@ -56,12 +56,23 @@
 #define STATS_MAX  512
 
 /** Margin for the clocks of the log callback and of the test. */
-#define SLACK_US (150 * 1000)
+#define SLACK_US ((int64_t)tmout_multip(150) * 1000)
+
+/**
+ * @returns the margin for a throttle of \p throttle_ms: SLACK_US, but at most
+ *          half of it, or a request sent right away would be within it.
+ */
+static int64_t slack_us(int throttle_ms) {
+        return RD_MIN(SLACK_US, (int64_t)throttle_ms * 1000 / 2);
+}
 
 /**
  * How long after the end of a throttle the next FetchRequest can be sent: the
  * broker thread is woken up when the throttle ends, it does not wait for its
  * next scheduled wakeup, that is up to a second away.
+ *
+ * Not scaled: a thread that is not woken up is about 700ms late, a larger
+ * margin would let it pass.
  */
 #define LATE_MAX_US (500 * 1000)
 
@@ -526,7 +537,7 @@ consumer_poll_until_cnt(rd_kafka_t *rk, int cnt, int ms, struct consumed *c) {
  *             expected at least Mms" when the assertion fails.
  */
 #define ASSERT_GAP_AT_LEAST(gap_us, min_ms, what)                              \
-        TEST_ASSERT((gap_us) + SLACK_US >= (int64_t)(min_ms) * 1000,           \
+        TEST_ASSERT((gap_us) + slack_us(min_ms) >= (int64_t)(min_ms) * 1000,   \
                     "%s was %" PRId64 "ms, expected at least %dms", what,      \
                     (int64_t)(gap_us) / 1000, (int)(min_ms))
 
@@ -679,7 +690,7 @@ static void do_test_per_broker(void) {
         test_conf_log_interceptor_t *interceptor;
         rd_kafka_t *rk;
         struct consumed c;
-        int64_t t0, deadline, first;
+        int64_t t0, deadline, window_end, first;
         int ms, broker;
 
         SUB_TEST_QUICK();
@@ -722,11 +733,11 @@ static void do_test_per_broker(void) {
                     "that is not throttled, got %d",
                     msgcnt + more_cnt, c.part_cnt[1]);
 
-        TEST_ASSERT(
-            events_sent_between(2, t0 + 100 * 1000, deadline - SLACK_US) >= 3,
-            "Expected FetchRequests to be sent to the broker that is "
-            "not throttled meanwhile, got %d",
-            events_sent_between(2, t0 + 100 * 1000, deadline - SLACK_US));
+        window_end = deadline - slack_us(throttle_ms);
+        TEST_ASSERT(events_sent_between(2, t0 + 100 * 1000, window_end) >= 3,
+                    "Expected FetchRequests to be sent to the broker that is "
+                    "not throttled meanwhile, got %d",
+                    events_sent_between(2, t0 + 100 * 1000, window_end));
 
         /* The throttled broker is fetched from when the throttle has passed. */
         consumer_poll_until_cnt(rk, 2 * msgcnt + more_cnt, 15 * 1000, &c);
@@ -761,7 +772,7 @@ static void do_test_per_broker(void) {
  *        that have the KIP-219 semantics.
  */
 static void do_test_version_not_honored(void) {
-        const int throttle_ms = 2000;
+        const int throttle_ms = tmout_multip(2000);
         const int msgcnt      = 100;
         const char *topic     = test_mk_topic_name("0195_version", 1);
         rd_kafka_mock_cluster_t *mcluster;
@@ -799,12 +810,12 @@ static void do_test_version_not_honored(void) {
         TEST_ASSERT(events_sent_ver(0) == 7 && events_sent_ver(1) == 7,
                     "Expected Fetch v7, got v%d and v%d", events_sent_ver(0),
                     events_sent_ver(1));
-        TEST_ASSERT(events_sent_gap(0, 1) < 500 * 1000,
+        TEST_ASSERT(events_sent_gap(0, 1) < (int64_t)tmout_multip(500) * 1000,
                     "The second FetchRequest was sent %" PRId64
                     "ms after the first, it must not be held back",
                     events_sent_gap(0, 1) / 1000);
 
-        consumer_poll_until_cnt(rk, msgcnt, 15 * 1000, &c);
+        consumer_poll_until_cnt(rk, msgcnt, tmout_multip(15 * 1000), &c);
         TEST_ASSERT(c.cnt == msgcnt, "Expected %d messages, got %d", msgcnt,
                     c.cnt);
 
@@ -894,7 +905,7 @@ static void do_test_partition_ops_while_held_back(void) {
  *        held back, without waiting for the throttle to pass.
  */
 static void do_test_close_while_held_back(void) {
-        const int throttle_ms = 20000;
+        const int throttle_ms = tmout_multip(20000);
         const char *topic     = test_mk_topic_name("0195_close", 1);
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -928,7 +939,7 @@ static void do_test_close_while_held_back(void) {
         consumer_destroy(rk, interceptor);
         took = test_clock() - start;
         TEST_SAY("Closing the consumer took %" PRId64 "ms\n", took / 1000);
-        TEST_ASSERT(took < 5 * 1000 * 1000,
+        TEST_ASSERT(took < (int64_t)tmout_multip(5000) * 1000,
                     "Closing the consumer took %" PRId64
                     "ms, it must not wait for the throttle of %dms",
                     took / 1000, throttle_ms);

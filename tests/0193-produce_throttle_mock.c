@@ -54,7 +54,15 @@
 #define EVENTS_MAX 64
 
 /** Margin for the clocks of the log callback and of the test. */
-#define SLACK_US (150 * 1000)
+#define SLACK_US ((int64_t)tmout_multip(150) * 1000)
+
+/**
+ * @returns the margin for a throttle of \p throttle_ms: SLACK_US, but at most
+ *          half of it, or a request sent right away would be within it.
+ */
+static int64_t slack_us(int throttle_ms) {
+        return RD_MIN(SLACK_US, (int64_t)throttle_ms * 1000 / 2);
+}
 
 /**
  * The log callback is called by the thread that logs, the broker threads and
@@ -70,6 +78,7 @@ static struct {
         int sent_cnt;
         int reqtmout_cnt; /**< Requests that timed out */
         int bump_cnt;     /**< Epoch bumps of the idempotent producer */
+        int pid_cnt;      /**< PIDs that the idempotent producer acquired */
 
         /** How many times the brokers (ids 0 to 3) were added to the client,
          *  the throttle is kept by the broker. */
@@ -182,6 +191,8 @@ static void events_log_cb(const rd_kafka_t *rk,
                         events.broker_added_cnt[id]++;
         } else if (!strcmp(fac, "DRAIN") && strstr(buf, "bumped epoch")) {
                 events.bump_cnt++;
+        } else if (!strcmp(fac, "GETPID") && strstr(buf, "Acquired PID{")) {
+                events.pid_cnt++;
         } else if ((p = strstr(buf, sent)) && events.sent_cnt < EVENTS_MAX) {
                 events.sent_broker[events.sent_cnt] = broker_id_before(buf, p);
                 events.sent_ver[events.sent_cnt]    = atoi(p + strlen(sent));
@@ -318,6 +329,27 @@ static void producer_destroy(rd_kafka_t *rk,
 }
 
 /**
+ * @brief Wait until the idempotent producer \p rk has a PID.
+ *
+ *        No message is sent before that, and an attempt to get one that fails,
+ *        as when no broker is connected yet, is only retried 500ms later. Call
+ *        it before producing with a short message.timeout.ms.
+ */
+static void wait_pid(rd_kafka_t *rk) {
+        int64_t until = test_clock() + (int64_t)tmout_multip(30 * 1000) * 1000;
+        int cnt;
+
+        do {
+                rd_kafka_poll(rk, 10);
+                mtx_lock(&events_lock);
+                cnt = events.pid_cnt;
+                mtx_unlock(&events_lock);
+        } while (!cnt && test_clock() < until);
+
+        TEST_ASSERT(cnt > 0, "The idempotent producer did not acquire a PID");
+}
+
+/**
  * @brief Produce a message, its result is set in \p res.
  */
 static void produce1(rd_kafka_t *rk,
@@ -336,15 +368,18 @@ static void produce1(rd_kafka_t *rk,
 }
 
 /**
- * @brief Wait for the delivery report of \p res.
+ * @brief Wait for the delivery report of \p res, up to \p timeout_ms scaled
+ *        with tmout_multip(), as a message can be held back by a throttle
+ *        that is scaled too.
  */
 static void wait_dr(rd_kafka_t *rk, struct msgres *res, int timeout_ms) {
-        int64_t until = test_clock() + (int64_t)timeout_ms * 1000;
+        const int scaled_ms = tmout_multip(timeout_ms);
+        int64_t until       = test_clock() + (int64_t)scaled_ms * 1000;
 
         while (!res->done && test_clock() < until)
                 rd_kafka_poll(rk, 50);
 
-        TEST_ASSERT(res->done, "No delivery report within %dms", timeout_ms);
+        TEST_ASSERT(res->done, "No delivery report within %dms", scaled_ms);
 }
 
 /**
@@ -375,7 +410,7 @@ static void sleep_until(int64_t ts) {
  *             expected at least Mms" when the assertion fails.
  */
 #define ASSERT_GAP_AT_LEAST(gap_us, min_ms, what)                              \
-        TEST_ASSERT((gap_us) + SLACK_US >= (int64_t)(min_ms) * 1000,           \
+        TEST_ASSERT((gap_us) + slack_us(min_ms) >= (int64_t)(min_ms) * 1000,   \
                     "%s was %" PRId64 "ms, expected at least %dms", what,      \
                     (int64_t)(gap_us) / 1000, (int)(min_ms))
 
@@ -385,7 +420,7 @@ static void sleep_until(int64_t ts) {
  *        and the messages produced meanwhile are sent together.
  */
 static void do_test_held_back(void) {
-        const int throttle_ms = 2000;
+        const int throttle_ms = tmout_multip(2000);
         const char *topic     = test_mk_topic_name("0193_held_back", 1);
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -486,7 +521,7 @@ static void do_test_held_back_by_other_request(void) {
  * @brief Only the throttled broker is not sent ProduceRequests.
  */
 static void do_test_per_broker(void) {
-        const int throttle_ms = 3000;
+        const int throttle_ms = tmout_multip(3000);
         const char *topic     = test_mk_topic_name("0193_per_broker", 1);
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -521,7 +556,8 @@ static void do_test_per_broker(void) {
         wait_dr(rk, &other, 30 * 1000);
         TEST_ASSERT(!other.err, "Message not delivered: %s",
                     rd_kafka_err2str(other.err));
-        TEST_ASSERT(other.dr_ts - throttled.dr_ts < 1000 * 1000,
+        TEST_ASSERT(other.dr_ts - throttled.dr_ts <
+                        (int64_t)tmout_multip(1000) * 1000,
                     "The message for the broker that is not throttled took "
                     "%" PRId64 "ms to be delivered",
                     (other.dr_ts - throttled.dr_ts) / 1000);
@@ -538,7 +574,8 @@ static void do_test_per_broker(void) {
                             throttle_ms,
                             "The gap between the throttled and the held back "
                             "ProduceRequest");
-        TEST_ASSERT(events_sent_ts(2, 1) - other.produced_ts < 1000 * 1000,
+        TEST_ASSERT(events_sent_ts(2, 1) - other.produced_ts <
+                        (int64_t)tmout_multip(1000) * 1000,
                     "The ProduceRequest to the broker that is not throttled "
                     "was sent %" PRId64 "ms after the message was produced",
                     (events_sent_ts(2, 1) - other.produced_ts) / 1000);
@@ -555,7 +592,7 @@ static void do_test_per_broker(void) {
  *        that have the KIP-219 semantics.
  */
 static void do_test_version_not_honored(void) {
-        const int throttle_ms = 2000;
+        const int throttle_ms = tmout_multip(2000);
         const char *topic     = test_mk_topic_name("0193_version", 1);
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -591,7 +628,7 @@ static void do_test_version_not_honored(void) {
         TEST_ASSERT(sent_ver[0] == 5 && sent_ver[1] == 5,
                     "Expected Produce v5, got v%d and v%d", sent_ver[0],
                     sent_ver[1]);
-        TEST_ASSERT(events_sent_gap(0, 1) < 500 * 1000,
+        TEST_ASSERT(events_sent_gap(0, 1) < (int64_t)tmout_multip(500) * 1000,
                     "The second ProduceRequest was sent %" PRId64
                     "ms after the first, it must not be held back",
                     events_sent_gap(0, 1) / 1000);
@@ -607,7 +644,7 @@ static void do_test_version_not_honored(void) {
  * @brief The messages that are held back still time out.
  */
 static void do_test_held_back_message_timeout(void) {
-        const int throttle_ms = 3000;
+        const int throttle_ms = tmout_multip(3000);
         const char *topic     = test_mk_topic_name("0193_msg_timeout", 1);
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -625,6 +662,8 @@ static void do_test_held_back_message_timeout(void) {
 
         rk = producer_new(bootstraps, &interceptor, "message.timeout.ms",
                           "1000", NULL);
+        if (test_idempotent_producer) /* test-runner -P */
+                wait_pid(rk);
 
         produce_ok(rk, topic, 0, &first);
 
@@ -633,7 +672,8 @@ static void do_test_held_back_message_timeout(void) {
         TEST_ASSERT(held.err == RD_KAFKA_RESP_ERR__MSG_TIMED_OUT,
                     "Expected the message to time out, got %s",
                     rd_kafka_err2str(held.err));
-        TEST_ASSERT(held.dr_ts - held.produced_ts < 2500 * 1000,
+        TEST_ASSERT(held.dr_ts - held.produced_ts <
+                        (int64_t)tmout_multip(2500) * 1000,
                     "The message timed out after %" PRId64
                     "ms, before the throttle ends",
                     (held.dr_ts - held.produced_ts) / 1000);
@@ -661,7 +701,7 @@ static void do_test_held_back_message_timeout(void) {
  *        they don't get a delivery report.
  */
 static void do_test_destroy_while_held_back(void) {
-        const int throttle_ms = 10000;
+        const int throttle_ms = tmout_multip(10000);
         const char *topic     = test_mk_topic_name("0193_destroy", 1);
         struct msgres first, held;
         rd_kafka_mock_cluster_t *mcluster;
@@ -687,7 +727,7 @@ static void do_test_destroy_while_held_back(void) {
 
         ts = test_clock();
         rd_kafka_destroy(rk);
-        TEST_ASSERT(test_clock() - ts < 3000 * 1000,
+        TEST_ASSERT(test_clock() - ts < (int64_t)tmout_multip(3000) * 1000,
                     "rd_kafka_destroy() took %" PRId64
                     "ms with a throttle of %dms",
                     (test_clock() - ts) / 1000, throttle_ms);
@@ -749,10 +789,11 @@ static int ignore_connection_errors_cb(rd_kafka_t *rk,
  *
  * The throttle is kept by the broker. The mock leaves a broker that is down
  * out of the metadata, and the client terminates the brokers that are not in
- * it: the broker that is added again has not throttled the client. The client
- * requests the metadata when the broker of a partition is not up, at most once
- * a second, so the broker is only down for as long as it takes to close its
- * connection.
+ * it: a broker that is added again continues the throttle, see
+ * do_test_readded_broker(), but this test is about the connection of the broker
+ * that stays. The client requests the metadata when the broker of a partition
+ * is not up, at most once a second, so the broker is only down for as long as
+ * it takes to close its connection.
  *
  * @param queued whether a message is held back when the connection is closed.
  */
@@ -851,8 +892,9 @@ static void do_test_reconnect_while_throttled(rd_bool_t queued) {
                 TEST_ASSERT(added == 1,
                             "Expected broker %" PRId32
                             " to be added to the client once, it was %d "
-                            "times: a broker that is added again has not "
-                            "throttled the client",
+                            "times: this test is about the connection of a "
+                            "broker that stays, not of one that is added "
+                            "again",
                             broker_id, added);
 
                 /* The connection is back, the message is still held back
@@ -889,6 +931,106 @@ static void do_test_reconnect_while_throttled(rd_bool_t queued) {
                             "Expected 2 ProduceRequests, got %d",
                             events_sent_cnt());
         }
+
+        producer_destroy(rk, interceptor);
+        test_curr->is_fatal_cb = NULL;
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
+/**
+ * @brief A broker that is terminated and added again for the same endpoint
+ *        continues the throttle of the one it replaces.
+ *
+ * A broker mutes the connection that it throttles, not the client: the new
+ * connection to the broker is not muted until it throttles its first request,
+ * and a ProduceRequest that the client sends to it is one that it had to hold
+ * back. So the new broker holds back the ProduceRequests until the throttle of
+ * the previous one ends.
+ *
+ * The mock leaves a broker that is down out of the metadata, and the client
+ * terminates the brokers that are not in it. The metadata is requested while
+ * the broker is down, and again when it is up at the same address.
+ */
+static void do_test_readded_broker(void) {
+        const int throttle_ms = tmout_multip(5000);
+        int32_t broker_id     = 1;
+        const char *topic     = test_mk_topic_name("0193_readded", 1);
+        rd_kafka_mock_cluster_t *mcluster;
+        const char *bootstraps;
+        const struct rd_kafka_metadata *metadata;
+        test_conf_log_interceptor_t *interceptor;
+        rd_kafka_t *rk;
+        struct msgres first, held;
+        int added;
+        int64_t abs_timeout, first_sent_ts;
+
+        SUB_TEST_QUICK();
+
+        events_reset();
+        mcluster = test_mock_cluster_new(2, &bootstraps);
+        TEST_CALL_ERR__(rd_kafka_mock_topic_create(mcluster, topic, 1, 1));
+        TEST_CALL_ERR__(
+            rd_kafka_mock_partition_set_leader(mcluster, topic, 0, broker_id));
+        TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_throttle(
+            mcluster, broker_id, RD_KAFKAP_Produce, 1, throttle_ms));
+
+        /* Only the address of the second broker: the first is learned. */
+        bootstraps = strchr(bootstraps, ',');
+        TEST_ASSERT(bootstraps, "Expected the addresses of two brokers");
+        bootstraps++;
+
+        test_curr->is_fatal_cb = ignore_connection_errors_cb;
+        rk                     = producer_new(bootstraps, &interceptor, NULL);
+
+        /* The first broker connects, and throttles the client. */
+        produce_ok(rk, topic, 0, &first);
+
+        /* The client terminates it when the metadata doesn't have it... */
+        TEST_CALL_ERR__(rd_kafka_mock_broker_set_down(mcluster, broker_id));
+        TEST_CALL_ERR__(rd_kafka_metadata(rk, 1, NULL, &metadata, 5000));
+        rd_kafka_metadata_destroy(metadata);
+
+        /* ...and adds it again when it has it back, at the same address. */
+        TEST_CALL_ERR__(rd_kafka_mock_broker_set_up(mcluster, broker_id));
+        TEST_CALL_ERR__(rd_kafka_metadata(rk, 1, NULL, &metadata, 5000));
+        rd_kafka_metadata_destroy(metadata);
+
+        abs_timeout = test_clock() + 10 * 1000 * 1000;
+        do {
+                rd_kafka_poll(rk, 50);
+                mtx_lock(&events_lock);
+                added = events.broker_added_cnt[broker_id];
+                mtx_unlock(&events_lock);
+        } while (added < 2 && test_clock() < abs_timeout);
+        TEST_ASSERT(added >= 2,
+                    "Expected broker %" PRId32
+                    " to be terminated and added again, it was added %d "
+                    "time(s)",
+                    broker_id, added);
+
+        /* The throttle has not ended, or the test proves nothing. It is
+         * counted from when the first request was sent, before it started. */
+        first_sent_ts = events_sent_ts(broker_id, 0);
+        TEST_ASSERT(test_clock() + (int64_t)tmout_multip(2000) * 1000 <
+                        first_sent_ts + (int64_t)throttle_ms * 1000,
+                    "The throttle of %dms had almost ended %" PRId64
+                    "ms after the first ProduceRequest was sent, the test is "
+                    "too slow",
+                    throttle_ms, (test_clock() - first_sent_ts) / 1000);
+
+        /* The message is held back by the new broker until it ends. */
+        produce1(rk, topic, 0, &held);
+        wait_dr(rk, &held, 30 * 1000);
+        TEST_ASSERT(!held.err, "Message not delivered: %s",
+                    rd_kafka_err2str(held.err));
+        TEST_ASSERT(events_sent_cnt() == 2,
+                    "Expected 2 ProduceRequests, got %d", events_sent_cnt());
+        ASSERT_GAP_AT_LEAST(events_sent_gap(0, 1), throttle_ms,
+                            "The gap between the throttled ProduceRequest and "
+                            "the one sent by the broker that was added again");
 
         producer_destroy(rk, interceptor);
         test_curr->is_fatal_cb = NULL;
@@ -1010,7 +1152,7 @@ static void do_test_request_sent_while_muted(void) {
  *        retried when the throttle has passed, and delivered once and in order.
  */
 static void do_test_idempotent_retry_held_back(void) {
-        const int throttle_ms = 2000;
+        const int throttle_ms = tmout_multip(2000);
         const char *topic     = test_mk_topic_name("0193_retry", 1);
         rd_kafka_mock_cluster_t *mcluster;
         const char *bootstraps;
@@ -1080,6 +1222,7 @@ static void do_test_idempotent_held_back_timeout(void) {
 
         rk = producer_new(bootstraps, &interceptor, "enable.idempotence",
                           "true", "message.timeout.ms", "1000", NULL);
+        wait_pid(rk);
 
         produce_ok(rk, topic, 0, &first);
 
@@ -1471,6 +1614,7 @@ int main_0193_produce_throttle_mock(int argc, char **argv) {
         do_test_destroy_while_held_back();
         do_test_reconnect_while_throttled(rd_true);
         do_test_reconnect_while_throttled(rd_false);
+        do_test_readded_broker();
         do_test_pipelined_requests_timeout();
         do_test_request_sent_while_muted();
         do_test_idempotent_retry_held_back();

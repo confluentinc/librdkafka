@@ -2,7 +2,8 @@
 
 ## Security considerations
 
-Bundled zstd was upgraded from 1.5.7 to 1.6.0 for source/autoconf builds.
+Bundled zstd was upgraded from 1.5.7 to 1.6.0 for source/autoconf builds
+(#5711).
 
  * zstd upgrade (1.5.7 → 1.6.0) addresses CVE-2026-124851 and fixes
    out-of-bounds reads in the decoders of the legacy (pre-1.0) zstd

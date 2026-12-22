@@ -1,5 +1,18 @@
 # librdkafka v2.x.x (Unreleased)
 
+## Security considerations
+
+Bundled zstd was upgraded from 1.5.7 to 1.6.0 for source/autoconf builds
+(#5711).
+
+ * zstd upgrade (1.5.7 → 1.6.0) addresses CVE-2026-124851 and fixes
+   out-of-bounds reads in the decoders of the legacy (pre-1.0) zstd
+   formats. The bundled 1.5.7 was built with these legacy decoders, so
+   `ZSTD_decompress()` ran them on a zstd-compressed message batch that
+   held a crafted legacy frame. zstd 1.6.0 no longer builds them by
+   default, and Kafka clients never produce legacy frames.
+
+
 ## Enhancements
 
 * Support client-side throttling

@@ -84,6 +84,18 @@
   message was retried immediately instead of after `retry.backoff.max.ms`
   (#5646).
 
+### Transactional producer fixes
+
+* `abort_transaction()` no longer sends `EndTxn` when the coordinator did
+  not start the transaction, e.g. when every `AddPartitionsToTxn` request
+  failed with `CONCURRENT_TRANSACTIONS`. `EndTxn` then failed with a fatal
+  `INVALID_TXN_STATE` error (#4849, #5678).
+
+* `abort_transaction()` now completes an `AddPartitionsToTxn` request whose
+  outcome is unknown (still in flight, timed out or disconnected), retrying
+  it if needed, before deciding whether to send `EndTxn`, as the Java
+  producer does (#4849, #5678).
+
 ### Consumer fixes
 
 * Fix an integer overflow in the exponential backoff between heartbeat

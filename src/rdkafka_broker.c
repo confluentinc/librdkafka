@@ -1318,7 +1318,6 @@ static int rd_kafka_broker_resolve(rd_kafka_broker_t *rkb,
                                    const char *nodename,
                                    rd_bool_t reset_cached_addr) {
         const char *errstr;
-        int save_idx = -1;
 
         if (!*nodename && rkb->rkb_source == RD_KAFKA_LOGICAL) {
                 rd_kafka_broker_planned_fail(
@@ -1327,19 +1326,15 @@ static int rd_kafka_broker_resolve(rd_kafka_broker_t *rkb,
                 return -1;
         }
 
+        /* Replace an expired address list only once all its addresses were
+         * tried: a new list, reshuffled or of another size, could skip
+         * some of them. */
         if (rkb->rkb_rsal &&
             (reset_cached_addr ||
-             rkb->rkb_ts_rsal_last +
-                     (rkb->rkb_rk->rk_conf.broker_addr_ttl * 1000) <
-                 rd_clock())) {
-                /* Address list has expired. */
-
-                /* Save the address index to make sure we still round-robin
-                 * if we get the same address list back, unless the nodename
-                 * changed. */
-                if (!reset_cached_addr)
-                        save_idx = rkb->rkb_rsal->rsal_curr;
-
+             (rd_kafka_broker_addresses_exhausted(rkb) &&
+              rkb->rkb_ts_rsal_last +
+                      (rkb->rkb_rk->rk_conf.broker_addr_ttl * 1000) <
+                  rd_clock()))) {
                 rd_sockaddr_list_destroy(rkb->rkb_rsal);
                 rkb->rkb_rsal = NULL;
         }
@@ -1359,16 +1354,11 @@ static int rd_kafka_broker_resolve(rd_kafka_broker_t *rkb,
                         return -1;
                 } else {
                         rkb->rkb_ts_rsal_last = rd_clock();
-                        /* Continue at previous round-robin position, else
-                         * at the last entry: rd_sockaddr_list_next()
-                         * advances first, so the first address is tried
+                        /* rd_sockaddr_list_next() advances first: start at
+                         * the last entry so the first address is tried
                          * first and rd_kafka_broker_addresses_exhausted()
                          * is true once all were tried. */
-                        if (save_idx >= 0 && rkb->rkb_rsal->rsal_cnt > save_idx)
-                                rkb->rkb_rsal->rsal_curr = save_idx;
-                        else
-                                rkb->rkb_rsal->rsal_curr =
-                                    rkb->rkb_rsal->rsal_cnt - 1;
+                        rkb->rkb_rsal->rsal_curr = rkb->rkb_rsal->rsal_cnt - 1;
                 }
         }
 

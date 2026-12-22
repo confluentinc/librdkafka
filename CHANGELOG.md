@@ -33,7 +33,8 @@
   counted as down after its first failed address. With no other broker up,
   a re-bootstrap re-created it with a reshuffled address list before it
   tried the next one, so connecting could take several seconds. It's now
-  counted as down only after trying all its addresses.
+  counted as down only after trying all its addresses, and it resolves its
+  name again (`broker.address.ttl`) only once it tried all of them.
   Happening since 2.16.0 (#5730).
 
 * Fix building the self-contained static library with GNU ar when the

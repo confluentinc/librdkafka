@@ -1484,14 +1484,19 @@ static char do_test_next_address_ours[] = "next-address-test";
 
 static struct {
         mtx_t lock;
-        int attempts;     /**< Connection attempts to the host */
-        int rebootstraps; /**< Re-bootstrap sequences started */
-        int64_t up_ts;    /**< When a broker of the host became UP, or 0 */
+        rd_bool_t refuse_all; /**< Refuse every connection to the host */
+        rd_bool_t vary_count; /**< Alternate between 2 and 3 addresses */
+        int resolves;         /**< Resolutions of the host */
+        int attempts;         /**< Connection attempts to the host */
+        int rebootstraps;     /**< Re-bootstrap sequences started */
+        int attempts_before;  /**< Attempts before the first re-bootstrap */
+        int64_t up_ts;        /**< When a broker of the host became UP, or 0 */
 } do_test_next_address_state;
 
 /**
  * @brief Resolves DO_TEST_NEXT_ADDRESS_HOST to two addresses of the mock
- *        broker, and any other name as usual.
+ *        broker, or alternately two and three with `vary_count`, and any
+ *        other name as usual.
  */
 static int do_test_next_address_resolve_cb(const char *node,
                                            const char *service,
@@ -1499,7 +1504,7 @@ static int do_test_next_address_resolve_cb(const char *node,
                                            struct addrinfo **res,
                                            void *opaque) {
         struct addrinfo *ai = NULL;
-        int i;
+        int i, cnt = 2;
 
         if (!node) {
                 /* Free a list returned by a previous call. */
@@ -1519,7 +1524,14 @@ static int do_test_next_address_resolve_cb(const char *node,
         if (strcmp(node, DO_TEST_NEXT_ADDRESS_HOST))
                 return getaddrinfo(node, service, hints, res);
 
-        for (i = 0; i < 2; i++) {
+        mtx_lock(&do_test_next_address_state.lock);
+        if (do_test_next_address_state.vary_count &&
+            do_test_next_address_state.resolves % 2)
+                cnt = 3;
+        do_test_next_address_state.resolves++;
+        mtx_unlock(&do_test_next_address_state.lock);
+
+        for (i = 0; i < cnt; i++) {
                 struct addrinfo *a      = calloc(1, sizeof(*a));
                 struct sockaddr_in *sin = calloc(1, sizeof(*sin));
 
@@ -1541,7 +1553,8 @@ static int do_test_next_address_resolve_cb(const char *node,
 
 /**
  * @brief Refuses the first connection attempt to DO_TEST_NEXT_ADDRESS_HOST,
- *        as if its first address refused it.
+ *        as if its first address refused it, or every attempt with
+ *        `refuse_all`.
  */
 static int do_test_next_address_connect_cb(int sockfd,
                                            const struct sockaddr *addr,
@@ -1553,7 +1566,8 @@ static int do_test_next_address_connect_cb(int sockfd,
 
         if (!strncmp(id, DO_TEST_NEXT_ADDRESS_HOST, len) && id[len] == ':') {
                 mtx_lock(&do_test_next_address_state.lock);
-                fail = ++do_test_next_address_state.attempts == 1;
+                fail = ++do_test_next_address_state.attempts == 1 ||
+                       do_test_next_address_state.refuse_all;
                 mtx_unlock(&do_test_next_address_state.lock);
         }
         if (fail)
@@ -1572,7 +1586,8 @@ static int do_test_next_address_connect_cb(int sockfd,
 }
 
 /**
- * @brief Counts the re-bootstrap sequences and records when a broker of
+ * @brief Counts the re-bootstrap sequences, with the connection attempts
+ *        made when the first one started, and records when a broker of
  *        DO_TEST_NEXT_ADDRESS_HOST becomes UP.
  */
 static void do_test_next_address_log_cb(const rd_kafka_t *rk,
@@ -1583,32 +1598,45 @@ static void do_test_next_address_log_cb(const rd_kafka_t *rk,
         size_t len             = strlen(buf);
 
         mtx_lock(&do_test_next_address_state.lock);
-        if (strstr(buf, "Starting re-bootstrap sequence"))
-                do_test_next_address_state.rebootstraps++;
-        else if (!do_test_next_address_state.up_ts &&
-                 strstr(buf, DO_TEST_NEXT_ADDRESS_HOST ":") &&
-                 strstr(buf, "Broker changed state") && len >= sizeof(up) - 1 &&
-                 !strcmp(buf + len - (sizeof(up) - 1), up))
+        if (strstr(buf, "Starting re-bootstrap sequence")) {
+                if (!do_test_next_address_state.rebootstraps++)
+                        do_test_next_address_state.attempts_before =
+                            do_test_next_address_state.attempts;
+        } else if (!do_test_next_address_state.up_ts &&
+                   strstr(buf, DO_TEST_NEXT_ADDRESS_HOST ":") &&
+                   strstr(buf, "Broker changed state") &&
+                   len >= sizeof(up) - 1 &&
+                   !strcmp(buf + len - (sizeof(up) - 1), up))
                 do_test_next_address_state.up_ts = test_clock();
         mtx_unlock(&do_test_next_address_state.lock);
 }
 
 /**
  * @brief Creates a producer for \p bootstrap_servers that resolves and
- *        connects through the callbacks above.
+ *        connects through the callbacks above, with their \p refuse_all
+ *        and \p vary_count options. With \p vary_count, the addresses
+ *        expire right away (`broker.address.ttl` 0).
  */
 static rd_kafka_t *
-do_test_next_address_producer_new(const char *bootstrap_servers) {
+do_test_next_address_producer_new(const char *bootstrap_servers,
+                                  rd_bool_t refuse_all,
+                                  rd_bool_t vary_count) {
         const char *debug_contexts[2] = {"broker", NULL};
         rd_kafka_conf_t *conf;
 
         mtx_init(&do_test_next_address_state.lock, mtx_plain);
-        do_test_next_address_state.attempts     = 0;
-        do_test_next_address_state.rebootstraps = 0;
-        do_test_next_address_state.up_ts        = 0;
+        do_test_next_address_state.refuse_all      = refuse_all;
+        do_test_next_address_state.vary_count      = vary_count;
+        do_test_next_address_state.resolves        = 0;
+        do_test_next_address_state.attempts        = 0;
+        do_test_next_address_state.rebootstraps    = 0;
+        do_test_next_address_state.attempts_before = 0;
+        do_test_next_address_state.up_ts           = 0;
 
         test_conf_init(&conf, NULL, 30);
         test_conf_set(conf, "bootstrap.servers", bootstrap_servers);
+        if (vary_count)
+                test_conf_set(conf, "broker.address.ttl", "0");
         rd_kafka_conf_set_resolve_cb(conf, do_test_next_address_resolve_cb);
         rd_kafka_conf_set_connect_cb(conf, do_test_next_address_connect_cb);
         log_interceptor = test_conf_set_log_interceptor(
@@ -1695,7 +1723,8 @@ static void do_test_next_address_before_rebootstrap(rd_bool_t learned_broker) {
                 rd_snprintf(bootstrap_servers, sizeof(bootstrap_servers),
                             "%s:%d", DO_TEST_NEXT_ADDRESS_HOST, port);
         }
-        rk = do_test_next_address_producer_new(bootstrap_servers);
+        rk = do_test_next_address_producer_new(bootstrap_servers, rd_false,
+                                               rd_false);
 
         if (learned_broker) {
                 const struct rd_kafka_metadata *metadata;
@@ -1727,7 +1756,7 @@ static void do_test_next_address_after_rename(void) {
 
         mcluster = test_mock_cluster_new(1, &bootstraps);
         port     = atoi(strrchr(bootstraps, ':') + 1);
-        rk       = do_test_next_address_producer_new(bootstraps);
+        rk = do_test_next_address_producer_new(bootstraps, rd_false, rd_false);
 
         /* Learn the broker, then rename it. */
         TEST_CALL_ERR__(rd_kafka_metadata(rk, 0, NULL, &metadata, 5000));
@@ -1738,6 +1767,65 @@ static void do_test_next_address_after_rename(void) {
         rd_kafka_metadata_destroy(metadata);
 
         do_test_next_address_check(rk, mcluster);
+        SUB_TEST_PASS();
+}
+
+/**
+ * @brief A broker whose addresses all refuse connections counts as down
+ *        once it tried each of them, starting a re-bootstrap sequence.
+ *
+ * @param vary_count Each resolution returns one address more or less than
+ *        the previous one and the addresses expire right away: the broker
+ *        still tries all the addresses of its list before resolving again.
+ */
+static void do_test_next_address_all_refused(rd_bool_t vary_count) {
+        const char *bootstraps;
+        char bootstrap_servers[128];
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_t *rk;
+        int64_t abs_timeout;
+        int attempts, rebootstraps;
+
+        SUB_TEST_QUICK("%s", vary_count ? "address count varies"
+                                        : "same address count");
+
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        rd_snprintf(bootstrap_servers, sizeof(bootstrap_servers), "%s:%d",
+                    DO_TEST_NEXT_ADDRESS_HOST,
+                    atoi(strrchr(bootstraps, ':') + 1));
+        rk = do_test_next_address_producer_new(bootstrap_servers, rd_true,
+                                               vary_count);
+
+        abs_timeout = test_clock() + 10 * 1000 * 1000;
+        do {
+                rd_kafka_poll(rk, 100);
+                mtx_lock(&do_test_next_address_state.lock);
+                rebootstraps = do_test_next_address_state.rebootstraps;
+                mtx_unlock(&do_test_next_address_state.lock);
+        } while (!rebootstraps && test_clock() < abs_timeout);
+
+        rd_kafka_destroy(rk);
+        test_mock_cluster_destroy(mcluster);
+        rd_free(log_interceptor);
+        log_interceptor = NULL;
+
+        mtx_lock(&do_test_next_address_state.lock);
+        attempts = do_test_next_address_state.attempts_before;
+        mtx_unlock(&do_test_next_address_state.lock);
+        mtx_destroy(&do_test_next_address_state.lock);
+
+        TEST_SAY(
+            "%s: %d connection attempt(s) before the first re-bootstrap "
+            "sequence\n",
+            DO_TEST_NEXT_ADDRESS_HOST, attempts);
+        TEST_ASSERT(rebootstraps > 0,
+                    "Expected a re-bootstrap sequence within 10s once all "
+                    "the addresses of %s refused connections",
+                    DO_TEST_NEXT_ADDRESS_HOST);
+        TEST_ASSERT(attempts >= 2,
+                    "Expected the broker to try both its addresses before "
+                    "the re-bootstrap sequence, got %d attempt(s)",
+                    attempts);
         SUB_TEST_PASS();
 }
 
@@ -3355,6 +3443,8 @@ int main_0151_purge_brokers_mock(int argc, char **argv) {
         do_test_next_address_before_rebootstrap(rd_false);
         do_test_next_address_before_rebootstrap(rd_true);
         do_test_next_address_after_rename();
+        do_test_next_address_all_refused(rd_false);
+        do_test_next_address_all_refused(rd_true);
 
         do_test_kip899_rebootstrap_cases_variations();
 

@@ -2763,10 +2763,11 @@ static void rd_kafka_broker_reconnect_state_switch(rd_kafka_broker_t *rkb,
         rkb->rkb_ts_reconnect = snap.ts_reconnect;
         rkb->rkb_reconnect_backoff_ms =
             RD_MAX(rkb->rkb_reconnect_backoff_ms, snap.backoff_ms);
-        rd_rkb_dbg(rkb, BROKER, "RECONNECT",
-                   "Continuing the reconnect backoff of %s: next backoff "
-                   "%dms",
-                   nodename, rkb->rkb_reconnect_backoff_ms);
+        if (snap.ts_reconnect)
+                rd_rkb_dbg(rkb, BROKER, "RECONNECT",
+                           "Continuing the reconnect backoff of %s: next "
+                           "backoff %dms",
+                           nodename, rkb->rkb_reconnect_backoff_ms);
 }
 
 

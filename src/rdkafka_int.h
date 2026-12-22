@@ -605,10 +605,10 @@ struct rd_kafka_s {
 
                 /** The coordinator started, or may have started, the
                  *  current transaction: an AddPartitionsToTxn response
-                 *  returned NO_ERROR for at least one partition, or an
-                 *  AddOffsetsToTxn request returned NO_ERROR or failed
-                 *  locally (timeout, transport error) without a definite
-                 *  outcome.
+                 *  returned NO_ERROR for at least one partition or could
+                 *  not be parsed, or an AddOffsetsToTxn request returned
+                 *  NO_ERROR or failed locally (timeout, transport error)
+                 *  without a definite outcome.
                  *  EndTxn is only sent if it is set.
                  *  @locality rdkafka main thread */
                 rd_bool_t txn_started;

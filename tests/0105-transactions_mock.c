@@ -1314,12 +1314,9 @@ static void txn_produce_and_commit(rd_kafka_t *rk, const char *topic) {
  *        one, so that the number of requests is known. An \p err that is
  *        not retried fails the only request.
  *
- *        For errors such as CONCURRENT_TRANSACTIONS the coordinator never
- *        started the transaction, so abort_transaction() must not send
- *        EndTxn: a real broker would respond with a fatal INVALID_TXN_STATE.
- *        Other errors, such as NOT_COORDINATOR or an error not handled
- *        explicitly (TRANSACTION_ABORTABLE), do not tell whether the
- *        coordinator started the transaction, so EndTxn must be sent.
+ *        No request added the partition, so the coordinator never started
+ *        the transaction and abort_transaction() must not send EndTxn:
+ *        a real broker would respond with a fatal INVALID_TXN_STATE.
  */
 static void
 do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
@@ -1401,11 +1398,12 @@ do_test_txn_abort_after_addparts_broker_errors(rd_kafka_resp_err_t err) {
 
 /**
  * @brief Abort a transaction where the first AddPartitionsToTxn request
- *        timed out locally (the coordinator may have processed it) and
- *        the following ones failed with a broker error.
+ *        timed out locally and the following ones failed with a broker
+ *        error.
  *
- *        Since it is unknown whether the coordinator holds the transaction
- *        abort_transaction() must send EndTxn.
+ *        The timed out request is retried until the coordinator returns a
+ *        definite outcome. Here no request added the partition, so
+ *        abort_transaction() must not send EndTxn.
  */
 static void do_test_txn_abort_after_addparts_timeout(void) {
         rd_kafka_t *rk;
@@ -1430,14 +1428,15 @@ static void do_test_txn_abort_after_addparts_timeout(void) {
         /* All errors are set on the coordinator: once it has its own
          * AddPartitionsToTxn errors, errors set on the cluster are not used.
          * First AddPartitionsToTxn: delay the response beyond
-         * socket.timeout.ms so that it times out locally.
+         * socket.timeout.ms so that it times out locally. It is an error,
+         * so the partition is not added.
          * The following ones fail with a broker error: 3 retriable
          * CONCURRENT_TRANSACTIONS, then TOPIC_AUTHORIZATION_FAILED, which is
          * not retried, so that the number of requests is known. */
         TEST_CALL_ERR__(rd_kafka_mock_broker_push_request_error_rtts(
             mcluster, coord_id, RD_KAFKAP_AddPartitionsToTxn,
-            (int)exp_addparts_cnt, RD_KAFKA_RESP_ERR_NO_ERROR, 10000,
-            RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, 0,
+            (int)exp_addparts_cnt, RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS,
+            10000, RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, 0,
             RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, 0,
             RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, 0,
             RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED, 0));
@@ -1488,6 +1487,96 @@ static void do_test_txn_abort_after_addparts_timeout(void) {
 
 
 /**
+ * @brief Abort a transaction right after its AddPartitionsToTxn request
+ *        failed with a transport error, before the request is retried.
+ *
+ *        abort_transaction() must retry the request to know if the
+ *        coordinator started the transaction:
+ *        - \p retry_adds false: the retry fails with
+ *          TOPIC_AUTHORIZATION_FAILED, the partition was never added, so
+ *          EndTxn must not be sent. EndTxn is set to fail with
+ *          INVALID_TXN_STATE, as a real broker would respond.
+ *        - \p retry_adds true: the retry adds the partition, so EndTxn
+ *          must be sent.
+ */
+static void
+do_test_txn_abort_after_addparts_transport_error(rd_bool_t retry_adds) {
+        rd_kafka_t *rk;
+        rd_kafka_mock_cluster_t *mcluster;
+        const char *txnid             = "myTxnId";
+        const size_t exp_addparts_cnt = 2;
+        const size_t exp_endtxn_cnt   = retry_adds ? 1 : 0;
+        size_t addparts_cnt, endtxn_cnt;
+
+        SUB_TEST_QUICK("%s",
+                       retry_adds ? "retry adds the partition" : "retry fails");
+
+        rk = create_txn_producer(&mcluster, txnid, 3, NULL);
+
+        /* The message is purged on abort() */
+        test_curr->ignore_dr_err = rd_true;
+
+        TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 5000));
+
+        /* The first AddPartitionsToTxn closes the connection without
+         * adding the partition. */
+        if (retry_adds) {
+                rd_kafka_mock_push_request_errors(
+                    mcluster, RD_KAFKAP_AddPartitionsToTxn, 1,
+                    RD_KAFKA_RESP_ERR__TRANSPORT);
+        } else {
+                rd_kafka_mock_push_request_errors(
+                    mcluster, RD_KAFKAP_AddPartitionsToTxn, 2,
+                    RD_KAFKA_RESP_ERR__TRANSPORT,
+                    RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED);
+                rd_kafka_mock_push_request_errors(
+                    mcluster, RD_KAFKAP_EndTxn, 1,
+                    RD_KAFKA_RESP_ERR_INVALID_TXN_STATE);
+        }
+
+        rd_kafka_mock_start_request_tracking(mcluster);
+
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+
+        TEST_CALL_ERR__(rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC("mytopic"), RD_KAFKA_V_PARTITION(0),
+            RD_KAFKA_V_VALUE("hi", 2), RD_KAFKA_V_END));
+
+        /* Abort as soon as the first request is seen: the producer waits
+         * 500ms before retrying it. */
+        wait_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn, 1);
+
+        TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
+
+        addparts_cnt =
+            count_mock_requests(mcluster, RD_KAFKAP_AddPartitionsToTxn);
+        endtxn_cnt = count_mock_requests(mcluster, RD_KAFKAP_EndTxn);
+
+        TEST_SAY("%" PRIusz " AddPartitionsToTxn and %" PRIusz
+                 " EndTxn requests sent\n",
+                 addparts_cnt, endtxn_cnt);
+
+        TEST_ASSERT(addparts_cnt == exp_addparts_cnt,
+                    "Expected %" PRIusz
+                    " AddPartitionsToTxn requests, got %" PRIusz,
+                    exp_addparts_cnt, addparts_cnt);
+        TEST_ASSERT(endtxn_cnt == exp_endtxn_cnt,
+                    "Expected %" PRIusz " EndTxn request(s), got %" PRIusz,
+                    exp_endtxn_cnt, endtxn_cnt);
+
+        /* Remove the unused EndTxn error before the next transaction */
+        rd_kafka_mock_clear_request_errors(mcluster, RD_KAFKAP_EndTxn);
+
+        txn_produce_and_commit(rk, "mytopic");
+
+        rd_kafka_mock_stop_request_tracking(mcluster);
+        rd_kafka_destroy(rk);
+
+        SUB_TEST_PASS();
+}
+
+
+/**
  * @brief Abort a transaction while its AddPartitionsToTxn request is still
  *        in flight, the coordinator responding with \p err after a delay.
  *
@@ -1497,12 +1586,12 @@ static void do_test_txn_abort_after_addparts_timeout(void) {
  *        abort_transaction() must fail with a fatal error and not send
  *        EndTxn.
  *
- *        Otherwise it must only send EndTxn if the coordinator added the
- *        partition (\p err is NO_ERROR) or may have added it (any error
- *        other than CONCURRENT_TRANSACTIONS and INVALID_PRODUCER_ID_MAPPING
- *        here, e.g. NOT_COORDINATOR or an error not handled explicitly such
- *        as TRANSACTION_ABORTABLE): a real broker would respond to an EndTxn
- *        for a transaction it never started with a fatal INVALID_TXN_STATE.
+ *        A retriable \p err (CONCURRENT_TRANSACTIONS, NOT_COORDINATOR) is
+ *        retried until the coordinator returns a definite outcome: here the
+ *        retry adds the partition. EndTxn must only be sent if the
+ *        partition was added (NO_ERROR or a retriable \p err): a real broker
+ *        would respond to an EndTxn for a transaction it never started with
+ *        a fatal INVALID_TXN_STATE.
  *        If \p err requires an epoch bump (UNKNOWN_PRODUCER_ID,
  *        INVALID_PRODUCER_ID_MAPPING) the epoch must be bumped before
  *        abort_transaction() completes, as during the transaction.
@@ -1629,9 +1718,6 @@ static void do_test_txn_abort_addparts_inflight(rd_kafka_resp_err_t err,
                     "Expected %" PRIusz
                     " AddPartitionsToTxn request(s), got %" PRIusz,
                     exp_addparts_cnt, addparts_cnt);
-        /* Without waiting for the response abort_transaction() would
-         * send EndTxn whatever the response, since the in-flight request
-         * is counted. */
         TEST_ASSERT(endtxn_cnt == exp_endtxn_cnt,
                     "Expected %" PRIusz " EndTxn request(s), got %" PRIusz,
                     exp_endtxn_cnt, endtxn_cnt);
@@ -1956,7 +2042,8 @@ static void do_test_txn_abort_endtxn_controls(void) {
  *        The coordinator started the transaction, so abort_transaction()
  *        must send EndTxn even though the response contained an error.
  *        The first request fails with CONCURRENT_TRANSACTIONS, which does
- *        not count it, so EndTxn depends only on the retried request.
+ *        not add the partitions, so EndTxn depends only on the retried
+ *        request.
  */
 static void do_test_txn_abort_addparts_mixed_result(void) {
         rd_kafka_t *rk;
@@ -4918,6 +5005,9 @@ int main_0105_transactions_mock(int argc, char **argv) {
         do_test_txn_abort_addparts_mixed_result();
 
         do_test_txn_abort_after_addparts_timeout();
+
+        do_test_txn_abort_after_addparts_transport_error(rd_false);
+        do_test_txn_abort_after_addparts_transport_error(rd_true);
 
         do_test_txn_abort_addparts_inflight(
             RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, rd_false);

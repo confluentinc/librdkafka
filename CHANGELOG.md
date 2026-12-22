@@ -37,17 +37,15 @@
 
 ### Transactional producer fixes
 
-* `abort_transaction()` no longer sends `EndTxn` when it is known that no
-  partition was added to the transaction, e.g. when every
-  `AddPartitionsToTxn` request failed with `CONCURRENT_TRANSACTIONS`. The
-  coordinator had not started the transaction, so `EndTxn` failed with a
-  fatal `INVALID_TXN_STATE` error (#4849, #5678).
+* `abort_transaction()` no longer sends `EndTxn` when the coordinator did
+  not start the transaction, e.g. when every `AddPartitionsToTxn` request
+  failed with `CONCURRENT_TRANSACTIONS`. `EndTxn` then failed with a fatal
+  `INVALID_TXN_STATE` error (#4849, #5678).
 
-* `abort_transaction()` now waits for an in-flight `AddPartitionsToTxn`
-  response before deciding whether to send `EndTxn`. Previously it could
-  send `EndTxn` for a transaction the coordinator never started (fatal
-  `INVALID_TXN_STATE`), or skip it for one that was started, leaving the
-  transaction open until the coordinator timed it out (#4849, #5678).
+* `abort_transaction()` now completes an `AddPartitionsToTxn` request whose
+  outcome is unknown (still in flight, timed out or disconnected), retrying
+  it if needed, before deciding whether to send `EndTxn`, as the Java
+  producer does (#4849, #5678).
 
 ### Consumer fixes
 

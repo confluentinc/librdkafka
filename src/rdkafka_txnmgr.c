@@ -1035,6 +1035,9 @@ static void rd_kafka_txn_handle_AddPartitionsToTxn(rd_kafka_t *rk,
 err_parse:
         err = rkbuf->rkbuf_err;
         actions |= RD_KAFKA_ERR_ACTION_PERMANENT;
+        /* The response could not be read, so the coordinator may have
+         * added the partitions: send EndTxn on abort, as before. */
+        rk->rk_eos.txn_started = rd_true;
 
 done:
         /* Handle local request-level errors */
@@ -1148,10 +1151,10 @@ static void rd_kafka_txn_register_partitions(rd_kafka_t *rk) {
         rd_kafka_pid_t pid;
 
         /* Require operational state.
-         * While aborting, only a request without a definite outcome is
-         * sent again, so that abort_transaction() knows if the coordinator
-         * started the transaction: partitions not sent yet are not
-         * registered. */
+         * While aborting, a request without a definite outcome is sent
+         * again, so that abort_transaction() knows if the coordinator
+         * started the transaction. It also includes any partitions not
+         * sent yet. */
         rd_kafka_rdlock(rk);
         if (rk->rk_eos.txn_state == RD_KAFKA_TXN_STATE_BEGIN_ABORT &&
             rk->rk_eos.txn_addparts_unresolved)

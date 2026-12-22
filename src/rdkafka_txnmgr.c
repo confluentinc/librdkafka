@@ -1149,6 +1149,7 @@ static void rd_kafka_txn_register_partitions(rd_kafka_t *rk) {
         rd_kafka_resp_err_t err;
         rd_kafka_error_t *error;
         rd_kafka_pid_t pid;
+        rd_bool_t aborting;
 
         /* Require operational state.
          * While aborting, a request without a definite outcome is sent
@@ -1156,8 +1157,9 @@ static void rd_kafka_txn_register_partitions(rd_kafka_t *rk) {
          * started the transaction. It also includes any partitions not
          * sent yet. */
         rd_kafka_rdlock(rk);
-        if (rk->rk_eos.txn_state == RD_KAFKA_TXN_STATE_BEGIN_ABORT &&
-            rk->rk_eos.txn_addparts_unresolved)
+        aborting = rk->rk_eos.txn_state == RD_KAFKA_TXN_STATE_BEGIN_ABORT &&
+                   rk->rk_eos.txn_addparts_unresolved;
+        if (aborting)
                 error = NULL;
         else
                 error = rd_kafka_txn_require_state(
@@ -1173,8 +1175,11 @@ static void rd_kafka_txn_register_partitions(rd_kafka_t *rk) {
                 return;
         }
 
-        /* Get pid, checked later */
-        pid = rd_kafka_idemp_get_pid0(rk, RD_DONT_LOCK, rd_false);
+        /* Get pid, checked later.
+         * While aborting, an epoch bump may be waiting for the abort to
+         * finish: the current pid is then still used for this
+         * transaction, as for EndTxn. */
+        pid = rd_kafka_idemp_get_pid0(rk, RD_DONT_LOCK, aborting);
 
         rd_kafka_rdunlock(rk);
 

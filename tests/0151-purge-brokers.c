@@ -927,6 +927,17 @@ static int reconnect_refuse_nodename_connect_cb(int sockfd,
         return 0;
 }
 
+/**
+ * @brief Connect callback refusing every connection at once.
+ */
+static int reconnect_refuse_all_connect_cb(int sockfd,
+                                           const struct sockaddr *addr,
+                                           int addrlen,
+                                           const char *id,
+                                           void *opaque) {
+        return ECONNREFUSED;
+}
+
 /** @} */
 
 /**
@@ -934,7 +945,8 @@ static int reconnect_refuse_nodename_connect_cb(int sockfd,
  *        reconnect backoff, growing up to `reconnect.backoff.max.ms`, across
  *        the re-bootstrap sequences that start each time all brokers are
  *        down. The bootstrap brokers are the addresses of a destroyed mock
- *        cluster, so connections are refused at once.
+ *        cluster, and the connect callback refuses connections at once:
+ *        another test's mock cluster may be listening on a freed port.
  *
  * @param type Client type.
  * @param sparse_connections `enable.sparse.connections` value.
@@ -988,6 +1000,7 @@ do_test_reconnect_backoff_all_brokers_down(rd_kafka_type_t type,
                                    reconnect_backoff_max_ms);
         test_conf_set(conf, "enable.sparse.connections",
                       sparse_connections ? "true" : "false");
+        rd_kafka_conf_set_connect_cb(conf, reconnect_refuse_all_connect_cb);
         log_interceptor = test_conf_set_log_interceptor(
             conf, do_test_reconnect_backoff_all_brokers_down_log_cb,
             debug_contexts);

@@ -2071,9 +2071,14 @@ static int64_t do_test_reconnect_backoff_coordinator_ts(const int64_t *tsp) {
 static void
 do_test_reconnect_backoff_coordinator_moved(rd_bool_t different_host) {
         const int backoff_ms = 100, backoff_max_ms = 10000;
-        /* Enough attempts for the last wait to be much longer than the
-         * second between the coordinator queries that find the change. */
-        const int attempts_before     = 7;
+        const int attempts_before = 7;
+        /* The reconnect time set by the last of these attempts is at least
+         * 75% of its backoff (-25% jitter) after it: much longer than the
+         * second between the coordinator queries that find the change, even
+         * on a slow host. */
+        const int next_min_wait_ms =
+            (int)((backoff_ms << (attempts_before - 1)) * 0.75) -
+            250 /* timer slack */;
         const char *topic             = "coordinator_moved";
         const char *group             = "coordinator_moved";
         const char *debug_contexts[2] = {"broker", NULL};
@@ -2198,29 +2203,25 @@ do_test_reconnect_backoff_coordinator_moved(rd_bool_t different_host) {
                  different_host ? "moved" : "set back",
                  (t_change - t_last) / 1000, new_name,
                  (first_after - t_last) / 1000);
-        TEST_ASSERT((t_change - t_last) < (int64_t)(gap_last * 0.75),
+        TEST_ASSERT((t_change - t_last) / 1000 < next_min_wait_ms,
                     "Changed too late (%" PRId64
                     "ms after the last attempt) to tell whether the backoff "
                     "applies",
                     (t_change - t_last) / 1000);
         if (different_host)
-                TEST_ASSERT(first_after - t_last < (int64_t)(gap_last * 0.75),
+                TEST_ASSERT((first_after - t_last) / 1000 < next_min_wait_ms,
                             "Expected the first attempt to the new "
                             "coordinator's host before the old host's "
-                            "reconnect time (at least %" PRId64
-                            "ms after its last attempt), got it after "
-                            "%" PRId64 "ms",
-                            (int64_t)(gap_last * 0.75) / 1000,
-                            (first_after - t_last) / 1000);
+                            "reconnect time (at least %dms after its last "
+                            "attempt), got it after %" PRId64 "ms",
+                            next_min_wait_ms, (first_after - t_last) / 1000);
         else
-                TEST_ASSERT(first_after - t_last >= (int64_t)(gap_last * 0.75),
+                TEST_ASSERT((first_after - t_last) / 1000 >= next_min_wait_ms,
                             "Expected the coordinator set back to the same "
                             "host to continue its backoff (next attempt at "
-                            "least %" PRId64
-                            "ms after the last one), got an attempt after "
-                            "%" PRId64 "ms",
-                            (int64_t)(gap_last * 0.75) / 1000,
-                            (first_after - t_last) / 1000);
+                            "least %dms after the last one), got an attempt "
+                            "after %" PRId64 "ms",
+                            next_min_wait_ms, (first_after - t_last) / 1000);
 
         reconnect_ev_destroy();
         mtx_destroy(&do_test_coordinator_nodename.lock);

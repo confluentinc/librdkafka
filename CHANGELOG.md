@@ -11,6 +11,10 @@
   so they don't time out behind the connection that the broker has muted.
   Before, the client kept sending requests to that connection and they could
   time out behind it (#5675, #5681, #5696).
+* Allow building with a C-only toolchain by configuring CMake with
+  `-DWITH_CXX=OFF`, which skips the C++ library (`rdkafka++`), the C++
+  examples and the C++ tests. The C tests are still built. With mklove, use
+  `./configure --disable-cxx` (#4364).
 
 ## Upgrade considerations
 
@@ -35,6 +39,15 @@
   for the same endpoint, and a needed connection no longer skips it.
   Happening since 1.5.0, more often since 2.16.0 (#5695).
 
+* Fix building the self-contained static library with GNU ar when the
+  source directory path contains a character that ar's script parser
+  rejects, such as the `@` in an npm scoped package path (@maschwenk, #5657).
+
+* Issues: #5650.
+  Fix build failure on platforms without `fenv.h` (e.g., uClibc toolchains without FENV support).
+  `fenv.h` is now detected at configure time (`HAVE_FENV`) and only used by the histogram unit test when available.
+  Happening since 2.16.0.
+
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned
@@ -45,6 +58,11 @@
   `-Wignored-qualifiers` (enabled by `-Wextra`), so applications building with
   `-Wextra -Werror` failed to compile just by including the header
   (#5661).
+
+* Fix a stack overflow when parsing `DescribeAcls` and `DeleteAcls` responses
+  with many ACLs, which caused a crash on Alpine (musl) and a hang on macOS,
+  where thread stacks are small. The parsers used `alloca()` for each ACL; the
+  strings are now heap allocated and freed as each ACL is parsed (#5680).
 
 ### General fixes
 
@@ -96,6 +114,22 @@
   MessageSets in one Fetch response have decompressed to
   `receive.message.max.bytes`, the rest are read from the next Fetch
   response (#5672, @anabobillo3).
+
+* A consumer using the `classic` group protocol with a cooperative assignor
+  (`partition.assignment.strategy=cooperative-sticky`) now sends a
+  `LeaveGroupRequest` on `rd_kafka_consumer_close()` when its current
+  assignment is empty. There is nothing to revoke for such a member, so the
+  close path reached `rd_kafka_cgrp_revoke_all_rejoin()` and returned early
+  while terminating without ever acting on the pending leave, and the
+  coordinator only evicted the member after `session.timeout.ms`. Every
+  rebalance in the group stalled until then, and under the cooperative
+  protocol the partitions of any other member that left in that window stayed
+  unconsumed. The same consumer closed while holding partitions, without a
+  rebalance callback, also never sent a `LeaveGroupRequest`; it now leaves
+  once the revoke-time commit has completed. When closed while a revoke is
+  still pending, the leave is likewise deferred until after that commit.
+  Eager assignors and the KIP-848 `consumer` protocol were not affected.
+  Happening since 1.6.0 (#5613).
 
 
 # librdkafka v2.16.0

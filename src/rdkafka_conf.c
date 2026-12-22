@@ -169,6 +169,13 @@ struct rd_kafka_property {
         .unsupported = "OpenSSL >= 3.0.0 not available at build time"
 #endif
 
+#if WITH_SASL_OAUTHBEARER
+#define _UNSUPPORTED_SASL_OAUTHBEARER .unsupported = NULL
+#else
+#define _UNSUPPORTED_SASL_OAUTHBEARER                                          \
+        .unsupported = "SASL OAUTHBEARER not available at build time"
+#endif
+
 
 #if WITH_ZLIB
 #define _UNSUPPORTED_ZLIB .unsupported = NULL
@@ -395,7 +402,7 @@ static const struct rd_kafka_property rd_kafka_properties[] = {
 #endif
              },
              {0x400, "zstd", _UNSUPPORTED_ZSTD},
-             {0x800, "sasl_oauthbearer", _UNSUPPORTED_SSL},
+             {0x800, "sasl_oauthbearer", _UNSUPPORTED_SASL_OAUTHBEARER},
              {0x1000, "http", _UNSUPPORTED_HTTP},
              {0x2000, "oidc", _UNSUPPORTED_OIDC},
              {0, NULL}}},

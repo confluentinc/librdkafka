@@ -1186,10 +1186,13 @@ static void do_test_reconnect_backoff_after_reconnection(rd_bool_t stable) {
          * than backoff_max_ms in the past. */
         const int stable_ms  = 2 * backoff_max_ms + 1000;
         const int outage2_ms = stable ? 3000 : 2 * backoff_max_ms + 1000;
-        /* Starting again from backoff_ms, the first two waits are at most
-         * 150% of backoff_ms and of its double; continuing at the maximum,
-         * each wait is at least 75% of backoff_max_ms. */
-        const int fresh_max_wait_ms   = (int)(backoff_ms * 1.5) * 2 + 250;
+        /* Continuing at the maximum, each wait is at least 75% of
+         * backoff_max_ms. Starting again from backoff_ms, the first wait is
+         * shorter, even if it's the up to 1s (rd_kafka_max_block_ms) that a
+         * broker idles after a connection failed right away: the same broker
+         * retries then, not a re-created one, if a decommissioned broker
+         * that hasn't exited yet kept the failure from starting a
+         * re-bootstrap sequence. */
         const int capped_min_wait_ms  = (int)(backoff_max_ms * 0.75) - 250;
         const char *debug_contexts[2] = {"broker", NULL};
         char bootstrap_name[128];
@@ -1310,7 +1313,7 @@ static void do_test_reconnect_backoff_after_reconnection(rd_bool_t stable) {
                  (outage2_ts - reconnect_ts) / 1000, cnt,
                  (ts[1] - ts[0]) / 1000);
         if (stable)
-                TEST_ASSERT((ts[1] - ts[0]) / 1000 <= fresh_max_wait_ms,
+                TEST_ASSERT((ts[1] - ts[0]) / 1000 < capped_min_wait_ms,
                             "Expected the backoff to start again from "
                             "%dms after a connection that lasted longer than "
                             "%dms, got a first wait of %" PRId64 "ms",

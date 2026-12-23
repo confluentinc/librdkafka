@@ -42,8 +42,8 @@ void foo (void) {
 function install_source {
     local name=$1
     local destdir=$2
-    local ver=1.3.2
-    local checksum="bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16"
+    local ver=1.4
+    local checksum="02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
 
     echo "### Installing $name $ver from source to $destdir"
     if [[ ! -f Makefile ]]; then

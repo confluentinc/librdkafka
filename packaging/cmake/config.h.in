@@ -1,6 +1,7 @@
 #cmakedefine01 WITHOUT_OPTIMIZATION
 #cmakedefine01 ENABLE_DEVEL
 #cmakedefine01 ENABLE_REFCNT_DEBUG
+#cmakedefine01 WITH_CXX
 
 #cmakedefine01 HAVE_ATOMICS_32
 #cmakedefine01 HAVE_ATOMICS_32_ATOMIC
@@ -46,6 +47,7 @@
 #cmakedefine01 HAVE_STRNDUP
 #cmakedefine01 HAVE_RAND_R
 #cmakedefine01 HAVE_GETENTROPY
+#cmakedefine01 HAVE_FENV
 #cmakedefine01 HAVE_PTHREAD_SETNAME_GNU
 #cmakedefine01 HAVE_PTHREAD_SETNAME_DARWIN
 #cmakedefine01 HAVE_PTHREAD_SETNAME_FREEBSD

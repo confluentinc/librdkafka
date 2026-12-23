@@ -131,8 +131,10 @@ void foo (void) {
 
     # rapidjson (>=1.1.0) is used in tests to verify statistics data, not used
     # by librdkafka itself.
-    mkl_compile_check "rapidjson" "WITH_RAPIDJSON" disable CXX "" \
-                      "#include <rapidjson/schema.h>"
+    if [[ $WITH_CXX != n ]]; then
+        mkl_compile_check "rapidjson" "WITH_RAPIDJSON" disable CXX "" \
+                          "#include <rapidjson/schema.h>"
+    fi
 
     # Snappy support is built-in
     mkl_allvar_set WITH_SNAPPY WITH_SNAPPY y
@@ -224,6 +226,14 @@ void foo (void) {
 int foo (void) {
    char seed[16];
    return getentropy((void *)seed, sizeof(seed));
+}"
+
+    # Check if fenv.h is available (isn't on uClibc without FENV support)
+    mkl_compile_check "fenv" "HAVE_FENV" disable CC "" \
+"#include <fenv.h>
+int foo (void) {
+   feclearexcept(FE_DIVBYZERO | FE_INVALID);
+   return fetestexcept(FE_DIVBYZERO | FE_INVALID);
 }"
 
     # Check if strndup() is available (isn't on Solaris 10)

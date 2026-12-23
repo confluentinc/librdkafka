@@ -1,8 +1,7 @@
-LIBSUBDIRS=	src src-cpp
+LIBSUBDIRS=	src
 
 CHECK_FILES+=	CONFIGURATION.md \
-		examples/rdkafka_example examples/rdkafka_performance \
-		examples/rdkafka_example_cpp
+		examples/rdkafka_example examples/rdkafka_performance
 
 DOC_FILES+=	LICENSE LICENSES.txt INTRODUCTION.md README.md \
 		CONFIGURATION.md STATISTICS.md CHANGELOG.md
@@ -23,6 +22,11 @@ MKL_COPYRIGHT_SKIP?=^(tests|packaging|src/nanopb|src/opentelemetry)
 all: mklove-check libs CONFIGURATION.md check TAGS
 
 include mklove/Makefile.base
+
+ifneq ($(WITH_CXX),n)
+LIBSUBDIRS+=	src-cpp
+CHECK_FILES+=	examples/rdkafka_example_cpp
+endif
 
 libs:
 	@(for d in $(LIBSUBDIRS); do $(MAKE) -C $$d || exit $?; done)

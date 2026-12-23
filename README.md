@@ -132,6 +132,10 @@ If the version is out of date, please [create an issue or pull request](https://
       make
       sudo make install
 
+**NOTE**: Use `./configure --disable-cxx` to build with a C-only toolchain;
+          this skips the C++ library (librdkafka++) and the C++ examples
+          and tests.
+
 
 **NOTE**: See [README.win32](README.win32) for instructions how to build
           on Windows with Microsoft Visual Studio.

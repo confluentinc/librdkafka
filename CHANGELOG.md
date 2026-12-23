@@ -22,6 +22,18 @@ and vcpkg-based packages (#5711).
    held a crafted legacy frame. The source/autoconf builds no longer
    include them, and Kafka clients never produce legacy frames.
 
+Bundled zlib was upgraded from 1.3.2 to 1.4 for source/autoconf builds
+and vcpkg-based packages (#5712).
+
+ * zlib upgrade (1.3.2 → 1.4) addresses CVE-2026-85091 (buffer overflow in
+   non-blocking `gzwrite()`) and the other memory-safety fixes of zlib 1.4.
+   librdkafka only uses zlib's `deflate()` and `inflate()`, not the gzip file
+   functions, so CVE-2026-85091 doesn't affect librdkafka, but it can still
+   trigger automatic scanners.
+
+ * The zlib DLL in the Windows packages is now named `libz.dll` instead of
+   `z.dll`, following its new name in zlib 1.4.
+
 
 ## Enhancements
 

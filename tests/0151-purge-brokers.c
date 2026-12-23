@@ -1491,8 +1491,9 @@ static void do_test_reconnect_backoff_readded_broker(void) {
         SUB_TEST_PASS();
 }
 
-/** Host name that do_test_next_address_resolve_cb() resolves to two
- *  addresses, both the mock broker's. */
+/** Host name that do_test_next_address_resolve_cb() resolves to distinct
+ *  loopback addresses, 127.0.0.1, 127.0.0.2, ..., that
+ *  do_test_next_address_connect_cb() all connects to the mock broker. */
 #define DO_TEST_NEXT_ADDRESS_HOST "next-address-test.invalid"
 
 /** Marks the address lists returned by do_test_next_address_resolve_cb(). */
@@ -1504,15 +1505,18 @@ static struct {
         rd_bool_t vary_count; /**< Alternate between 2 and 3 addresses */
         int resolves;         /**< Resolutions of the host */
         int attempts;         /**< Connection attempts to the host */
+        unsigned int tried;   /**< Bit n set: 127.0.0.n was tried */
+        int tried_cnt;        /**< Distinct addresses tried */
         int rebootstraps;     /**< Re-bootstrap sequences started */
-        int attempts_before;  /**< Attempts before the first re-bootstrap */
+        int tried_before;     /**< Distinct addresses tried before the first
+                               *   re-bootstrap */
         int64_t up_ts;        /**< When a broker of the host became UP, or 0 */
 } do_test_next_address_state;
 
 /**
- * @brief Resolves DO_TEST_NEXT_ADDRESS_HOST to two addresses of the mock
- *        broker, or alternately two and three with `vary_count`, and any
- *        other name as usual.
+ * @brief Resolves DO_TEST_NEXT_ADDRESS_HOST to two distinct addresses, or
+ *        alternately two and three with `vary_count`, and any other name as
+ *        usual.
  */
 static int do_test_next_address_resolve_cb(const char *node,
                                            const char *service,
@@ -1553,7 +1557,7 @@ static int do_test_next_address_resolve_cb(const char *node,
 
                 sin->sin_family      = AF_INET;
                 sin->sin_port        = htons((unsigned short)atoi(service));
-                sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK + i);
                 a->ai_family         = AF_INET;
                 a->ai_socktype       = SOCK_STREAM;
                 a->ai_protocol       = IPPROTO_TCP;
@@ -1568,9 +1572,10 @@ static int do_test_next_address_resolve_cb(const char *node,
 }
 
 /**
- * @brief Refuses the first connection attempt to DO_TEST_NEXT_ADDRESS_HOST,
- *        as if its first address refused it, or every attempt with
- *        `refuse_all`.
+ * @brief Records which address of DO_TEST_NEXT_ADDRESS_HOST is tried, and
+ *        refuses the first connection attempt, as if its first address
+ *        refused it, or every attempt with `refuse_all`. The others connect
+ *        to the mock broker, at 127.0.0.1.
  */
 static int do_test_next_address_connect_cb(int sockfd,
                                            const struct sockaddr *addr,
@@ -1579,12 +1584,26 @@ static int do_test_next_address_connect_cb(int sockfd,
                                            void *opaque) {
         size_t len     = strlen(DO_TEST_NEXT_ADDRESS_HOST);
         rd_bool_t fail = rd_false;
+        struct sockaddr_in sin;
 
         if (!strncmp(id, DO_TEST_NEXT_ADDRESS_HOST, len) && id[len] == ':') {
+                unsigned int bit;
+
+                memcpy(&sin, addr, sizeof(sin));
+                bit = 1u << (ntohl(sin.sin_addr.s_addr) & 0x1f);
+
                 mtx_lock(&do_test_next_address_state.lock);
+                if (!(do_test_next_address_state.tried & bit)) {
+                        do_test_next_address_state.tried |= bit;
+                        do_test_next_address_state.tried_cnt++;
+                }
                 fail = ++do_test_next_address_state.attempts == 1 ||
                        do_test_next_address_state.refuse_all;
                 mtx_unlock(&do_test_next_address_state.lock);
+
+                sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                addr                = (const struct sockaddr *)&sin;
+                addrlen             = (int)sizeof(sin);
         }
         if (fail)
                 return ECONNREFUSED;
@@ -1602,8 +1621,8 @@ static int do_test_next_address_connect_cb(int sockfd,
 }
 
 /**
- * @brief Counts the re-bootstrap sequences, with the connection attempts
- *        made when the first one started, and records when a broker of
+ * @brief Counts the re-bootstrap sequences, with the distinct addresses
+ *        tried when the first one started, and records when a broker of
  *        DO_TEST_NEXT_ADDRESS_HOST becomes UP.
  */
 static void do_test_next_address_log_cb(const rd_kafka_t *rk,
@@ -1616,8 +1635,8 @@ static void do_test_next_address_log_cb(const rd_kafka_t *rk,
         mtx_lock(&do_test_next_address_state.lock);
         if (strstr(buf, "Starting re-bootstrap sequence")) {
                 if (!do_test_next_address_state.rebootstraps++)
-                        do_test_next_address_state.attempts_before =
-                            do_test_next_address_state.attempts;
+                        do_test_next_address_state.tried_before =
+                            do_test_next_address_state.tried_cnt;
         } else if (!do_test_next_address_state.up_ts &&
                    strstr(buf, DO_TEST_NEXT_ADDRESS_HOST ":") &&
                    strstr(buf, "Broker changed state") &&
@@ -1641,13 +1660,15 @@ do_test_next_address_producer_new(const char *bootstrap_servers,
         rd_kafka_conf_t *conf;
 
         mtx_init(&do_test_next_address_state.lock, mtx_plain);
-        do_test_next_address_state.refuse_all      = refuse_all;
-        do_test_next_address_state.vary_count      = vary_count;
-        do_test_next_address_state.resolves        = 0;
-        do_test_next_address_state.attempts        = 0;
-        do_test_next_address_state.rebootstraps    = 0;
-        do_test_next_address_state.attempts_before = 0;
-        do_test_next_address_state.up_ts           = 0;
+        do_test_next_address_state.refuse_all   = refuse_all;
+        do_test_next_address_state.vary_count   = vary_count;
+        do_test_next_address_state.resolves     = 0;
+        do_test_next_address_state.attempts     = 0;
+        do_test_next_address_state.rebootstraps = 0;
+        do_test_next_address_state.tried        = 0;
+        do_test_next_address_state.tried_cnt    = 0;
+        do_test_next_address_state.tried_before = 0;
+        do_test_next_address_state.up_ts        = 0;
 
         test_conf_init(&conf, NULL, 30);
         test_conf_set(conf, "bootstrap.servers", bootstrap_servers);
@@ -1665,13 +1686,13 @@ do_test_next_address_producer_new(const char *bootstrap_servers,
 /**
  * @brief Waits up to 10s for a broker of DO_TEST_NEXT_ADDRESS_HOST to be UP,
  *        destroys \p rk and \p mcluster, and checks that the broker
- *        connected after a refused first attempt, without any re-bootstrap
- *        sequence.
+ *        connected to another address after a refused first attempt,
+ *        without any re-bootstrap sequence.
  */
 static void do_test_next_address_check(rd_kafka_t *rk,
                                        rd_kafka_mock_cluster_t *mcluster) {
         int64_t abs_timeout = test_clock() + 10 * 1000 * 1000, up_ts;
-        int attempts, rebootstraps;
+        int attempts, tried, rebootstraps;
 
         do {
                 rd_kafka_poll(rk, 100);
@@ -1687,21 +1708,23 @@ static void do_test_next_address_check(rd_kafka_t *rk,
 
         mtx_lock(&do_test_next_address_state.lock);
         attempts     = do_test_next_address_state.attempts;
+        tried        = do_test_next_address_state.tried_cnt;
         rebootstraps = do_test_next_address_state.rebootstraps;
         mtx_unlock(&do_test_next_address_state.lock);
         mtx_destroy(&do_test_next_address_state.lock);
 
         TEST_SAY(
-            "%s: %d connection attempt(s), %d re-bootstrap sequence(s), "
-            "%s\n",
-            DO_TEST_NEXT_ADDRESS_HOST, attempts, rebootstraps,
+            "%s: %d connection attempt(s) to %d address(es), %d re-bootstrap "
+            "sequence(s), %s\n",
+            DO_TEST_NEXT_ADDRESS_HOST, attempts, tried, rebootstraps,
             up_ts ? "connected" : "not connected");
         TEST_ASSERT(up_ts, "Expected %s to connect within 10s",
                     DO_TEST_NEXT_ADDRESS_HOST);
-        TEST_ASSERT(attempts >= 2,
-                    "Expected a refused and a successful connection attempt, "
-                    "got %d attempt(s)",
-                    attempts);
+        TEST_ASSERT(tried >= 2,
+                    "Expected a refused and a successful connection attempt "
+                    "to two different addresses, got %d attempt(s) to %d "
+                    "address(es)",
+                    attempts, tried);
         TEST_ASSERT(rebootstraps == 0,
                     "Expected the broker to try its next address before "
                     "counting as down, without any re-bootstrap sequence, "
@@ -1800,7 +1823,7 @@ static void do_test_next_address_all_refused(rd_bool_t vary_count) {
         rd_kafka_mock_cluster_t *mcluster;
         rd_kafka_t *rk;
         int64_t abs_timeout;
-        int attempts, rebootstraps;
+        int tried, rebootstraps;
 
         SUB_TEST_QUICK("%s", vary_count ? "address count varies"
                                         : "same address count");
@@ -1826,22 +1849,22 @@ static void do_test_next_address_all_refused(rd_bool_t vary_count) {
         log_interceptor = NULL;
 
         mtx_lock(&do_test_next_address_state.lock);
-        attempts = do_test_next_address_state.attempts_before;
+        tried = do_test_next_address_state.tried_before;
         mtx_unlock(&do_test_next_address_state.lock);
         mtx_destroy(&do_test_next_address_state.lock);
 
         TEST_SAY(
-            "%s: %d connection attempt(s) before the first re-bootstrap "
-            "sequence\n",
-            DO_TEST_NEXT_ADDRESS_HOST, attempts);
+            "%s: %d distinct address(es) tried before the first "
+            "re-bootstrap sequence\n",
+            DO_TEST_NEXT_ADDRESS_HOST, tried);
         TEST_ASSERT(rebootstraps > 0,
                     "Expected a re-bootstrap sequence within 10s once all "
                     "the addresses of %s refused connections",
                     DO_TEST_NEXT_ADDRESS_HOST);
-        TEST_ASSERT(attempts >= 2,
+        TEST_ASSERT(tried >= 2,
                     "Expected the broker to try both its addresses before "
-                    "the re-bootstrap sequence, got %d attempt(s)",
-                    attempts);
+                    "the re-bootstrap sequence, got %d distinct address(es)",
+                    tried);
         SUB_TEST_PASS();
 }
 

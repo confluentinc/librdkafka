@@ -1,5 +1,18 @@
 # librdkafka v2.x.x (Unreleased)
 
+## Security considerations
+
+Bundled OpenSSL was upgraded: 3.5.8 → 3.5.10 (LTS) for source/autoconf
+builds, and 3.6.3 → 3.5.10 (LTS) for vcpkg-based packages. vcpkg moved back
+from the EOL 3.6 series to the 3.5 LTS series, so the vcpkg-based packages
+now use 3.5.10 too.
+
+ * OpenSSL upgrade (3.5.8 → 3.5.10) addresses CVE-2026-84782.
+
+ * OpenSSL upgrade for vcpkg-based packages (3.6.3 → 3.5.10) addresses
+   CVE-2026-75803 and CVE-2026-84782.
+
+
 ## Enhancements
 
 * Support client-side throttling
@@ -11,6 +24,10 @@
   so they don't time out behind the connection that the broker has muted.
   Before, the client kept sending requests to that connection and they could
   time out behind it (#5675, #5681, #5696).
+* Allow building with a C-only toolchain by configuring CMake with
+  `-DWITH_CXX=OFF`, which skips the C++ library (`rdkafka++`), the C++
+  examples and the C++ tests. The C tests are still built. With mklove, use
+  `./configure --disable-cxx` (#4364).
 
 ## Fixes
 
@@ -36,6 +53,11 @@
   `./configure --disable-c11threads` there was no way to build with the
   bundled tinycthread, which ThreadSanitizer builds need
   (@flarnexx, #5713).
+
+* Issues: #5650.
+  Fix build failure on platforms without `fenv.h` (e.g., uClibc toolchains without FENV support).
+  `fenv.h` is now detected at configure time (`HAVE_FENV`) and only used by the histogram unit test when available.
+  Happening since 2.16.0.
 
 ### Admin fixes
 
@@ -89,6 +111,22 @@
   backoff could become negative or restart from 1ms, so heartbeats were sent
   immediately or in quick bursts instead of after `retry.backoff.max.ms`.
   Happening since 2.4.0, and since 2.15.0 for share consumers (#5656).
+
+* A consumer using the `classic` group protocol with a cooperative assignor
+  (`partition.assignment.strategy=cooperative-sticky`) now sends a
+  `LeaveGroupRequest` on `rd_kafka_consumer_close()` when its current
+  assignment is empty. There is nothing to revoke for such a member, so the
+  close path reached `rd_kafka_cgrp_revoke_all_rejoin()` and returned early
+  while terminating without ever acting on the pending leave, and the
+  coordinator only evicted the member after `session.timeout.ms`. Every
+  rebalance in the group stalled until then, and under the cooperative
+  protocol the partitions of any other member that left in that window stayed
+  unconsumed. The same consumer closed while holding partitions, without a
+  rebalance callback, also never sent a `LeaveGroupRequest`; it now leaves
+  once the revoke-time commit has completed. When closed while a revoke is
+  still pending, the leave is likewise deferred until after that commit.
+  Eager assignors and the KIP-848 `consumer` protocol were not affected.
+  Happening since 1.6.0 (#5613).
 
 
 # librdkafka v2.16.0

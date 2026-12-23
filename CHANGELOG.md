@@ -26,6 +26,16 @@ and 8.21.0 → 8.24.0 for vcpkg-based packages.
    CVE-2026-111952, CVE-2026-111953, CVE-2026-111954, CVE-2026-115528,
    CVE-2026-115529, CVE-2026-124332, CVE-2026-124333, CVE-2026-124334,
    CVE-2026-124335, CVE-2026-125700 and CVE-2026-125701.
+Bundled zstd was upgraded from 1.5.7 to 1.6.0 for source/autoconf builds
+and vcpkg-based packages (#5711).
+
+ * zstd upgrade (1.5.7 → 1.6.0) addresses CVE-2026-124851 and fixes
+   out-of-bounds reads in the decoders of the legacy (pre-1.0) zstd
+   formats. The bundled 1.5.7 was built with these legacy decoders, so
+   `ZSTD_decompress()` ran them on a zstd-compressed message batch that
+   held a crafted legacy frame. The source/autoconf builds no longer
+   include them, and Kafka clients never produce legacy frames.
+
 
 ## Enhancements
 

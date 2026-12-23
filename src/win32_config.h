@@ -48,6 +48,7 @@
 #define WITH_PLUGINS          1
 #define WITH_HDRHISTOGRAM     1
 #endif
+#define HAVE_FENV 1
 #define SOLIB_EXT ".dll"
 
 /* Notice: Keep up to date */

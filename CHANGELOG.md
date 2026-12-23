@@ -2,19 +2,30 @@
 
 ## Security considerations
 
-Bundled libcurl was upgraded for both source/autoconf and vcpkg/Windows builds:
-libcurl 8.22.0 → 8.23.0 (source/autoconf), 8.21.0 → 8.23.0 (vcpkg).
+Bundled OpenSSL was upgraded: 3.5.8 → 3.5.10 (LTS) for source/autoconf
+builds, and 3.6.3 → 3.5.10 (LTS) for vcpkg-based packages. vcpkg moved back
+from the EOL 3.6 series to the 3.5 LTS series, so the vcpkg-based packages
+now use 3.5.10 too.
 
- * libcurl upgrade (8.22.0 → 8.23.0) addresses CVE-2026-92392 (HTTP/2 upload
-   use-after-free), CVE-2026-107929, CVE-2026-107928, CVE-2026-94266,
-   CVE-2026-94265, CVE-2026-92391, CVE-2026-92390, CVE-2026-92389,
-   CVE-2026-92388, CVE-2026-92387, CVE-2026-92386, CVE-2026-86415,
-   CVE-2026-86414, CVE-2026-86413, CVE-2026-87866, CVE-2026-87865,
-   CVE-2026-86412, CVE-2026-86410, CVE-2026-87863, CVE-2026-87862 and
-   CVE-2026-87861.
+ * OpenSSL upgrade (3.5.8 → 3.5.10) addresses CVE-2026-84782.
 
-   The vcpkg checkout used for Windows builds was moved to the 2026.10.16
-   release, which provides libcurl 8.23.0.
+ * OpenSSL upgrade for vcpkg-based packages (3.6.3 → 3.5.10) addresses
+   CVE-2026-75803 and CVE-2026-84782.
+
+Bundled libcurl was upgraded: 8.22.0 → 8.24.0 for source/autoconf builds,
+and 8.21.0 → 8.24.0 for vcpkg-based packages.
+
+ * libcurl upgrade (8.22.0 → 8.24.0) addresses CVE-2026-86410,
+   CVE-2026-86412, CVE-2026-86413, CVE-2026-86414, CVE-2026-86415,
+   CVE-2026-87861, CVE-2026-87862, CVE-2026-87863, CVE-2026-87865,
+   CVE-2026-87866, CVE-2026-92386, CVE-2026-92387, CVE-2026-92388,
+   CVE-2026-92389, CVE-2026-92390, CVE-2026-92391, CVE-2026-92392,
+   CVE-2026-94265, CVE-2026-94266, CVE-2026-107928, CVE-2026-107929,
+   CVE-2026-111480, CVE-2026-111481, CVE-2026-111482, CVE-2026-111483,
+   CVE-2026-111484, CVE-2026-111878, CVE-2026-111950, CVE-2026-111951,
+   CVE-2026-111952, CVE-2026-111953, CVE-2026-111954, CVE-2026-115528,
+   CVE-2026-115529, CVE-2026-124332, CVE-2026-124333, CVE-2026-124334,
+   CVE-2026-124335, CVE-2026-125700 and CVE-2026-125701.
 
 ## Enhancements
 
@@ -27,6 +38,10 @@ libcurl 8.22.0 → 8.23.0 (source/autoconf), 8.21.0 → 8.23.0 (vcpkg).
   so they don't time out behind the connection that the broker has muted.
   Before, the client kept sending requests to that connection and they could
   time out behind it (#5675, #5681, #5696).
+* Allow building with a C-only toolchain by configuring CMake with
+  `-DWITH_CXX=OFF`, which skips the C++ library (`rdkafka++`), the C++
+  examples and the C++ tests. The C tests are still built. With mklove, use
+  `./configure --disable-cxx` (#4364).
 
 ## Fixes
 
@@ -46,6 +61,11 @@ libcurl 8.22.0 → 8.23.0 (source/autoconf), 8.21.0 → 8.23.0 (vcpkg).
 * Fix building the self-contained static library with GNU ar when the
   source directory path contains a character that ar's script parser
   rejects, such as the `@` in an npm scoped package path (@maschwenk, #5657).
+
+* Issues: #5650.
+  Fix build failure on platforms without `fenv.h` (e.g., uClibc toolchains without FENV support).
+  `fenv.h` is now detected at configure time (`HAVE_FENV`) and only used by the histogram unit test when available.
+  Happening since 2.16.0.
 
 ### Admin fixes
 
@@ -99,6 +119,22 @@ libcurl 8.22.0 → 8.23.0 (source/autoconf), 8.21.0 → 8.23.0 (vcpkg).
   backoff could become negative or restart from 1ms, so heartbeats were sent
   immediately or in quick bursts instead of after `retry.backoff.max.ms`.
   Happening since 2.4.0, and since 2.15.0 for share consumers (#5656).
+
+* A consumer using the `classic` group protocol with a cooperative assignor
+  (`partition.assignment.strategy=cooperative-sticky`) now sends a
+  `LeaveGroupRequest` on `rd_kafka_consumer_close()` when its current
+  assignment is empty. There is nothing to revoke for such a member, so the
+  close path reached `rd_kafka_cgrp_revoke_all_rejoin()` and returned early
+  while terminating without ever acting on the pending leave, and the
+  coordinator only evicted the member after `session.timeout.ms`. Every
+  rebalance in the group stalled until then, and under the cooperative
+  protocol the partitions of any other member that left in that window stayed
+  unconsumed. The same consumer closed while holding partitions, without a
+  rebalance callback, also never sent a `LeaveGroupRequest`; it now leaves
+  once the revoke-time commit has completed. When closed while a revoke is
+  still pending, the leave is likewise deferred until after that commit.
+  Eager assignors and the KIP-848 `consumer` protocol were not affected.
+  Happening since 1.6.0 (#5613).
 
 
 # librdkafka v2.16.0

@@ -2005,8 +2005,8 @@ static void do_test_txn_abort_addparts_inflight_destroy(void) {
  *
  * @param abort_first If true, abort_transaction() is called before the
  *        response arrives and waits for it. With NOT_COORDINATOR the
- *        coordinator then changes while abort_transaction() waits: the
- *        retry must still be sent when the new coordinator is up.
+ *        coordinator is then looked up again while abort_transaction()
+ *        waits: the retry must still be sent once it is up again.
  */
 static void
 do_test_txn_abortable_error_then_addparts_response(rd_kafka_resp_err_t err,

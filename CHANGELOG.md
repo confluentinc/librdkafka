@@ -132,6 +132,13 @@ and vcpkg-based packages (#5711).
   Eager assignors and the KIP-848 `consumer` protocol were not affected.
   Happening since 1.6.0 (#5613).
 
+* Fix a `seek()` to an absolute offset being undone when it happened while
+  the offset lookup of an `assign()` to a logical offset (such as
+  `OFFSET_END`) was still in flight: the outdated lookup response started a
+  new lookup, which moved the fetch position away from the seek offset, so
+  the messages in between were never delivered.
+  Happening since 0.11.5 (#5698).
+
 
 # librdkafka v2.16.0
 

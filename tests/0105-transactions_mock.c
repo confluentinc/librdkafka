@@ -1999,25 +1999,34 @@ static void do_test_txn_abort_addparts_inflight_destroy(void) {
  *        - TOPIC_AUTHORIZATION_FAILED: the partition was not added, EndTxn
  *          must not be sent. EndTxn is set to fail with INVALID_TXN_STATE,
  *          as a real broker would respond.
- *        - CONCURRENT_TRANSACTIONS: abort_transaction() retries the request,
- *          the retry adds the partition, EndTxn must be sent.
+ *        - CONCURRENT_TRANSACTIONS, NOT_COORDINATOR: abort_transaction()
+ *          retries the request, the retry adds the partition, EndTxn must
+ *          be sent.
+ *
+ * @param abort_first If true, abort_transaction() is called before the
+ *        response arrives and waits for it. With NOT_COORDINATOR the
+ *        coordinator then changes while abort_transaction() waits: the
+ *        retry must still be sent when the new coordinator is up.
  */
 static void
-do_test_txn_abortable_error_then_addparts_response(rd_kafka_resp_err_t err) {
+do_test_txn_abortable_error_then_addparts_response(rd_kafka_resp_err_t err,
+                                                   rd_bool_t abort_first) {
         rd_kafka_t *rk;
         rd_kafka_mock_cluster_t *mcluster;
         const char *txnid      = "myTxnId";
         const int32_t coord_id = 1;
         const int rtt_ms       = 3000;
         const rd_bool_t exp_retry =
-            err == RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS;
+            err == RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS ||
+            err == RD_KAFKA_RESP_ERR_NOT_COORDINATOR;
         const size_t exp_addparts_cnt = exp_retry ? 2 : 1;
         const size_t exp_endtxn_cnt =
             err == RD_KAFKA_RESP_ERR_NO_ERROR || exp_retry ? 1 : 0;
         size_t addparts_cnt, endtxn_cnt;
         rd_ts_t ts_sent, remains_us;
 
-        SUB_TEST("%s", rd_kafka_err2name(err));
+        SUB_TEST("%s%s", rd_kafka_err2name(err),
+                 abort_first ? ", abort while waiting" : "");
 
         rk = create_txn_producer(&mcluster, txnid, 3, "message.timeout.ms",
                                  "1000", NULL);
@@ -2058,10 +2067,12 @@ do_test_txn_abortable_error_then_addparts_response(rd_kafka_resp_err_t err) {
                     "Expected the message to time out before the "
                     "AddPartitionsToTxn response");
 
-        /* Wait for the AddPartitionsToTxn response */
-        remains_us = ts_sent + (rtt_ms + 1000) * 1000 - test_clock();
-        if (remains_us > 0)
-                rd_usleep((int)remains_us, NULL);
+        if (!abort_first) {
+                /* Wait for the AddPartitionsToTxn response */
+                remains_us = ts_sent + (rtt_ms + 1000) * 1000 - test_clock();
+                if (remains_us > 0)
+                        rd_usleep((int)remains_us, NULL);
+        }
 
         TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
 
@@ -5144,11 +5155,13 @@ int main_0105_transactions_mock(int argc, char **argv) {
         do_test_txn_abort_addparts_inflight_destroy();
 
         do_test_txn_abortable_error_then_addparts_response(
-            RD_KAFKA_RESP_ERR_NO_ERROR);
+            RD_KAFKA_RESP_ERR_NO_ERROR, rd_false);
         do_test_txn_abortable_error_then_addparts_response(
-            RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED);
+            RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED, rd_false);
         do_test_txn_abortable_error_then_addparts_response(
-            RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS);
+            RD_KAFKA_RESP_ERR_CONCURRENT_TRANSACTIONS, rd_false);
+        do_test_txn_abortable_error_then_addparts_response(
+            RD_KAFKA_RESP_ERR_NOT_COORDINATOR, rd_true);
 
         do_test_txn_abort_after_addoffsets_failed(ADDOFFSETS_LATE_SUCCESS);
         do_test_txn_abort_after_addoffsets_failed(ADDOFFSETS_LOCAL_TIMEOUT);

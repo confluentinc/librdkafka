@@ -3291,9 +3291,18 @@ void rd_kafka_txn_coord_monitor_cb(rd_kafka_broker_t *rkb) {
                         rd_kafka_idemp_pid_fsm(rk);
 
                 } else if (rk->rk_eos.idemp_state ==
-                           RD_KAFKA_IDEMP_STATE_ASSIGNED) {
+                               RD_KAFKA_IDEMP_STATE_ASSIGNED ||
+                           (rk->rk_eos.idemp_state ==
+                                RD_KAFKA_IDEMP_STATE_WAIT_TXN_ABORT &&
+                            rk->rk_eos.txn_state ==
+                                RD_KAFKA_TXN_STATE_BEGIN_ABORT &&
+                            rk->rk_eos.txn_addparts_unresolved)) {
                         /* PID is already valid, continue transactional
-                         * operations by checking for partitions to register */
+                         * operations by checking for partitions to register.
+                         * While aborting with an epoch bump waiting for the
+                         * abort, the PID is still used to retry an
+                         * AddPartitionsToTxn request without a definite
+                         * outcome, see rd_kafka_txn_register_partitions(). */
                         rd_kafka_txn_schedule_register_partitions(rk,
                                                                   1 /*ASAP*/);
                 }

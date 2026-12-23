@@ -1,7 +1,7 @@
 # Set up vcpkg and install required packages.
-# Pinned to a vcpkg commit that ships OpenSSL 3.5.10 (LTS).
-# Replace with a release tag once vcpkg publishes one that includes it.
-$version = "d7174ea7ca8398c3aa270ce7d8e48470913fd71b"
+# Pinned to a vcpkg commit that ships OpenSSL 3.5.10 (LTS) and curl 8.24.0.
+# Replace with a release tag once vcpkg publishes one that includes them.
+$version = "d1d642fb45e8203675384f5c4863feecca0244d9"
 $vpkgHash=(Get-FileHash ".\librdkafka\vcpkg.json").Hash
 $cacheKey = "vcpkg-$version-$Env:triplet-$vpkgHash-$Env:CACHE_TAG"
 $librdkafkaPath = ".\librdkafka";

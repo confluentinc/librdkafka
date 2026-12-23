@@ -117,6 +117,16 @@ and vcpkg-based packages (#5711).
   message was retried immediately instead of after `retry.backoff.max.ms`
   (#5646).
 
+### Transactional producer fixes
+
+* Fix `abort_transaction()` failing with a fatal `INVALID_TXN_STATE` error
+  when an `AddPartitionsToTxn` request had not succeeded, e.g. after it
+  failed with `CONCURRENT_TRANSACTIONS`: `EndTxn` was sent for a
+  transaction the coordinator had not started. `abort_transaction()` now
+  first completes an `AddPartitionsToTxn` request whose outcome is
+  unknown, retrying it if needed as the Java producer does, and sends
+  `EndTxn` only if the coordinator started the transaction (#4849, #5678).
+
 ### Consumer fixes
 
 * Fix an integer overflow in the exponential backoff between heartbeat

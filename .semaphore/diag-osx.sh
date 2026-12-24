@@ -95,4 +95,6 @@ section "curl on the agent"
 command -v -a curl curl-config 2>/dev/null
 curl --version 2>&1 | head -2
 
+bash "$(dirname "$0")/diag-include-order.sh"
+
 section "done"

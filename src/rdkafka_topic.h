@@ -235,6 +235,23 @@ rd_kafka_topic_keep(rd_kafka_topic_t *rkt) {
         return rkt;
 }
 
+/**
+ * @brief Increase refcount of a topic object found in \c rk_topics, unless
+ *        its last reference is already gone.
+ *
+ * rd_kafka_topic_destroy_final() unlinks the topic from \c rk_topics after
+ * the refcount has reached 0, so a topic that is about to be freed can still
+ * be seen in the list and must not be used.
+ *
+ * @returns true if a reference was acquired, else false.
+ *
+ * @locks_required rd_kafka_*lock()
+ */
+static RD_INLINE RD_UNUSED rd_bool_t
+rd_kafka_topic_try_keep(rd_kafka_topic_t *rkt) {
+        return rd_refcnt_add_unless_zero(&rkt->rkt_refcnt) > 0;
+}
+
 void rd_kafka_topic_destroy_final(rd_kafka_topic_t *rkt);
 
 rd_kafka_topic_t *rd_kafka_topic_proper(rd_kafka_topic_t *app_rkt);

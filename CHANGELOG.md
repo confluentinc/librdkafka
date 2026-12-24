@@ -178,6 +178,15 @@ and vcpkg-based packages (#5712).
   Eager assignors and the KIP-848 `consumer` protocol were not affected.
   Happening since 1.6.0 (#5613).
 
+* Issues: #5740.
+  Fix an integer overflow in the metadata cache expiry time when
+  `metadata.max.age.ms` is above 2147483, which also happens when it is unset
+  and `topic.metadata.refresh.interval.ms` is above 715827. The result wrapped
+  to a wrong lifetime: for a max age of 2147484 to 4294967 ms, among other
+  ranges, cached entries expired as soon as they were inserted, so a KIP-848
+  `consumer` group protocol consumer never got any partition.
+  Happening since 0.9.4 (@shimonturjeman, #5740).
+
 
 # librdkafka v2.16.0
 

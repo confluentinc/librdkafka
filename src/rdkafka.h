@@ -4777,7 +4777,8 @@ rd_kafka_consumer_group_metadata(rd_kafka_t *rk);
 
 /**
  * @brief Create a new consumer group metadata object.
- *        This is typically only used for writing tests.
+ *        Use this for transactional offset commits with one producer
+ *        per input partition on brokers older than Apache Kafka 2.5.0.
  *
  * @param group_id The group id.
  *
@@ -11615,6 +11616,8 @@ rd_kafka_error_t *rd_kafka_begin_transaction(rd_kafka_t *rk);
  * @param cgmetadata The current consumer group metadata as returned by
  *                   rd_kafka_consumer_group_metadata() on the consumer
  *                   instance the provided offsets were consumed from.
+ *                   For brokers older than Apache Kafka 2.5.0, see
+ *                   rd_kafka_consumer_group_metadata_new().
  * @param timeout_ms Maximum time allowed to register the offsets on the broker.
  *
  * @remark This function must be called on the transactional producer instance,
@@ -11653,6 +11656,9 @@ rd_kafka_error_t *rd_kafka_begin_transaction(rd_kafka_t *rk);
  *          RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED if the producer is
  *          not authorized to write the consumer offsets to the group
  *          coordinator,
+ *          RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE if \p cgmetadata includes
+ *          group membership and the group coordinator does not support
+ *          TxnOffsetCommit v3 or later,
  *          RD_KAFKA_RESP_ERR__NOT_CONFIGURED if transactions have not been
  *          configured for the producer instance,
  *          RD_KAFKA_RESP_ERR__INVALID_ARG if \p rk is not a producer instance,

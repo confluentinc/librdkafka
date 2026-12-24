@@ -2732,6 +2732,78 @@ static void do_test_txns_send_offsets_concurrent_is_retried(void) {
 }
 
 
+static rd_bool_t is_txn_offset_commit(rd_kafka_mock_request_t *request,
+                                      void *opaque) {
+        return rd_kafka_mock_request_api_key(request) ==
+               RD_KAFKAP_TxnOffsetCommit;
+}
+
+/**
+ * @brief TxnOffsetCommit v0-v2 can only commit offsets by group id.
+ */
+static void do_test_txn_offset_commit_version(int16_t version,
+                                              rd_bool_t with_member) {
+        rd_kafka_mock_cluster_t *mcluster;
+        const char *bootstraps;
+        rd_kafka_conf_t *conf;
+        rd_kafka_t *rk;
+        rd_kafka_topic_partition_list_t *offsets;
+        rd_kafka_consumer_group_metadata_t *cgmetadata;
+        rd_kafka_error_t *error;
+
+        SUB_TEST_QUICK("v%d, with_member=%s", version, RD_STR_ToF(with_member));
+
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        TEST_CALL_ERR__(rd_kafka_mock_set_apiversion(
+            mcluster, RD_KAFKAP_TxnOffsetCommit, 0, version));
+        TEST_CALL_ERR__(rd_kafka_mock_topic_create(mcluster, "input", 1, 1));
+        rd_kafka_mock_start_request_tracking(mcluster);
+
+        test_conf_init(&conf, NULL, 30);
+        test_conf_set(conf, "bootstrap.servers", bootstraps);
+        test_conf_set(conf, "transactional.id", "txnid");
+        rk = test_create_handle(RD_KAFKA_PRODUCER, conf);
+        TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 5000));
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+
+        offsets = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(offsets, "input", 0)->offset = 1;
+        cgmetadata = with_member
+                         ? rd_kafka_consumer_group_metadata_new_with_genid(
+                               "group", 1, "member", NULL)
+                         : rd_kafka_consumer_group_metadata_new("group");
+        error =
+            rd_kafka_send_offsets_to_transaction(rk, offsets, cgmetadata, 5000);
+        if (with_member && version < 3) {
+                TEST_ASSERT(error, "Expected TxnOffsetCommit v%d to fail",
+                            version);
+                TEST_ASSERT(rd_kafka_error_code(error) ==
+                                    RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE &&
+                                rd_kafka_error_txn_requires_abort(error),
+                            "Expected abortable unsupported feature, got %s",
+                            rd_kafka_error_string(error));
+                rd_kafka_error_destroy(error);
+                TEST_ASSERT(!test_mock_get_matching_request_cnt(
+                                mcluster, is_txn_offset_commit, NULL),
+                            "Sent TxnOffsetCommit without group membership");
+                TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, 5000));
+        } else {
+                TEST_ASSERT(!error, "Failed to send offsets: %s",
+                            rd_kafka_error_string(error));
+                TEST_ASSERT(test_mock_get_matching_request_cnt(
+                                mcluster, is_txn_offset_commit, NULL),
+                            "Expected TxnOffsetCommit");
+                TEST_CALL_ERROR__(rd_kafka_commit_transaction(rk, 5000));
+        }
+
+        rd_kafka_consumer_group_metadata_destroy(cgmetadata);
+        rd_kafka_topic_partition_list_destroy(offsets);
+        rd_kafka_destroy(rk);
+        test_mock_cluster_destroy(mcluster);
+        SUB_TEST_PASS();
+}
+
+
 /**
  * @brief Verify that send_offsets_to_transaction() with no eligible offsets
  *        is handled properly - the call should succeed immediately and be
@@ -5078,6 +5150,10 @@ static void do_test_txn_rebootstrap_coordinator(void) {
 
 int main_0105_transactions_mock(int argc, char **argv) {
         TEST_SKIP_MOCK_CLUSTER(0);
+
+        do_test_txn_offset_commit_version(2, rd_true);
+        do_test_txn_offset_commit_version(2, rd_false);
+        do_test_txn_offset_commit_version(3, rd_true);
 
         do_test_txn_recoverable_errors();
 

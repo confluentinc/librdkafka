@@ -65,6 +65,19 @@ function install_source {
         return 1
     fi
 
+    # curl's configure turns every -I into -isystem, and on macOS clang searches
+    # /usr/local/include (e.g. Homebrew's OpenSSL) before -isystem dirs, so curl
+    # can be built against other OpenSSL headers than the bundled ones.
+    # Pass the bundled dir through CPATH (searched like -I) and drop it from
+    # CPPFLAGS: a dir given as both CPATH and -isystem is only searched as
+    # -isystem. Subshell so this does not leak into later mklove steps.
+    (
+    if [[ $MKL_DISTRO == osx ]]; then
+        local bundled_inc="-I${destdir}/usr/include"
+        export CPATH="${destdir}/usr/include${CPATH:+:$CPATH}"
+        export CPPFLAGS="${CPPFLAGS//"$bundled_inc"/}"
+    fi
+
     # Clear out LIBS to not interfer with lib detection process.
     LIBS="" ./configure \
 	--with-openssl \
@@ -89,6 +102,7 @@ function install_source {
 	--without-{librtmp,libidn2,winidn,nghttp2,nghttp3,ngtcp2,quiche,brotli,libpsl} &&
 	time make -j &&
 	make DESTDIR="${destdir}" prefix=/usr install
+    )
     local ret=$?
 
     if [[ $MKL_DISTRO == osx ]]; then

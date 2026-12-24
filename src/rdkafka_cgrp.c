@@ -2226,9 +2226,12 @@ static int rd_kafka_group_MemberMetadata_consumer_read(
                 rd_kafkap_str_t Topic;
                 char *topic_name;
                 rd_kafka_buf_read_str(rkbuf, &Topic);
-                RD_KAFKAP_STR_DUPA(&topic_name, &Topic);
+                /* Heap copy: alloca() in this loop grows the stack
+                 * with the number of subscribed topics. */
+                topic_name = RD_KAFKAP_STR_DUP(&Topic);
                 rd_kafka_topic_partition_list_add(
                     rkgm->rkgm_subscription, topic_name, RD_KAFKA_PARTITION_UA);
+                rd_free(topic_name);
         }
 
         rd_kafka_buf_read_kbytes(rkbuf, &UserData);
@@ -8362,6 +8365,86 @@ int unittest_member_metadata_serdes(void) {
 }
 
 
+#ifndef _WIN32
+#include <pthread.h>
+
+#define UT_MEMBER_METADATA_STACK_SIZE (128 * 1024) /* same as musl default */
+#define UT_MEMBER_METADATA_TOPIC_CNT  5000
+
+typedef struct ut_member_metadata_parse_s {
+        rd_kafka_group_member_t *rkgm;
+        const rd_kafkap_bytes_t *member_metadata;
+        int r;
+} ut_member_metadata_parse_t;
+
+static void *ut_member_metadata_parse_thread(void *arg) {
+        ut_member_metadata_parse_t *p = arg;
+
+        p->r = rd_kafka_group_MemberMetadata_consumer_read(NULL, p->rkgm,
+                                                           p->member_metadata);
+        return NULL;
+}
+
+/**
+ * @brief Parse a MemberMetadata with a long topic subscription
+ *        on a small thread stack.
+ */
+static int unittest_member_metadata_large_subscription(void) {
+        rd_list_t *topics = rd_list_new(UT_MEMBER_METADATA_TOPIC_CNT,
+                                        rd_kafka_topic_info_destroy_free);
+        rd_kafka_group_member_t *rkgm = rd_calloc(1, sizeof(*rkgm));
+        rd_kafkap_bytes_t *member_metadata;
+        ut_member_metadata_parse_t p = RD_ZERO_INIT;
+        pthread_attr_t attr;
+        pthread_t thr;
+        char topic_name[64];
+        int i, r;
+
+        RD_UT_SAY("MemberMetadata with %d topics on a %d byte stack",
+                  UT_MEMBER_METADATA_TOPIC_CNT, UT_MEMBER_METADATA_STACK_SIZE);
+
+        for (i = 0; i < UT_MEMBER_METADATA_TOPIC_CNT; i++) {
+                rd_snprintf(topic_name, sizeof(topic_name),
+                            "a_reasonably_named_topic_%05d", i);
+                rd_list_add(topics, rd_kafka_topic_info_new(topic_name, 1));
+        }
+
+        member_metadata = rd_kafka_consumer_protocol_member_metadata_new(
+            topics, NULL, 0, NULL, -1, NULL);
+
+        p.rkgm            = rkgm;
+        p.member_metadata = member_metadata;
+        p.r               = -1;
+
+        pthread_attr_init(&attr);
+        r = pthread_attr_setstacksize(&attr, UT_MEMBER_METADATA_STACK_SIZE);
+        RD_UT_ASSERT(r == 0, "pthread_attr_setstacksize failed: %d", r);
+        r = pthread_create(&thr, &attr, ut_member_metadata_parse_thread, &p);
+        RD_UT_ASSERT(r == 0, "pthread_create failed: %d", r);
+        pthread_join(thr, NULL);
+        pthread_attr_destroy(&attr);
+
+        RD_UT_ASSERT(p.r == 0, "MemberMetadata parsing failed");
+        RD_UT_ASSERT(
+            rkgm->rkgm_subscription->cnt == UT_MEMBER_METADATA_TOPIC_CNT,
+            "expected %d subscribed topics, got %d",
+            UT_MEMBER_METADATA_TOPIC_CNT, rkgm->rkgm_subscription->cnt);
+        RD_UT_ASSERT(!strcmp(rkgm->rkgm_subscription
+                                 ->elems[UT_MEMBER_METADATA_TOPIC_CNT - 1]
+                                 .topic,
+                             "a_reasonably_named_topic_04999"),
+                     "last subscribed topic should be correct");
+
+        rd_kafka_group_member_clear(rkgm);
+        rd_free(rkgm);
+        rd_kafkap_bytes_destroy(member_metadata);
+        rd_list_destroy(topics);
+
+        RD_UT_PASS();
+}
+#endif /* !_WIN32 */
+
+
 /**
  * @brief Consumer group unit tests
  */
@@ -8374,6 +8457,9 @@ int unittest_cgrp(void) {
         fails += unittest_map_to_list();
         fails += unittest_list_to_map();
         fails += unittest_member_metadata_serdes();
+#ifndef _WIN32
+        fails += unittest_member_metadata_large_subscription();
+#endif
 
         return fails;
 }

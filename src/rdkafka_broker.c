@@ -2843,6 +2843,9 @@ static int rd_kafka_broker_connect(rd_kafka_broker_t *rkb) {
                            sizeof(rkb->rkb_reconnect_nodename));
         rd_kafka_broker_unlock(rkb);
 
+        rd_strlcpy(rkb->rkb_connect_nodename, nodename,
+                   sizeof(rkb->rkb_connect_nodename));
+
         if (rd_kafka_broker_resolve(rkb, nodename, reset_cached_addr) == -1)
                 return -1;
 

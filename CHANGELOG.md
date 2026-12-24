@@ -69,6 +69,12 @@ and vcpkg-based packages (#5712).
 
 ### General fixes
 
+* Issues: #5727.
+  Fix intermittent "ssl3 ext invalid servername" errors: SNI and hostname
+  verification read the broker nodename again during SSL setup, after another
+  thread could have cleared or changed it, as happens to the coordinator
+  broker. The nodename the connection was made to is now used (#5727).
+
 * Fix the bundled zlib being built without optimisation, which slowed down
   gzip compression in self-contained builds. Happening since 1.4.0 (#5673).
 

@@ -743,7 +743,19 @@ int rd_kafka_transport_ssl_handshake(rd_kafka_transport_t *rktrans) {
                          strstr(errstr, "error:0A000086") /*openssl3*/ ||
                          strstr(errstr,
                                 "get_server_certificate:"
-                                "certificate verify failed"))
+                                "certificate verify failed")) {
+                        long int rl =
+                            SSL_get_verify_result(rktrans->rktrans_ssl);
+
+                        /* Add OpenSSL's reason: the CA certificates are only
+                         * one of the things that can be wrong. */
+                        if (rl != X509_V_OK) {
+                                size_t of = strlen(errstr);
+                                rd_snprintf(errstr + of, sizeof(errstr) - of,
+                                            ": %s",
+                                            X509_verify_cert_error_string(rl));
+                        }
+
                         extra =
                             ": broker certificate could not be verified, "
                             "verify that ssl.ca.location is correctly "
@@ -758,7 +770,7 @@ int rd_kafka_transport_ssl_handshake(rd_kafka_transport_t *rktrans) {
                             " (install ca-certificates package)"
 #endif
                             ;
-                else if (rd_kafka_transport_error_disconnected(errstr)) {
+                } else if (rd_kafka_transport_error_disconnected(errstr)) {
                         extra = ": connecting to a PLAINTEXT broker listener?";
                         /* Disconnects during handshake are most likely
                          * not due to SSL, but rather at the transport level */

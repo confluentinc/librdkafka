@@ -186,6 +186,13 @@ if(ENABLE_LZ4_EXT)
 endif()
 # }
 
+# C11 threads {
+# When off, the bundled tinycthread, which is built on pthreads, is used even
+# where the C library provides C11 threads. ThreadSanitizer needs this: it does
+# not see threads started by thrd_create, and crashes in them.
+option(ENABLE_C11THREADS "Use C11 threads when the C library provides them" ON)
+# }
+
 option(RDKAFKA_BUILD_STATIC "Build static rdkafka library" OFF)
 option(RDKAFKA_BUILD_EXAMPLES "Build examples" ON)
 option(RDKAFKA_BUILD_TESTS "Build tests" ON)

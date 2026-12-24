@@ -49,6 +49,14 @@ and vcpkg-based packages (#5712).
    `z.dll`, following its new name in zlib 1.4.
 
 
+## Upgrade considerations
+
+* `rd_kafka_Uuid_base64str()` now returns `-` and `_` where it returned `+` and
+  `/` before. If you have stored topic ids from an earlier version, replace
+  these characters before comparing them. The member ids that the client
+  generates for the `consumer` group protocol change in the same way (#5742).
+
+
 ## Enhancements
 
 * Support client-side throttling
@@ -89,6 +97,11 @@ and vcpkg-based packages (#5712).
   counted as down only after trying all its addresses, and it resolves its
   name again (`broker.address.ttl`) only once it tried all of them.
   Happening since 2.16.0 (#5730).
+
+* `rd_kafka_Uuid_base64str()` used the standard base64 alphabet, while Kafka
+  uses the URL-safe one. So a topic id with a `-` or `_` didn't match the one
+  shown by the broker and its tools, and Kafka couldn't parse it.
+  Happening since 2.3.0 (@yashsinha1702, #5742).
 
 * Fix building the self-contained static library with GNU ar when the
   source directory path contains a character that ar's script parser

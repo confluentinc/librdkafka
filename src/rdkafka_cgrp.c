@@ -1547,15 +1547,9 @@ done:
 /**
  * @brief Rejoin the group (KIP-848).
  */
-static void
-rd_kafka_cgrp_consumer_rejoin(rd_kafka_cgrp_t *rkcg, const char *fmt, ...) {
-        char reason[512];
-        va_list ap;
+static void rd_kafka_cgrp_consumer_rejoin(rd_kafka_cgrp_t *rkcg,
+                                          const char *reason) {
         char astr[128];
-
-        va_start(ap, fmt);
-        rd_vsnprintf(reason, sizeof(reason), fmt, ap);
-        va_end(ap);
 
         if (rkcg->rkcg_group_assignment)
                 rd_snprintf(astr, sizeof(astr), " with %d owned partition(s)",
@@ -1602,14 +1596,15 @@ static void rd_kafka_cgrp_rejoin(rd_kafka_cgrp_t *rkcg, const char *fmt, ...) {
         char reason[512];
         va_list ap;
         char astr[128];
-        if (rkcg->rkcg_group_protocol == RD_KAFKA_GROUP_PROTOCOL_CONSUMER) {
-                rd_kafka_cgrp_consumer_rejoin(rkcg, fmt, ap);
-                return;
-        }
 
         va_start(ap, fmt);
         rd_vsnprintf(reason, sizeof(reason), fmt, ap);
         va_end(ap);
+
+        if (rkcg->rkcg_group_protocol == RD_KAFKA_GROUP_PROTOCOL_CONSUMER) {
+                rd_kafka_cgrp_consumer_rejoin(rkcg, reason);
+                return;
+        }
 
         if (rkcg->rkcg_group_assignment)
                 rd_snprintf(astr, sizeof(astr), " with %d owned partition(s)",
@@ -8362,12 +8357,48 @@ int unittest_member_metadata_serdes(void) {
 }
 
 
+static void rejoin_log_cb(const rd_kafka_t *rk,
+                          int level,
+                          const char *fac,
+                          const char *buf) {
+        rd_bool_t *seen = rd_kafka_opaque(rk);
+
+        if (!strcmp(fac, "NOREJOIN") && strstr(buf, "reason 17 (50%)"))
+                *seen = rd_true;
+}
+
+static int unittest_consumer_rejoin_reason(void) {
+        rd_kafka_t rk         = {0};
+        rd_kafka_cgrp_t rkcg  = {0};
+        rd_kafkap_str_t group = RD_KAFKAP_STR_INITIALIZER_EMPTY;
+        rd_bool_t seen        = rd_false;
+
+        RD_UT_BEGIN();
+        rk.rk_conf.debug             = RD_KAFKA_DBG_CGRP;
+        rk.rk_conf.log_level         = LOG_DEBUG;
+        rk.rk_conf.log_cb            = rejoin_log_cb;
+        rk.rk_conf.opaque            = &seen;
+        rkcg.rkcg_rk                 = &rk;
+        rkcg.rkcg_group_id           = &group;
+        rkcg.rkcg_group_protocol     = RD_KAFKA_GROUP_PROTOCOL_CONSUMER;
+        rkcg.rkcg_current_assignment = rd_kafka_topic_partition_list_new(0);
+        rd_kafka_timers_init(&rk.rk_timers, &rk, NULL);
+
+        rd_kafka_cgrp_rejoin(&rkcg, "reason %d (%d%%)", 17, 50);
+
+        rd_kafka_timers_destroy(&rk.rk_timers);
+        rd_kafka_topic_partition_list_destroy(rkcg.rkcg_current_assignment);
+        RD_UT_ASSERT(seen, "Consumer rejoin lost the formatted reason");
+        RD_UT_PASS();
+}
+
 /**
  * @brief Consumer group unit tests
  */
 int unittest_cgrp(void) {
         int fails = 0;
 
+        fails += unittest_consumer_rejoin_reason();
         fails += unittest_consumer_group_metadata();
         fails += unittest_set_intersect();
         fails += unittest_set_subtract();

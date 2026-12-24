@@ -7323,12 +7323,13 @@ const char *rd_kafka_Uuid_base64str(const rd_kafka_Uuid_t *uuid) {
         in_base64.size = sizeof(uuid->most_significant_bits) +
                          sizeof(uuid->least_significant_bits);
 
-        out_base64_str = rd_base64_encode_str(&in_base64);
+        /* Kafka uses the URL-safe alphabet without padding for UUIDs. */
+        out_base64_str = rd_base64_encode_str_urlsafe(&in_base64);
         if (!out_base64_str)
                 return NULL;
 
         rd_strlcpy((char *)uuid->base64str, out_base64_str,
-                   23 /* Removing extra ('=') padding */);
+                   sizeof(uuid->base64str));
         rd_free(out_base64_str);
         return uuid->base64str;
 }

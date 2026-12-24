@@ -1791,6 +1791,10 @@ rd_kafka_message_delivery_count(const rd_kafka_message_t *rkmessage);
  *
  * @return base64 encoded string for the given UUID or NULL in case of some
  *         issue with the conversion or the conversion is not supported.
+ *
+ * @remark The URL-safe base64 alphabet is used, without padding. This is the
+ *         same string that Apache Kafka shows for the UUID, e.g. for a topic
+ *         id.
  */
 RD_EXPORT const char *rd_kafka_Uuid_base64str(const rd_kafka_Uuid_t *uuid);
 

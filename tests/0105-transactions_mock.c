@@ -3839,8 +3839,13 @@ static void do_test_out_of_order_seq(void) {
  *   4. restore the topic in metadata
  *   5. produce new msgs to topic, commit transaction.
  *   6. consume topic. All messages should be accounted for.
+ *
+ * @param exceed_propagation_time Keep the topic away until the client marks
+ *                                it as non-existent, rather than only for a
+ *                                shorter time that is seen as propagation.
  */
-static void do_test_topic_disappears_for_awhile(void) {
+static void
+do_test_topic_disappears_for_awhile(rd_bool_t exceed_propagation_time) {
         rd_kafka_t *rk, *c;
         rd_kafka_conf_t *c_conf;
         rd_kafka_mock_cluster_t *mcluster;
@@ -3851,11 +3856,15 @@ static void do_test_topic_disappears_for_awhile(void) {
         int msgcnt              = 0;
         const int partition_cnt = 10;
 
-        SUB_TEST_QUICK();
+        SUB_TEST_QUICK("%s topic.metadata.propagation.max.ms",
+                       exceed_propagation_time ? "longer than" : "within");
 
         rk = create_txn_producer(
             &mcluster, txnid, 1, "batch.num.messages", "3", "linger.ms", "100",
-            "topic.metadata.refresh.interval.ms", "2000", NULL);
+            "topic.metadata.refresh.interval.ms",
+            exceed_propagation_time ? "500" : "2000",
+            "topic.metadata.propagation.max.ms",
+            exceed_propagation_time ? "1000" : "30000", NULL);
 
         rd_kafka_mock_topic_create(mcluster, topic, partition_cnt, 1);
 
@@ -3901,11 +3910,16 @@ static void do_test_topic_disappears_for_awhile(void) {
 
                         rd_kafka_metadata_destroy(md);
 
-                        rd_sleep(2);
+                        rd_sleep(exceed_propagation_time ? 6 : 2);
 
                         TEST_SAY("Bringing topic back to life\n");
                         rd_kafka_mock_topic_set_error(
                             mcluster, topic, RD_KAFKA_RESP_ERR_NO_ERROR);
+
+                        /* Producing to a non-existent topic fails right
+                         * away: let the client see that it is back. */
+                        if (exceed_propagation_time)
+                                rd_sleep(3);
                 }
         }
 
@@ -5209,7 +5223,9 @@ int main_0105_transactions_mock(int argc, char **argv) {
 
         do_test_out_of_order_seq();
 
-        do_test_topic_disappears_for_awhile();
+        do_test_topic_disappears_for_awhile(rd_false);
+
+        do_test_topic_disappears_for_awhile(rd_true);
 
         do_test_disconnected_group_coord(rd_false);
 

@@ -1,4 +1,4 @@
-# librdkafka v2.x.x (Unreleased)
+# librdkafka v2.17.0
 
 ## Security considerations
 

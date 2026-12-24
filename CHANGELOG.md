@@ -155,6 +155,9 @@ and vcpkg-based packages (#5712).
 
 ### Consumer fixes
 
+* Bound retries of unsent OffsetCommit requests by the existing consumer-close
+  session budget, while preserving normal response and fatal-error handling.
+
 * Fix an integer overflow in the exponential backoff between heartbeat
   retries of the KIP-848 `consumer` group protocol and of share consumers:
   from the 32nd consecutive heartbeat without a successful response the

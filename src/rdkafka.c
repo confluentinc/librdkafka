@@ -1350,9 +1350,9 @@ rd_kafka_error_t *rd_kafka_share_destroy_flags(rd_kafka_share_t *rkshare,
  * Locality: rdkafka main thread or application thread during rd_kafka_new()
  */
 static void rd_kafka_destroy_internal(rd_kafka_t *rk) {
-        rd_kafka_topic_t *rkt, *rkt_tmp;
+        rd_kafka_topic_t *rkt;
         rd_kafka_broker_t *rkb;
-        rd_list_t wait_thrds, brokers_to_decommission;
+        rd_list_t wait_thrds, brokers_to_decommission, topics;
         thrd_t *thrd;
         int i;
 
@@ -1387,12 +1387,21 @@ static void rd_kafka_destroy_internal(rd_kafka_t *rk) {
         rd_kafka_wrlock(rk);
 
         rd_kafka_dbg(rk, ALL, "DESTROY", "Removing all topics");
-        /* Decommission all topics */
-        TAILQ_FOREACH_SAFE(rkt, &rk->rk_topics, rkt_link, rkt_tmp) {
-                rd_kafka_wrunlock(rk);
-                rd_kafka_topic_partitions_remove(rkt);
-                rd_kafka_wrlock(rk);
+        /* Decommission all topics.
+         * Broker threads may drop the last reference to a topic, and thus
+         * free it, while the lock is released: hold a reference to each. */
+        rd_list_init(&topics, rk->rk_topic_cnt, NULL);
+        TAILQ_FOREACH(rkt, &rk->rk_topics, rkt_link) {
+                if (rd_kafka_topic_try_keep(rkt))
+                        rd_list_add(&topics, rkt);
         }
+        rd_kafka_wrunlock(rk);
+        RD_LIST_FOREACH(rkt, &topics, i) {
+                rd_kafka_topic_partitions_remove(rkt);
+                rd_kafka_topic_destroy0(rkt);
+        }
+        rd_list_destroy(&topics);
+        rd_kafka_wrlock(rk);
 
         /* Decommission brokers.
          * `rd_kafka_broker_decommission` releases and reacquires

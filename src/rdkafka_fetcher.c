@@ -820,8 +820,10 @@ rd_kafka_fetch_reply_handle(rd_kafka_broker_t *rkb,
 
                 if (rd_kafka_buf_ApiVersion(request) > 12) {
                         rd_kafka_buf_read_uuid(rkbuf, &topic_id);
+                        rd_kafka_rdlock(rkb->rkb_rk);
                         rkt = rd_kafka_topic_find_by_topic_id(rkb->rkb_rk,
                                                               topic_id);
+                        rd_kafka_rdunlock(rkb->rkb_rk);
                         if (rkt)
                                 topic = *rkt->rkt_topic;
                 } else {
@@ -1661,7 +1663,9 @@ rd_kafka_share_fetch_reply_handle(rd_kafka_broker_t *rkb,
                 int j;
 
                 rd_kafka_buf_read_uuid(rkbuf, &topic_id);
+                rd_kafka_rdlock(rkb->rkb_rk);
                 rkt = rd_kafka_topic_find_by_topic_id(rkb->rkb_rk, topic_id);
+                rd_kafka_rdunlock(rkb->rkb_rk);
                 if (rkt)
                         topic = *rkt->rkt_topic;
 

@@ -351,6 +351,29 @@ static RD_INLINE RD_UNUSED int rd_refcnt_add0(rd_refcnt_t *R) {
 #define rd_refcnt_add0(R) rd_atomic32_add(R, 1)
 #endif
 
+/**
+ * @brief Increase the refcount unless it is 0, i.e., unless the object is
+ *        already being destroyed.
+ *
+ * @returns the new refcount, or 0 if the refcount was 0 and not increased.
+ */
+static RD_INLINE RD_UNUSED int rd_refcnt_add_unless_zero(rd_refcnt_t *R) {
+        int r;
+#ifdef RD_REFCNT_USE_LOCKS
+        mtx_lock(&R->lock);
+        r = R->v > 0 ? ++(R->v) : 0;
+        mtx_unlock(&R->lock);
+        return r;
+#else
+        do {
+                r = rd_atomic32_get(R);
+                if (r <= 0)
+                        return 0;
+        } while (!rd_atomic32_cas(R, r, r + 1));
+        return r + 1;
+#endif
+}
+
 static RD_INLINE RD_UNUSED int rd_refcnt_sub0(rd_refcnt_t *R) {
         int r;
 #ifdef RD_REFCNT_USE_LOCKS

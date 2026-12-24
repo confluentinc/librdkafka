@@ -115,6 +115,12 @@ and vcpkg-based packages (#5712).
   where thread stacks are small. The parsers used `alloca()` for each ACL; the
   strings are now heap allocated and freed as each ACL is parsed (#5680).
 
+* Fix `DescribeUserScramCredentials` and `AlterUserScramCredentials` results
+  whose user name or error message could carry trailing bytes read past the
+  end of the field in the response, a crash on a null user name or
+  credentials list, and an invalid free when `DescribeUserScramCredentials`
+  fails with a request-level error (#5653, @anabobillo3).
+
 ### General fixes
 
 * Issues: #5630.
@@ -186,6 +192,10 @@ and vcpkg-based packages (#5712).
   ranges, cached entries expired as soon as they were inserted, so a KIP-848
   `consumer` group protocol consumer never got any partition.
   Happening since 0.9.4 (@shimonturjeman, #5740).
+
+* Fix the member id of a `ConsumerGroupHeartbeat` or `ShareGroupHeartbeat`
+  response being read past the end of the field in the response buffer
+  (#5653, @anabobillo3).
 
 
 # librdkafka v2.16.0

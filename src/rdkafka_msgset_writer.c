@@ -821,21 +821,29 @@ static int rd_kafka_msgset_writer_write_msgq(rd_kafka_msgset_writer_t *msetw,
                    (size_t)msetw->msetw_rkb->rkb_rk->rk_conf.batch_size);
         rd_ts_t MaxTimestamp = 0;
         rd_kafka_msg_t *rkm;
-        int msgcnt        = 0;
-        const rd_ts_t now = rd_clock();
+        int msgcnt                  = 0;
+        const rd_ts_t now           = rd_clock();
+        rd_kafka_msgq_t unsupported = RD_KAFKA_MSGQ_INITIALIZER(unsupported);
 
         /* Acquire BaseTimestamp from first message. */
         rkm = TAILQ_FIRST(&rkmq->rkmq_msgs);
         rd_kafka_assert(NULL, rkm);
         msetw->msetw_firstmsg.timestamp = rkm->rkm_timestamp;
 
-        rd_kafka_msgbatch_set_first_msg(msetw->msetw_batch, rkm);
-
         /*
          * Write as many messages as possible until buffer is full
          * or limit reached.
          */
         do {
+                /* MsgVersion 0 and 1 have no place for headers: fail such
+                 * a message rather than sending it without them. */
+                if (unlikely(msetw->msetw_MsgVersion < 2 && rkm->rkm_headers &&
+                             rd_kafka_header_cnt(rkm->rkm_headers) > 0)) {
+                        rd_kafka_msgq_deq(rkmq, rkm, 1);
+                        rd_kafka_msgq_enq(&unsupported, rkm);
+                        continue;
+                }
+
                 if (unlikely(msetw->msetw_batch->last_msgid &&
                              msetw->msetw_batch->last_msgid <
                                  rkm->rkm_u.producer.msgid)) {
@@ -882,6 +890,10 @@ static int rd_kafka_msgset_writer_write_msgq(rd_kafka_msgset_writer_t *msetw,
                         break;
                 }
 
+                if (unlikely(msgcnt == 0))
+                        rd_kafka_msgbatch_set_first_msg(msetw->msetw_batch,
+                                                        rkm);
+
                 /* Move message to buffer's queue */
                 rd_kafka_msgq_deq(rkmq, rkm, 1);
                 rd_kafka_msgq_enq(&msetw->msetw_batch->msgq, rkm);
@@ -904,6 +916,20 @@ static int rd_kafka_msgset_writer_write_msgq(rd_kafka_msgset_writer_t *msetw,
         } while ((rkm = TAILQ_FIRST(&rkmq->rkmq_msgs)));
 
         msetw->msetw_MaxTimestamp = MaxTimestamp;
+
+        if (unlikely(rd_kafka_msgq_len(&unsupported) > 0)) {
+                rd_rkb_log(rkb, LOG_WARNING, "PRODUCE",
+                           "%.*s [%" PRId32
+                           "]: "
+                           "failing %d message(s) with headers: "
+                           "headers are not supported by MsgVersion %d",
+                           RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
+                           rktp->rktp_partition,
+                           rd_kafka_msgq_len(&unsupported),
+                           msetw->msetw_MsgVersion);
+                rd_kafka_dr_msgq(rktp->rktp_rkt, &unsupported,
+                                 RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE);
+        }
 
         /* Idempotent Producer:
          * When reconstructing a batch to retry make sure

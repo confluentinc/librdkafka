@@ -335,10 +335,13 @@ class HeadersImpl : public Headers {
     std::vector<Headers::Header> headers;
     size_t idx = 0;
     const char *name;
+    size_t name_size;
     const void *valuep;
     size_t size;
-    while (!rd_kafka_header_get_all(headers_, idx++, &name, &valuep, &size)) {
-      headers.push_back(Headers::Header(name, valuep, size));
+    while (!rd_kafka_header_get_all_with_name_size(
+        headers_, idx++, &name, &name_size, &valuep, &size)) {
+      headers.push_back(
+          Headers::Header(std::string(name, name_size), valuep, size));
     }
     return headers;
   }

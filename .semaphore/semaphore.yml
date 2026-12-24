@@ -32,38 +32,25 @@ global_job_config:
       value: '13'
 
 blocks:
+  # DIAGNOSTIC BRANCH, DO NOT MERGE.
+  # Debugging the bundled libcurl build failure of the OSX x64 job in the
+  # v2.17.0-RC1 pipeline (undefined _ASN1_STRING_get_length). The two OSX blocks
+  # below run on every build instead of only on release tags, and every other
+  # block is skipped to keep the run short.
   - name: 'OSX arm64/m1'
     dependencies: []
-    run:
-      when: "tag =~ '^v[0-9]\\.'"
     task:
       agent:
         machine:
           type: s1-macos-15-arm64-8
-      env_vars:
-        - name: ARTIFACT_KEY
-          value: p-librdkafka__plat-osx__arch-arm64__lnk-all
-      epilogue:
-        commands:
-          - '[[ -z $SEMAPHORE_GIT_TAG_NAME ]] || artifact push workflow artifacts/ --destination artifacts/${ARTIFACT_KEY}/'
       jobs:
-        - name: 'Build'
+        - name: 'Diagnostics (baseline, no build)'
           commands:
-            - ./configure --install-deps --source-deps-only --enable-static --disable-lz4-ext --enable-strip
-            - make -j all examples check
-            - examples/rdkafka_example -X builtin.features
-            - otool -L src/librdkafka.dylib
-            - otool -L src-cpp/librdkafka++.dylib
-            - make -j -C tests build
-            - make -C tests run_local_quick
-            - DESTDIR="$PWD/dest" make install
-            - (cd dest && tar cvzf ../artifacts/librdkafka.tgz .)
+            - bash .semaphore/diag-osx.sh
 
 
   - name: 'OSX x64'
     dependencies: []
-    run:
-      when: "tag =~ '^v[0-9]\\.'"
     task:
       agent:
         machine:
@@ -75,9 +62,12 @@ blocks:
         commands:
           - '[[ -z $SEMAPHORE_GIT_TAG_NAME ]] || artifact push workflow artifacts/ --destination artifacts/${ARTIFACT_KEY}/'
       jobs:
+        - name: 'Diagnostics'
+          commands:
+            - bash .semaphore/diag-osx.sh
         - name: 'Build'
           commands:
-            - ./configure --install-deps --source-deps-only --enable-static --disable-lz4-ext --enable-strip
+            - './configure --install-deps --source-deps-only --enable-static --disable-lz4-ext --enable-strip || { bash .semaphore/diag-libcurl-failure.sh; exit 1; }'
             - make -j all examples check
             - examples/rdkafka_example -X builtin.features
             - otool -L src/librdkafka.dylib
@@ -93,7 +83,7 @@ blocks:
     skip:
       # Skip for release tags, we don't want style checks
       # to fail the release build.
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "true"
     task:
       agent:
         machine:
@@ -104,6 +94,8 @@ blocks:
             - packaging/tools/run-in-docker.sh test-runner-arm64-${CACHE_TAG} packaging/tools/run-style-check.sh
 
   - name: 'Build documentation'
+    skip:
+      when: "true"
     dependencies: []
     task:
       agent:
@@ -122,7 +114,7 @@ blocks:
     skip:
       # Skip for release tags, we don't want flaky CI tests
       # to fail the release build.
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "true"
     task:
       agent:
         machine:
@@ -146,7 +138,7 @@ blocks:
   - name: 'Linux Ubuntu amd64: share consumer tests'
     dependencies: []
     skip:
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "true"
     task:
       agent:
         machine:
@@ -166,7 +158,7 @@ blocks:
   - name: 'Linux Ubuntu amd64: share consumer telemetry'
     dependencies: []
     skip:
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "true"
     task:
       agent:
         machine:
@@ -189,7 +181,7 @@ blocks:
   - name: 'Linux Ubuntu aarch64: share consumer tests'
     dependencies: []
     skip:
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "true"
     task:
       agent:
         machine:
@@ -230,7 +222,7 @@ blocks:
   - name: 'Linux Ubuntu amd64: Share Consumer Single Broker Tests'
     dependencies: []
     skip:
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "true"
     task:
       agent:
         machine:
@@ -256,7 +248,7 @@ blocks:
   - name: 'Windows MSVC: share consumer tests'
     dependencies: []
     skip:
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "true"
     task:
       agent:
         machine:
@@ -310,7 +302,7 @@ blocks:
   - name: 'Linux x64: release artifact docker builds'
     dependencies: []
     run:
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "false"
     task:
       agent:
         machine:
@@ -354,7 +346,7 @@ blocks:
   - name: 'Linux arm64: release artifact docker builds'
     dependencies: []
     run:
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "false"
     task:
       agent:
         machine:
@@ -397,7 +389,7 @@ blocks:
   - name: 'Linux s390x: release artifact docker builds'
     dependencies: []
     run:
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "false"
     task:
       agent:
         machine:
@@ -419,7 +411,7 @@ blocks:
   - name: 'Windows x64: MinGW-w64'
     dependencies: []
     run:
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "false"
     task:
       agent:
         machine:
@@ -454,7 +446,7 @@ blocks:
   - name: 'Windows x64: Windows SDK 10.0 / MSVC v142 / VS 2019'
     dependencies: []
     run:
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "false"
     task:
       agent:
         machine:
@@ -506,7 +498,7 @@ blocks:
       - 'Windows x64: MinGW-w64'
       - 'Windows x64: Windows SDK 10.0 / MSVC v142 / VS 2019'
     run:
-      when: "tag =~ '^v[0-9]\\.'"
+      when: "false"
     task:
       agent:
         machine:
@@ -546,10 +538,7 @@ blocks:
 promotions:
   - name: Run local tests on all architectures and integration tests
     pipeline_file: semaphore-integration.yml
-    auto_promote_on:
-      - result: passed
-        branch:
-        - "master"
+    # auto_promote_on disabled on the diagnostic branch
   # Manual promotion only, the auto promotion on master happens after 
   # integration tests pass.
   - name: Run all tests

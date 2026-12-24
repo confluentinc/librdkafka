@@ -393,6 +393,158 @@ static size_t ut_build_valid_msgset_v2(char *buf,
 /**@}*/
 
 
+static int unittest_msgset_empty_share_fetch(void) {
+        rd_kafka_share_t *rkshare = ut_create_test_share_consumer();
+        rd_kafka_toppar_t *rktp;
+        rd_kafka_q_t *response_q;
+        rd_kafka_buf_t *rkbuf;
+        struct rd_kafka_toppar_ver tver = {0};
+        rd_kafka_resp_err_t err;
+        char *buf  = rd_calloc(1, 256);
+        size_t len = ut_build_valid_msgset_v2(buf, 10, 0, NULL, NULL);
+
+        RD_UT_ASSERT(rkshare, "Failed to create share consumer");
+        rktp = ut_create_mock_toppar(rkshare->rkshare_rk, "empty-fetch", 0);
+        RD_UT_ASSERT(rktp, "Failed to create toppar");
+        response_q = rd_kafka_q_new(rkshare->rkshare_rk);
+        rktp->rktp_offsets.fetch_pos.offset = RD_KAFKA_OFFSET_INVALID;
+        rktp->rktp_fetch_msg_max_bytes      = 1024;
+        rkbuf            = rd_kafka_buf_new_shadow(buf, len, rd_free);
+        rkbuf->rkbuf_rkb = rd_kafka_broker_internal(rkshare->rkshare_rk);
+
+        err = rd_kafka_share_msgset_parse(rkbuf, rktp, NULL, &tver, response_q);
+        RD_UT_ASSERT(!err, "Unexpected parse error: %s", rd_kafka_err2str(err));
+        RD_UT_ASSERT(rktp->rktp_fetch_msg_max_bytes == 2048,
+                     "Unexpected fetch limit: %" PRId32,
+                     rktp->rktp_fetch_msg_max_bytes);
+        RD_UT_ASSERT(rktp->rktp_offsets.fetch_pos.offset ==
+                         RD_KAFKA_OFFSET_INVALID,
+                     "Share consumer fetch offset changed");
+        RD_UT_ASSERT(rd_kafka_q_len(response_q) == 0, "Unexpected queued op");
+
+        rd_kafka_buf_destroy(rkbuf);
+        rd_kafka_q_destroy_owner(response_q);
+        rd_kafka_topic_destroy(rktp->rktp_rkt);
+        rd_kafka_toppar_destroy(rktp);
+        ut_destroy_share_consumer(rkshare);
+        RD_UT_PASS();
+}
+
+
+static int unittest_msgset_empty_fetch(void) {
+        static const struct fetch_case {
+                const char *name;
+                int record_count;
+                int64_t fetch_offset;
+                enum {
+                        COMPLETE_BATCH,
+                        TRUNCATED_BATCH,
+                        TRUNCATED_NEXT_BATCH
+                } input;
+                rd_bool_t grow;
+        } cases[] = {
+            {"compacted", 0, 10, COMPLETE_BATCH, rd_false},
+            {"filtered", 1, 11, COMPLETE_BATCH, rd_false},
+            {"outdated", 0, 20, COMPLETE_BATCH, rd_true},
+            {"truncated", 0, 10, TRUNCATED_BATCH, rd_true},
+            {"compacted then truncated", 0, 10, TRUNCATED_NEXT_BATCH, rd_true}};
+        const int32_t limits[] = {1024, 1 << 30};
+        rd_kafka_conf_t *conf  = rd_kafka_conf_new();
+        rd_kafka_t *rk;
+        rd_kafka_toppar_t *rktp;
+        struct rd_kafka_toppar_ver tver = {0};
+        char errstr[512];
+        size_t case_idx, limit_idx;
+
+        RD_UT_ASSERT(rd_kafka_conf_set(conf, "check.crcs", "true", errstr,
+                                       sizeof(errstr)) == RD_KAFKA_CONF_OK,
+                     "%s", errstr);
+        rk = rd_kafka_new(RD_KAFKA_CONSUMER, conf, errstr, sizeof(errstr));
+        RD_UT_ASSERT(rk, "%s", errstr);
+        rktp = ut_create_mock_toppar(rk, "empty-fetch", 0);
+        RD_UT_ASSERT(rktp, "Failed to create toppar");
+
+        for (case_idx = 0; case_idx < RD_ARRAYSIZE(cases); case_idx++) {
+                const struct fetch_case *test_case = &cases[case_idx];
+                for (limit_idx = 0; limit_idx < RD_ARRAYSIZE(limits);
+                     limit_idx++) {
+                        const int32_t limit = limits[limit_idx];
+                        char *buf           = rd_calloc(1, 256);
+                        size_t len          = ut_build_valid_msgset_v2(
+                            buf, 10, test_case->record_count, NULL, NULL);
+                        rd_kafka_buf_t *rkbuf;
+                        rd_kafka_resp_err_t err;
+                        rd_kafka_op_t *rko;
+                        rd_bool_t at_limit = limit == (1 << 30);
+                        rd_kafka_resp_err_t expected_err =
+                            at_limit && test_case->input != COMPLETE_BATCH
+                                ? RD_KAFKA_RESP_ERR__UNDERFLOW
+                                : RD_KAFKA_RESP_ERR_NO_ERROR;
+                        int64_t expected_offset =
+                            test_case->input == TRUNCATED_BATCH
+                                ? test_case->fetch_offset
+                                : 20;
+
+                        RD_UT_SAY("%s, fetch limit %" PRId32, test_case->name,
+                                  limit);
+                        /* Compaction preserves the batch's last offset. */
+                        ut_put_be32(buf + 23, 9);
+                        ut_put_be32(buf + 17, rd_crc32c(0, buf + 21, len - 21));
+                        if (test_case->input == TRUNCATED_BATCH)
+                                len--;
+                        else if (test_case->input == TRUNCATED_NEXT_BATCH) {
+                                ut_build_valid_msgset_v2(buf + len, 20, 0, NULL,
+                                                         NULL);
+                                len += 21;
+                        }
+
+                        rktp->rktp_offsets.fetch_pos.offset =
+                            test_case->fetch_offset;
+                        rktp->rktp_fetch_msg_max_bytes = limit;
+                        rkbuf = rd_kafka_buf_new_shadow(buf, len, rd_free);
+                        rkbuf->rkbuf_rkb = rd_kafka_broker_internal(rk);
+                        err = rd_kafka_msgset_parse(rkbuf, NULL, rktp, NULL,
+                                                    &tver);
+
+                        RD_UT_ASSERT(err == expected_err,
+                                     "Unexpected parse error: %s",
+                                     rd_kafka_err2str(err));
+                        RD_UT_ASSERT(rktp->rktp_fetch_msg_max_bytes ==
+                                         (test_case->grow && !at_limit
+                                              ? limit * 2
+                                              : limit),
+                                     "Unexpected fetch limit: %" PRId32,
+                                     rktp->rktp_fetch_msg_max_bytes);
+                        RD_UT_ASSERT(rktp->rktp_offsets.fetch_pos.offset ==
+                                         expected_offset,
+                                     "Unexpected fetch offset: %" PRId64,
+                                     rktp->rktp_offsets.fetch_pos.offset);
+                        rko = rd_kafka_q_pop(rktp->rktp_fetchq, 0, 0);
+                        if (test_case->grow && at_limit &&
+                            test_case->input == COMPLETE_BATCH) {
+                                RD_UT_ASSERT(
+                                    rko &&
+                                        rko->rko_type ==
+                                            RD_KAFKA_OP_CONSUMER_ERR &&
+                                        rko->rko_err ==
+                                            RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE,
+                                    "Expected message size error");
+                                rd_kafka_op_destroy(rko);
+                        } else
+                                RD_UT_ASSERT(!rko, "Unexpected queued op");
+                        RD_UT_ASSERT(rd_kafka_q_len(rktp->rktp_fetchq) == 0,
+                                     "Unexpected extra queued ops");
+                        rd_kafka_buf_destroy(rkbuf);
+                }
+        }
+
+        rd_kafka_topic_destroy(rktp->rktp_rkt);
+        rd_kafka_toppar_destroy(rktp);
+        rd_kafka_destroy(rk);
+        RD_UT_PASS();
+}
+
+
 /**
  * @brief Test CRC error generates per-offset error ops with REJECT ack_type
  *
@@ -1495,6 +1647,9 @@ static int unittest_msgset_all_error_types_with_valid(void) {
  */
 int rd_kafka_unittest_msgset_errors(void) {
         int fails = 0;
+
+        fails += unittest_msgset_empty_share_fetch();
+        fails += unittest_msgset_empty_fetch();
 
         /* Individual error type tests */
         fails += unittest_msgset_crc_error_share_consumer();

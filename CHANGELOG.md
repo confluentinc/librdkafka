@@ -155,6 +155,10 @@ and vcpkg-based packages (#5712).
 
 ### Consumer fixes
 
+* Avoid growing the partition fetch limit or reporting a message size error
+  for compacted batches that advance the fetch offset without returning records
+  (@kavpreetgrewal, related to #3752).
+
 * Fix an integer overflow in the exponential backoff between heartbeat
   retries of the KIP-848 `consumer` group protocol and of share consumers:
   from the 32nd consecutive heartbeat without a successful response the

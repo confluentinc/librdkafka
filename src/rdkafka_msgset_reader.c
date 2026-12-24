@@ -1594,6 +1594,13 @@ rd_kafka_msgset_reader_run(rd_kafka_msgset_reader_t *msetr) {
                         if (err == RD_KAFKA_RESP_ERR__UNDERFLOW)
                                 err = RD_KAFKA_RESP_ERR_NO_ERROR;
 
+                } else if (!err &&
+                           !RD_KAFKA_IS_SHARE_CONSUMER(
+                               msetr->msetr_rkb->rkb_rk) &&
+                           msetr->msetr_next_offset >
+                               rktp->rktp_offsets.fetch_pos.offset) {
+                        /* Compacted batches may advance without records. */
+
                 } else if (rktp->rktp_fetch_msg_max_bytes < (1 << 30)) {
                         /* TODO KIP-932: Skip this branch for share consumers.
                          * ShareFetch has no per-partition MaxBytes field, so

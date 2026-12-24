@@ -65,19 +65,12 @@ function install_source {
         return 1
     fi
 
-    # curl's configure rewrites every -I in CPPFLAGS/CFLAGS to -isystem, and on
-    # macOS the compiler searches its implicit /usr/local/include (where e.g.
-    # Homebrew links its OpenSSL headers) before any -isystem directory.
-    # curl could then be compiled against a different OpenSSL than the bundled
-    # one it is linked with, e.g. curl >= 8.24 calls ASN1_STRING_get_length()
-    # when it sees OpenSSL >= 4.1 headers, which the bundled libcrypto lacks.
-    # CPATH is not rewritten and is searched like -I, that is, before any
-    # system directory, so use it to make the bundled headers win.
-    # The same directory must then not also be in CPPFLAGS: curl would turn
-    # that into -isystem, and when a directory is given both as -I/CPATH and
-    # as -isystem the compiler keeps only the -isystem entry, which is
-    # searched after /usr/local/include.
-    # Scoped to this subshell so it does not leak into later mklove checks.
+    # curl's configure turns every -I into -isystem, and on macOS clang searches
+    # /usr/local/include (e.g. Homebrew's OpenSSL) before -isystem dirs, so curl
+    # can be built against other OpenSSL headers than the bundled ones.
+    # Pass the bundled dir through CPATH (searched like -I) and drop it from
+    # CPPFLAGS: a dir given as both CPATH and -isystem is only searched as
+    # -isystem. Subshell so this does not leak into later mklove steps.
     (
     if [[ $MKL_DISTRO == osx ]]; then
         local bundled_inc="-I${destdir}/usr/include"

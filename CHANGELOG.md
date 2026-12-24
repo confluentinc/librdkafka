@@ -99,6 +99,19 @@ and vcpkg-based packages (#5712).
   `fenv.h` is now detected at configure time (`HAVE_FENV`) and only used by the histogram unit test when available.
   Happening since 2.16.0.
 
+* Fix the OIDC token refresh stopping for good after a token request failed
+  without an error message from libcurl, logged as
+  `Failed to retrieve OIDC token from "<url>":  (-1)`: the empty failure
+  reason was rejected before the next token refresh was scheduled, so the
+  client could no longer authenticate once its token expired. The
+  description of the curl error is now used when libcurl gives no message,
+  and the OIDC token refresh never sets an empty failure reason.
+  Happening since 1.9.0 (@kush300304, #5703).
+
+* Fix the `jwt_bearer` OIDC token refresh setting an uninitialized failure
+  reason when the retrieved token could not be set, which could also stop
+  the token refresh. Happening since 2.11.0 (@kush300304).
+
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned

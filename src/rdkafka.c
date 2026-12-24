@@ -5554,6 +5554,11 @@ static void rd_kafka_query_wmark_offsets_resp_cb(rd_kafka_t *rk,
 
         state = opaque;
 
+        /* Both replies may be served in one queue pass. Keep the first
+         * error even if the other request succeeded. */
+        if (state->err != RD_KAFKA_RESP_ERR__IN_PROGRESS)
+                return;
+
         offsets = rd_kafka_topic_partition_list_new(1);
         err = rd_kafka_handle_ListOffsets(rk, rkb, err, rkbuf, request, offsets,
                                           &actions);
@@ -7202,6 +7207,43 @@ void rd_kafka_mem_free(rd_kafka_t *rk, void *ptr) {
 
 int rd_kafka_errno(void) {
         return errno;
+}
+
+/* Deliver a ListOffsets v1 response for one partition. */
+static void ut_wmark_reply(struct _query_wmark_offsets_state *state,
+                           rd_kafka_resp_err_t err,
+                           int64_t offset) {
+        rd_kafka_buf_t *reply = rd_kafka_buf_new(1, 64);
+
+        reply->rkbuf_reqhdr.ApiVersion = 1;
+        rd_kafka_buf_write_i32(reply, 1); /* Topics */
+        rd_kafka_buf_write_str(reply, state->topic, -1);
+        rd_kafka_buf_write_i32(reply, 1); /* Partitions */
+        rd_kafka_buf_write_i32(reply, state->partition);
+        rd_kafka_buf_write_i16(reply, (int16_t)err);
+        rd_kafka_buf_write_i64(reply, -1); /* Timestamp */
+        rd_kafka_buf_write_i64(reply, offset);
+        rd_slice_init_full(&reply->rkbuf_reader, &reply->rkbuf_buf);
+
+        rd_kafka_query_wmark_offsets_resp_cb(
+            NULL, NULL, RD_KAFKA_RESP_ERR_NO_ERROR, reply, NULL, state);
+        rd_kafka_buf_destroy(reply);
+}
+
+int unittest_query_watermark_offsets(void) {
+        struct _query_wmark_offsets_state state = RD_ZERO_INIT;
+
+        /* Both callbacks run before the caller checks the result. */
+        state.topic = "test";
+        state.err   = RD_KAFKA_RESP_ERR__IN_PROGRESS;
+        ut_wmark_reply(&state, RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED,
+                       -1);
+        ut_wmark_reply(&state, RD_KAFKA_RESP_ERR_NO_ERROR, 42);
+        RD_UT_ASSERT(state.err == RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED,
+                     "Second reply overwrote the first error with %s",
+                     rd_kafka_err2str(state.err));
+
+        RD_UT_PASS();
 }
 
 int rd_kafka_unittest(void) {

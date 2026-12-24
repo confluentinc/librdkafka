@@ -94,6 +94,12 @@ and vcpkg-based packages (#5712).
   source directory path contains a character that ar's script parser
   rejects, such as the `@` in an npm scoped package path (@maschwenk, #5657).
 
+* Fix the CMake build always using libc C11 threads when available:
+  `-DWITH_C11THREADS=OFF` was ignored, so unlike
+  `./configure --disable-c11threads` there was no way to build with the
+  bundled tinycthread, which ThreadSanitizer builds need
+  (@flarnexx, #5713).
+
 * Issues: #5650.
   Fix build failure on platforms without `fenv.h` (e.g., uClibc toolchains without FENV support).
   `fenv.h` is now detected at configure time (`HAVE_FENV`) and only used by the histogram unit test when available.

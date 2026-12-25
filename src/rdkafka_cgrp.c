@@ -6827,10 +6827,11 @@ static void rd_kafka_cgrp_join_state_serve(rd_kafka_cgrp_t *rkcg) {
         case RD_KAFKA_CGRP_JOIN_STATE_WAIT_ASSIGN_CALL:
         case RD_KAFKA_CGRP_JOIN_STATE_WAIT_UNASSIGN_CALL:
                 if (rkcg->rkcg_flags & RD_KAFKA_CGRP_F_SUBSCRIPTION &&
-                    rd_interval(
-                        &rkcg->rkcg_heartbeat_intvl,
-                        rkcg->rkcg_rk->rk_conf.group_heartbeat_intvl_ms * 1000,
-                        now) > 0)
+                    rd_interval(&rkcg->rkcg_heartbeat_intvl,
+                                (rd_ts_t)rkcg->rkcg_rk->rk_conf
+                                        .group_heartbeat_intvl_ms *
+                                    1000,
+                                now) > 0)
                         rd_kafka_cgrp_heartbeat(rkcg);
                 break;
         }

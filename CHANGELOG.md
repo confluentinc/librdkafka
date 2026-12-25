@@ -65,6 +65,11 @@ and vcpkg-based packages (#5712).
   examples and the C++ tests. The C tests are still built. With mklove, use
   `./configure --disable-cxx` (#4364).
 
+## Enhancements
+
+* Add `rd_kafka_message_topic_id()` to expose the topic UUID captured with a
+  delivered share-consumer message (@Shekharrajak).
+
 ## Fixes
 
 ### General fixes

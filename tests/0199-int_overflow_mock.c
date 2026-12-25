@@ -411,6 +411,55 @@ static void do_test_telemetry_push_interval(int64_t push_interval_ms,
 }
 
 
+/**
+ * @brief The largest transaction.timeout.ms is valid with any smaller
+ *        socket.timeout.ms, while a socket.timeout.ms more than 100 ms above
+ *        transaction.timeout.ms is still rejected.
+ */
+static void do_test_txn_timeout_conf(void) {
+        static const struct {
+                const char *transaction_timeout_ms;
+                const char *socket_timeout_ms;
+                rd_bool_t valid;
+        } cases[] = {{"2147483647", "1000", rd_true},
+                     {"2147483600", "1000", rd_true},
+                     {"10000", "10100", rd_true},
+                     {"10000", "10101", rd_false}};
+        size_t i;
+
+        SUB_TEST_QUICK();
+
+        for (i = 0; i < RD_ARRAYSIZE(cases); i++) {
+                rd_kafka_conf_t *conf;
+                rd_kafka_t *rk;
+                char errstr[512];
+
+                test_conf_init(&conf, NULL, 30);
+                test_conf_set(conf, "transactional.id", "mytxn");
+                test_conf_set(conf, "transaction.timeout.ms",
+                              cases[i].transaction_timeout_ms);
+                test_conf_set(conf, "socket.timeout.ms",
+                              cases[i].socket_timeout_ms);
+
+                rk = rd_kafka_new(RD_KAFKA_PRODUCER, conf, errstr,
+                                  sizeof(errstr));
+                TEST_ASSERT(!rk == !cases[i].valid,
+                            "transaction.timeout.ms=%s socket.timeout.ms=%s: "
+                            "expected %s, got %s",
+                            cases[i].transaction_timeout_ms,
+                            cases[i].socket_timeout_ms,
+                            cases[i].valid ? "success" : "failure",
+                            rk ? "success" : errstr);
+                if (rk)
+                        rd_kafka_destroy(rk);
+                else
+                        rd_kafka_conf_destroy(conf);
+        }
+
+        SUB_TEST_PASS();
+}
+
+
 int main_0199_int_overflow_mock(int argc, char **argv) {
         TEST_SKIP_MOCK_CLUSTER(0);
 
@@ -434,6 +483,8 @@ int main_0199_int_overflow_mock(int argc, char **argv) {
         do_test_telemetry_push_interval(LARGE_MS_INT, rd_false);
         /* Larger, to overflow with the smallest jitter too */
         do_test_telemetry_push_interval(5000000, rd_true);
+
+        do_test_txn_timeout_conf();
 
         return 0;
 }

@@ -476,7 +476,8 @@ rd_kafka_cgrp_update_session_timeout(rd_kafka_cgrp_t *rkcg, rd_bool_t reset) {
         if (reset || rkcg->rkcg_ts_session_timeout != 0)
                 rkcg->rkcg_ts_session_timeout =
                     rd_clock() +
-                    (rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000);
+                    ((rd_ts_t)rkcg->rkcg_rk->rk_conf.group_session_timeout_ms *
+                     1000);
 }
 
 
@@ -4058,7 +4059,8 @@ static RD_INLINE int rd_kafka_cgrp_try_terminate(rd_kafka_cgrp_t *rkcg) {
         */
         if (rd_kafka_q_len(rkcg->rkcg_wait_coord_q) > 0 &&
             rkcg->rkcg_ts_terminate +
-                    (rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000) <
+                    ((rd_ts_t)rkcg->rkcg_rk->rk_conf.group_session_timeout_ms *
+                     1000) <
                 rd_clock()) {
                 rd_kafka_dbg(rkcg->rkcg_rk, CGRP, "CGRPTERM",
                              "Group \"%s\": timing out %d op(s) in "
@@ -4238,7 +4240,7 @@ static int rd_kafka_cgrp_defer_offset_commit(rd_kafka_cgrp_t *rkcg,
          */
         rko->rko_u.offset_commit.ts_timeout =
             rd_clock() +
-            (rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000);
+            ((rd_ts_t)rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000);
         rd_kafka_q_enq(rkcg->rkcg_wait_coord_q, rko);
 
         return 1;
@@ -4272,7 +4274,8 @@ static int rd_kafka_cgrp_consumer_defer_offset_commit(rd_kafka_cgrp_t *rkcg,
         if (!rko->rko_u.offset_commit.ts_timeout) {
                 rko->rko_u.offset_commit.ts_timeout =
                     rd_clock() +
-                    (rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000);
+                    ((rd_ts_t)rkcg->rkcg_rk->rk_conf.group_session_timeout_ms *
+                     1000);
         }
 
         /* Reset partition level error before retrying */
@@ -6726,7 +6729,8 @@ static rd_bool_t rd_kafka_cgrp_session_timeout_check(rd_kafka_cgrp_t *rkcg,
         if (likely(delta < 0))
                 return rd_false;
 
-        delta += rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000;
+        delta +=
+            (rd_ts_t)rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000;
 
         rd_snprintf(buf, sizeof(buf),
                     "Consumer group session timed out (in join-state %s) after "

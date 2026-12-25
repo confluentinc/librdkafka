@@ -69,6 +69,49 @@ static rd_kafka_conf_t *new_conf(const char *bootstraps) {
 }
 
 
+/**
+ * @brief Create a consumer subscribed to a topic in \p mcluster.
+ */
+static rd_kafka_t *subscribe(rd_kafka_mock_cluster_t *mcluster,
+                             rd_kafka_conf_t *conf) {
+        const char *topic = "test";
+        rd_kafka_t *c;
+
+        TEST_CALL_ERR__(rd_kafka_mock_topic_create(mcluster, topic, 1, 1));
+
+        /* Not test_create_consumer(), which overrides session.timeout.ms */
+        test_conf_set(conf, "group.id", "mygroup");
+        c = test_create_handle(RD_KAFKA_CONSUMER, conf);
+        rd_kafka_poll_set_consumer(c);
+        test_consumer_subscribe(c, topic);
+
+        return c;
+}
+
+static void poll_for(rd_kafka_t *c, int duration_ms) {
+        int64_t end = test_clock() + (int64_t)duration_ms * 1000;
+
+        while (test_clock() < end)
+                test_consumer_poll_once(c, NULL, 100);
+}
+
+static void wait_assignment(rd_kafka_t *c) {
+        rd_kafka_topic_partition_list_t *assignment;
+        int64_t end      = test_clock() + 20 * 1000 * 1000;
+        int assigned_cnt = 0;
+
+        while (assigned_cnt == 0 && test_clock() < end) {
+                test_consumer_poll_once(c, NULL, 100);
+                TEST_CALL_ERR__(rd_kafka_assignment(c, &assignment));
+                assigned_cnt = assignment->cnt;
+                rd_kafka_topic_partition_list_destroy(assignment);
+        }
+
+        TEST_ASSERT(assigned_cnt == 1, "Expected 1 assigned partition, got %d",
+                    assigned_cnt);
+}
+
+
 static void list_group_offsets(rd_kafka_t *rk) {
         rd_kafka_queue_t *q = rd_kafka_queue_new(rk);
         rd_kafka_topic_partition_list_t *partitions;
@@ -125,10 +168,50 @@ static void do_test_coord_cache_max_age(void) {
 }
 
 
+/**
+ * @brief A large session.timeout.ms must not expire the session at once.
+ */
+static void do_test_session_timeout(void) {
+        const char *bootstraps;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_conf_t *conf;
+        rd_kafka_t *c;
+        size_t join_cnt, heartbeat_cnt;
+
+        SUB_TEST_QUICK();
+
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        conf     = new_conf(bootstraps);
+        test_conf_set(conf, "session.timeout.ms", LARGE_MS);
+        test_conf_set(conf, "max.poll.interval.ms", "3000000");
+        test_conf_set(conf, "heartbeat.interval.ms", "500");
+        c = subscribe(mcluster, conf);
+        wait_assignment(c);
+
+        rd_kafka_mock_start_request_tracking(mcluster);
+        poll_for(c, 3000);
+
+        join_cnt      = request_cnt(mcluster, RD_KAFKAP_JoinGroup);
+        heartbeat_cnt = request_cnt(mcluster, RD_KAFKAP_Heartbeat);
+        TEST_ASSERT(join_cnt == 0, "Expected no rejoin, got %d JoinGroup",
+                    (int)join_cnt);
+        TEST_ASSERT(heartbeat_cnt > 0, "Expected heartbeats");
+
+        test_consumer_close(c);
+        rd_kafka_destroy(c);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
 int main_0199_int_overflow_mock(int argc, char **argv) {
         TEST_SKIP_MOCK_CLUSTER(0);
 
         do_test_coord_cache_max_age();
+
+        if (test_consumer_group_protocol_classic())
+                do_test_session_timeout();
 
         return 0;
 }

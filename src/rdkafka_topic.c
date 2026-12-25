@@ -1407,7 +1407,8 @@ rd_bool_t rd_kafka_topic_set_notexists(rd_kafka_topic_t *rkt,
 
         remains_us =
             (rkt->rkt_ts_state +
-             (rkt->rkt_rk->rk_conf.metadata_propagation_max_ms * 1000)) -
+             ((rd_ts_t)rkt->rkt_rk->rk_conf.metadata_propagation_max_ms *
+              1000)) -
             rkt->rkt_ts_metadata;
 
         if (!permanent &&
@@ -1460,7 +1461,8 @@ rd_bool_t rd_kafka_topic_set_exists(rd_kafka_topic_t *rkt,
 
         remains_us =
             (rkt->rkt_ts_state +
-             (rkt->rkt_rk->rk_conf.metadata_propagation_max_ms * 1000)) -
+             ((rd_ts_t)rkt->rkt_rk->rk_conf.metadata_propagation_max_ms *
+              1000)) -
             rkt->rkt_ts_metadata;
 
         if (/* Same topic id */

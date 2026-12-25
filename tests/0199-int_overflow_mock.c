@@ -332,6 +332,45 @@ static void do_test_txn_socket_timeout(void) {
 }
 
 
+/**
+ * @brief An unknown topic must not be failed within
+ *        topic.metadata.propagation.max.ms.
+ */
+static void do_test_propagation_max(void) {
+        const char *bootstraps;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_conf_t *conf;
+        rd_kafka_t *rk;
+        int64_t end;
+
+        SUB_TEST_QUICK();
+
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        conf     = new_conf(bootstraps);
+        test_conf_set(conf, "topic.metadata.propagation.max.ms", LARGE_MS);
+        test_conf_set(conf, "allow.auto.create.topics", "false");
+        rk = test_create_handle(RD_KAFKA_PRODUCER, conf);
+
+        TEST_CALL_ERR__(rd_kafka_producev(rk, RD_KAFKA_V_TOPIC("nonexistent"),
+                                          RD_KAFKA_V_VALUE("v", 1),
+                                          RD_KAFKA_V_END));
+
+        end = test_clock() + 3 * 1000 * 1000;
+        while (test_clock() < end)
+                rd_kafka_poll(rk, 100);
+
+        TEST_ASSERT(rd_kafka_outq_len(rk) == 1,
+                    "Expected the message to still be queued, outq_len %d",
+                    rd_kafka_outq_len(rk));
+
+        rd_kafka_purge(rk, RD_KAFKA_PURGE_F_QUEUE);
+        rd_kafka_destroy(rk);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
 int main_0199_int_overflow_mock(int argc, char **argv) {
         TEST_SKIP_MOCK_CLUSTER(0);
 
@@ -349,6 +388,8 @@ int main_0199_int_overflow_mock(int argc, char **argv) {
                 do_test_broker_heartbeat_interval();
 
         do_test_txn_socket_timeout();
+
+        do_test_propagation_max();
 
         return 0;
 }

@@ -521,8 +521,8 @@ void rd_kafka_handle_get_telemetry_subscriptions(rd_kafka_t *rk,
                 rd_kafka_match_requested_metrics(rk);
 
                 /* Some metrics are requested. Start the timer accordingly */
-                next_scheduled = (int)(jitter_multiplier * 1000 *
-                                       rk->rk_telemetry.push_interval_ms);
+                next_scheduled = (rd_ts_t)(jitter_multiplier * 1000 *
+                                           rk->rk_telemetry.push_interval_ms);
 
                 rk->rk_telemetry.state = RD_KAFKA_TELEMETRY_PUSH_SCHEDULED;
 
@@ -540,7 +540,8 @@ void rd_kafka_handle_get_telemetry_subscriptions(rd_kafka_t *rk,
 
         } else {
                 /* No metrics requested, or we're in error. */
-                next_scheduled = rk->rk_telemetry.push_interval_ms * 1000;
+                next_scheduled =
+                    (rd_ts_t)rk->rk_telemetry.push_interval_ms * 1000;
                 rk->rk_telemetry.state =
                     RD_KAFKA_TELEMETRY_GET_SUBSCRIPTIONS_SCHEDULED;
         }
@@ -582,7 +583,7 @@ void rd_kafka_handle_push_telemetry(rd_kafka_t *rk, rd_kafka_resp_err_t err) {
                 rk->rk_telemetry.state = RD_KAFKA_TELEMETRY_PUSH_SCHEDULED;
                 rd_kafka_timer_start_oneshot(
                     &rk->rk_timers, &rk->rk_telemetry.request_timer, rd_false,
-                    rk->rk_telemetry.push_interval_ms * 1000,
+                    (rd_ts_t)rk->rk_telemetry.push_interval_ms * 1000,
                     rd_kafka_telemetry_fsm_tmr_cb, (void *)rk);
         } else { /* error */
                 rd_kafka_dbg(rk, TELEMETRY, "PUSH",
@@ -610,7 +611,8 @@ void rd_kafka_handle_push_telemetry(rd_kafka_t *rk, rd_kafka_resp_err_t err) {
                             RD_KAFKA_TELEMETRY_PUSH_SCHEDULED;
                         rd_kafka_timer_start_oneshot(
                             &rk->rk_timers, &rk->rk_telemetry.request_timer,
-                            rd_false, rk->rk_telemetry.push_interval_ms * 1000,
+                            rd_false,
+                            (rd_ts_t)rk->rk_telemetry.push_interval_ms * 1000,
                             rd_kafka_telemetry_fsm_tmr_cb, (void *)rk);
                         return;
                 }
@@ -618,7 +620,7 @@ void rd_kafka_handle_push_telemetry(rd_kafka_t *rk, rd_kafka_resp_err_t err) {
                 rd_ts_t next_scheduled =
                     err == RD_KAFKA_RESP_ERR_UNKNOWN_SUBSCRIPTION_ID
                         ? 0
-                        : rk->rk_telemetry.push_interval_ms * 1000;
+                        : (rd_ts_t)rk->rk_telemetry.push_interval_ms * 1000;
 
                 rk->rk_telemetry.state =
                     RD_KAFKA_TELEMETRY_GET_SUBSCRIPTIONS_SCHEDULED;
@@ -754,8 +756,40 @@ int unit_test_telemetry_match_requested_metrics_no_duplicates(void) {
 }
 
 
+/**
+ * @brief The poll idle ratio is only sampled from the second poll on: the
+ *        first one has no previous poll, and measuring from zero overflows
+ *        on a host that has been up for more than 106 days.
+ */
+static int unit_test_telemetry_poll_idle_ratio(void) {
+        rd_kafka_t rk    = RD_ZERO_INIT;
+        rd_kafka_q_t rkq = RD_ZERO_INIT;
+        rd_avg_t *ra = &rk.rk_telemetry.rd_avg_current.rk_avg_poll_idle_ratio;
+        /* 200 days, in microseconds */
+        const rd_ts_t now = (rd_ts_t)200 * 86400 * 1000000;
+
+        rk.rk_type = RD_KAFKA_CONSUMER;
+        rd_avg_init(ra, RD_AVG_GAUGE, 0, 1000000, 2, rd_true);
+
+        rkq.rkq_ts_last_poll_end = now;
+        rd_kafka_app_poll_start(&rk, &rkq, now, rd_false);
+        RD_UT_ASSERT(ra->ra_v.cnt == 0, "Expected no sample, got %d",
+                     ra->ra_v.cnt);
+
+        rkq.rkq_ts_last_poll_end = now + 250;
+        rd_kafka_app_poll_start(&rk, &rkq, now + 1000, rd_false);
+        RD_UT_ASSERT(ra->ra_v.cnt == 1, "Expected 1 sample, got %d",
+                     ra->ra_v.cnt);
+        RD_UT_ASSERT(ra->ra_v.sum == 250000, "Expected 250000, got %" PRId64,
+                     ra->ra_v.sum);
+
+        rd_avg_destroy(ra);
+        RD_UT_PASS();
+}
+
 int unittest_telemetry(void) {
         int fails = 0;
         fails += unit_test_telemetry_match_requested_metrics_no_duplicates();
+        fails += unit_test_telemetry_poll_idle_ratio();
         return fails;
 }

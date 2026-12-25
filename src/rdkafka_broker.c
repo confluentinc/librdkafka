@@ -901,8 +901,8 @@ void rd_kafka_broker_conn_closed(rd_kafka_broker_t *rkb,
                  */
                 rd_ts_t now = rd_clock();
                 rd_ts_t minidle =
-                    RD_MAX(60 * 1000 /*60s*/,
-                           rkb->rkb_rk->rk_conf.socket_timeout_ms) *
+                    (rd_ts_t)RD_MAX(60 * 1000 /*60s*/,
+                                    rkb->rkb_rk->rk_conf.socket_timeout_ms) *
                     1000;
                 int inflight = rd_kafka_bufq_cnt(&rkb->rkb_waitresps);
                 int inqueue  = rd_kafka_bufq_cnt(&rkb->rkb_outbufs);
@@ -1333,7 +1333,7 @@ static int rd_kafka_broker_resolve(rd_kafka_broker_t *rkb,
             (reset_cached_addr ||
              (rd_kafka_broker_addresses_exhausted(rkb) &&
               rkb->rkb_ts_rsal_last +
-                      (rkb->rkb_rk->rk_conf.broker_addr_ttl * 1000) <
+                      (rd_ts_t)rkb->rkb_rk->rk_conf.broker_addr_ttl * 1000 <
                   rd_clock()))) {
                 rd_sockaddr_list_destroy(rkb->rkb_rsal);
                 rkb->rkb_rsal = NULL;
@@ -8391,6 +8391,69 @@ static int rd_ut_reconnect_states_throttle(void) {
         RD_UT_PASS();
 }
 
+static int rd_ut_resolve_cb(const char *node,
+                            const char *service,
+                            const struct addrinfo *hints,
+                            struct addrinfo **res,
+                            void *opaque) {
+        struct addrinfo ut_hints;
+
+        if (!node) {
+                freeaddrinfo(*res);
+                return 0;
+        }
+
+        (*(int *)opaque)++;
+        /* AI_ADDRCONFIG fails on hosts with only a loopback interface. */
+        ut_hints = *hints;
+        ut_hints.ai_flags &= ~AI_ADDRCONFIG;
+        return getaddrinfo(node, service, &ut_hints, res);
+}
+
+/**
+ * @brief broker.address.ttl: the cached address is used for the whole TTL
+ *        and resolved again after it, including TTLs whose value in
+ *        microseconds doesn't fit in an int.
+ */
+static int rd_ut_broker_addr_ttl(void) {
+        const int ttl_ms            = 2147484;
+        const int ages_s[]          = {1, 2200};
+        const int exp_resolve_cnt[] = {0, 1};
+        size_t i;
+
+        for (i = 0; i < RD_ARRAYSIZE(ages_s); i++) {
+                rd_kafka_t rk         = RD_ZERO_INIT;
+                rd_kafka_broker_t rkb = RD_ZERO_INIT;
+                int resolve_cnt       = 0;
+
+                rk.rk_conf.broker_addr_ttl    = ttl_ms;
+                rk.rk_conf.broker_addr_family = AF_INET;
+                rk.rk_conf.resolve_cb         = rd_ut_resolve_cb;
+                rk.rk_conf.opaque             = &resolve_cnt;
+                rkb.rkb_rk                    = &rk;
+
+                RD_UT_ASSERT(
+                    !rd_kafka_broker_resolve(&rkb, "127.0.0.1:9092", rd_false),
+                    "Failed to resolve");
+                resolve_cnt = 0;
+                rkb.rkb_ts_rsal_last -= (rd_ts_t)ages_s[i] * 1000000;
+                /* All addresses have been tried */
+                rkb.rkb_rsal->rsal_curr = rkb.rkb_rsal->rsal_cnt - 1;
+
+                RD_UT_ASSERT(
+                    !rd_kafka_broker_resolve(&rkb, "127.0.0.1:9092", rd_false),
+                    "Failed to resolve");
+                RD_UT_ASSERT(resolve_cnt == exp_resolve_cnt[i],
+                             "Address resolved %ds ago with a ttl of %dms: "
+                             "expected %d resolves, got %d",
+                             ages_s[i], ttl_ms, exp_resolve_cnt[i],
+                             resolve_cnt);
+                rd_sockaddr_list_destroy(rkb.rkb_rsal);
+        }
+
+        RD_UT_PASS();
+}
+
 int unittest_broker(void) {
         int fails = 0;
 
@@ -8405,6 +8468,7 @@ int unittest_broker(void) {
         fails += rd_ut_throttle_credit();
         fails += rd_ut_throttle_timeout_start();
         fails += rd_ut_throttle_credit_bufq();
+        fails += rd_ut_broker_addr_ttl();
 
         return fails;
 }

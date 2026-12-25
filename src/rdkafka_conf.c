@@ -4602,8 +4602,8 @@ const char *rd_kafka_conf_finalize(rd_kafka_type_t cltype,
                                 conf->socket_timeout_ms = RD_MAX(
                                     conf->eos.transaction_timeout_ms - 100,
                                     900);
-                        else if (conf->eos.transaction_timeout_ms + 100 <
-                                 conf->socket_timeout_ms)
+                        else if (conf->socket_timeout_ms - 100 >
+                                 conf->eos.transaction_timeout_ms)
                                 return "`socket.timeout.ms` must be set <= "
                                        "`transaction.timeout.ms` + 100";
                 }

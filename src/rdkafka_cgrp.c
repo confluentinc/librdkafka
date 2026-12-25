@@ -476,7 +476,8 @@ rd_kafka_cgrp_update_session_timeout(rd_kafka_cgrp_t *rkcg, rd_bool_t reset) {
         if (reset || rkcg->rkcg_ts_session_timeout != 0)
                 rkcg->rkcg_ts_session_timeout =
                     rd_clock() +
-                    (rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000);
+                    ((rd_ts_t)rkcg->rkcg_rk->rk_conf.group_session_timeout_ms *
+                     1000);
 }
 
 
@@ -3458,7 +3459,7 @@ err:
 
         if (actions & RD_KAFKA_ERR_ACTION_SPECIAL) {
                 rd_ts_t min_error_interval =
-                    RD_MAX(rkcg->rkcg_heartbeat_intvl_ms * 1000,
+                    RD_MAX((rd_ts_t)rkcg->rkcg_heartbeat_intvl_ms * 1000,
                            /* default group.consumer.heartbeat.interval.ms */
                            5000000);
                 if (rkcg->rkcg_last_err != err ||
@@ -3784,7 +3785,7 @@ err:
 
         if (actions & RD_KAFKA_ERR_ACTION_SPECIAL) {
                 rd_ts_t min_error_interval =
-                    RD_MAX(rkcg->rkcg_heartbeat_intvl_ms * 1000,
+                    RD_MAX((rd_ts_t)rkcg->rkcg_heartbeat_intvl_ms * 1000,
                            /* default group.consumer.heartbeat.interval.ms */
                            5000000);
                 if (rkcg->rkcg_last_err != err ||
@@ -4058,7 +4059,8 @@ static RD_INLINE int rd_kafka_cgrp_try_terminate(rd_kafka_cgrp_t *rkcg) {
         */
         if (rd_kafka_q_len(rkcg->rkcg_wait_coord_q) > 0 &&
             rkcg->rkcg_ts_terminate +
-                    (rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000) <
+                    ((rd_ts_t)rkcg->rkcg_rk->rk_conf.group_session_timeout_ms *
+                     1000) <
                 rd_clock()) {
                 rd_kafka_dbg(rkcg->rkcg_rk, CGRP, "CGRPTERM",
                              "Group \"%s\": timing out %d op(s) in "
@@ -4238,7 +4240,7 @@ static int rd_kafka_cgrp_defer_offset_commit(rd_kafka_cgrp_t *rkcg,
          */
         rko->rko_u.offset_commit.ts_timeout =
             rd_clock() +
-            (rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000);
+            ((rd_ts_t)rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000);
         rd_kafka_q_enq(rkcg->rkcg_wait_coord_q, rko);
 
         return 1;
@@ -4272,7 +4274,8 @@ static int rd_kafka_cgrp_consumer_defer_offset_commit(rd_kafka_cgrp_t *rkcg,
         if (!rko->rko_u.offset_commit.ts_timeout) {
                 rko->rko_u.offset_commit.ts_timeout =
                     rd_clock() +
-                    (rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000);
+                    ((rd_ts_t)rkcg->rkcg_rk->rk_conf.group_session_timeout_ms *
+                     1000);
         }
 
         /* Reset partition level error before retrying */
@@ -6726,7 +6729,8 @@ static rd_bool_t rd_kafka_cgrp_session_timeout_check(rd_kafka_cgrp_t *rkcg,
         if (likely(delta < 0))
                 return rd_false;
 
-        delta += rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000;
+        delta +=
+            (rd_ts_t)rkcg->rkcg_rk->rk_conf.group_session_timeout_ms * 1000;
 
         rd_snprintf(buf, sizeof(buf),
                     "Consumer group session timed out (in join-state %s) after "
@@ -6823,10 +6827,11 @@ static void rd_kafka_cgrp_join_state_serve(rd_kafka_cgrp_t *rkcg) {
         case RD_KAFKA_CGRP_JOIN_STATE_WAIT_ASSIGN_CALL:
         case RD_KAFKA_CGRP_JOIN_STATE_WAIT_UNASSIGN_CALL:
                 if (rkcg->rkcg_flags & RD_KAFKA_CGRP_F_SUBSCRIPTION &&
-                    rd_interval(
-                        &rkcg->rkcg_heartbeat_intvl,
-                        rkcg->rkcg_rk->rk_conf.group_heartbeat_intvl_ms * 1000,
-                        now) > 0)
+                    rd_interval(&rkcg->rkcg_heartbeat_intvl,
+                                (rd_ts_t)rkcg->rkcg_rk->rk_conf
+                                        .group_heartbeat_intvl_ms *
+                                    1000,
+                                now) > 0)
                         rd_kafka_cgrp_heartbeat(rkcg);
                 break;
         }
@@ -7006,13 +7011,14 @@ void rd_kafka_cgrp_consumer_serve(rd_kafka_cgrp_t *rkcg) {
         }
 
         if (rd_kafka_cgrp_consumer_heartbeat_preconditions_met(rkcg)) {
-                rd_ts_t next_heartbeat =
-                    rd_interval(&rkcg->rkcg_heartbeat_intvl,
-                                rkcg->rkcg_heartbeat_intvl_ms * 1000, 0);
+                rd_ts_t next_heartbeat = rd_interval(
+                    &rkcg->rkcg_heartbeat_intvl,
+                    (rd_ts_t)rkcg->rkcg_heartbeat_intvl_ms * 1000, 0);
                 if (next_heartbeat > 0) {
                         rd_kafka_cgrp_consumer_group_heartbeat(
                             rkcg, full_request, send_ack);
-                        next_heartbeat = rkcg->rkcg_heartbeat_intvl_ms * 1000;
+                        next_heartbeat =
+                            (rd_ts_t)rkcg->rkcg_heartbeat_intvl_ms * 1000;
                 } else {
                         next_heartbeat = -1 * next_heartbeat;
                 }
@@ -7256,9 +7262,9 @@ void rd_kafka_cgrp_consumer_expedite_next_heartbeat(rd_kafka_cgrp_t *rkcg,
 
         /* Reset the interval as it happened `rkcg_heartbeat_intvl_ms`
          * milliseconds ago. */
-        rd_interval_reset_to_now(&rkcg->rkcg_heartbeat_intvl,
-                                 rd_clock() -
-                                     rkcg->rkcg_heartbeat_intvl_ms * 1000);
+        rd_interval_reset_to_now(
+            &rkcg->rkcg_heartbeat_intvl,
+            rd_clock() - (rd_ts_t)rkcg->rkcg_heartbeat_intvl_ms * 1000);
         /* Set the exponential backoff. */
         rd_interval_backoff(&rkcg->rkcg_heartbeat_intvl, backoff);
 
@@ -7385,10 +7391,11 @@ retry:
                 rd_kafka_q_concat(rkcg->rkcg_ops, rkcg->rkcg_wait_coord_q);
 
                 /* Relaxed coordinator queries. */
-                if (rd_interval(&rkcg->rkcg_coord_query_intvl,
-                                rkcg->rkcg_rk->rk_conf.coord_query_intvl_ms *
-                                    1000,
-                                now) > 0)
+                if (rd_interval(
+                        &rkcg->rkcg_coord_query_intvl,
+                        (rd_ts_t)rkcg->rkcg_rk->rk_conf.coord_query_intvl_ms *
+                            1000,
+                        now) > 0)
                         rd_kafka_cgrp_coord_query(rkcg,
                                                   "intervaled in state up");
 

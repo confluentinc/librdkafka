@@ -7390,10 +7390,11 @@ retry:
                 rd_kafka_q_concat(rkcg->rkcg_ops, rkcg->rkcg_wait_coord_q);
 
                 /* Relaxed coordinator queries. */
-                if (rd_interval(&rkcg->rkcg_coord_query_intvl,
-                                rkcg->rkcg_rk->rk_conf.coord_query_intvl_ms *
-                                    1000,
-                                now) > 0)
+                if (rd_interval(
+                        &rkcg->rkcg_coord_query_intvl,
+                        (rd_ts_t)rkcg->rkcg_rk->rk_conf.coord_query_intvl_ms *
+                            1000,
+                        now) > 0)
                         rd_kafka_cgrp_coord_query(rkcg,
                                                   "intervaled in state up");
 

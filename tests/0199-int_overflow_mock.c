@@ -237,6 +237,40 @@ static void do_test_heartbeat_interval(void) {
 }
 
 
+/**
+ * @brief A large coordinator.query.interval.ms must not query the
+ *        coordinator continuously.
+ */
+static void do_test_coord_query_interval(void) {
+        const char *bootstraps;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_conf_t *conf;
+        rd_kafka_t *c;
+        size_t cnt;
+
+        SUB_TEST_QUICK();
+
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        conf     = new_conf(bootstraps);
+        test_conf_set(conf, "coordinator.query.interval.ms", LARGE_MS);
+        c = subscribe(mcluster, conf);
+        wait_assignment(c);
+
+        rd_kafka_mock_start_request_tracking(mcluster);
+        poll_for(c, 2000);
+
+        cnt = request_cnt(mcluster, RD_KAFKAP_FindCoordinator);
+        TEST_ASSERT(cnt <= 1, "Expected at most 1 FindCoordinator, got %d",
+                    (int)cnt);
+
+        test_consumer_close(c);
+        rd_kafka_destroy(c);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
 int main_0199_int_overflow_mock(int argc, char **argv) {
         TEST_SKIP_MOCK_CLUSTER(0);
 
@@ -247,6 +281,8 @@ int main_0199_int_overflow_mock(int argc, char **argv) {
 
         if (test_consumer_group_protocol_classic())
                 do_test_heartbeat_interval();
+
+        do_test_coord_query_interval();
 
         return 0;
 }

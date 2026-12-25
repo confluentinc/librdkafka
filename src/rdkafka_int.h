@@ -1433,17 +1433,22 @@ static RD_INLINE RD_UNUSED void rd_kafka_app_poll_start(rd_kafka_t *rk,
         if (is_blocking)
                 rd_atomic64_set(&rk->rk_ts_last_poll, INT64_MAX);
         if (rkq->rkq_ts_last_poll_end) {
-                int64_t poll_idle_ratio = 0;
-                rd_ts_t poll_interval   = now - rkq->rkq_ts_last_poll_start;
-                if (poll_interval) {
-                        rd_ts_t idle_interval = rkq->rkq_ts_last_poll_end -
-                                                rkq->rkq_ts_last_poll_start;
-                        poll_idle_ratio =
-                            idle_interval * 1000000 / poll_interval;
+                /* The first poll has no previous one to measure from. */
+                if (rkq->rkq_ts_last_poll_start) {
+                        int64_t poll_idle_ratio = 0;
+                        rd_ts_t poll_interval =
+                            now - rkq->rkq_ts_last_poll_start;
+                        if (poll_interval) {
+                                rd_ts_t idle_interval =
+                                    rkq->rkq_ts_last_poll_end -
+                                    rkq->rkq_ts_last_poll_start;
+                                poll_idle_ratio =
+                                    idle_interval * 1000000 / poll_interval;
+                        }
+                        rd_avg_add(&rk->rk_telemetry.rd_avg_current
+                                        .rk_avg_poll_idle_ratio,
+                                   poll_idle_ratio);
                 }
-                rd_avg_add(
-                    &rk->rk_telemetry.rd_avg_current.rk_avg_poll_idle_ratio,
-                    poll_idle_ratio);
                 rkq->rkq_ts_last_poll_start = now;
                 rkq->rkq_ts_last_poll_end   = 0;
         }

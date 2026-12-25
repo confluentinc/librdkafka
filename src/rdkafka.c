@@ -263,7 +263,7 @@ static void rd_kafka_global_cnt_decr(void) {
  * timeout was reached.
  */
 int rd_kafka_wait_destroyed(int timeout_ms) {
-        rd_ts_t timeout = rd_clock() + (timeout_ms * 1000);
+        rd_ts_t timeout = rd_clock() + (rd_ts_t)timeout_ms * 1000;
 
         while (rd_kafka_thread_cnt() > 0 || rd_kafka_global_cnt_get() > 0) {
                 if (rd_clock() >= timeout) {

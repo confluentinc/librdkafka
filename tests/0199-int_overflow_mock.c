@@ -371,6 +371,46 @@ static void do_test_propagation_max(void) {
 }
 
 
+/**
+ * @brief A large push interval provided by the broker must not request the
+ *        telemetry subscriptions continuously.
+ *
+ * @param push_interval_ms Push interval returned by the broker.
+ * @param with_metrics Whether the broker asks for metrics, which makes the
+ *                     client apply a jitter to the interval.
+ */
+static void do_test_telemetry_push_interval(int64_t push_interval_ms,
+                                            rd_bool_t with_metrics) {
+        const char *bootstraps;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_t *rk;
+        char *metrics[] = {(char *)""};
+        size_t cnt;
+
+        SUB_TEST_QUICK("%" PRId64 "ms, %s metrics", push_interval_ms,
+                       with_metrics ? "with" : "without");
+
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        if (with_metrics)
+                rd_kafka_mock_telemetry_set_requested_metrics(mcluster, metrics,
+                                                              1);
+        rd_kafka_mock_telemetry_set_push_interval(mcluster, push_interval_ms);
+        rd_kafka_mock_start_request_tracking(mcluster);
+        rk = test_create_handle(RD_KAFKA_PRODUCER, new_conf(bootstraps));
+        rd_sleep(3);
+
+        cnt = request_cnt(mcluster, RD_KAFKAP_GetTelemetrySubscriptions);
+        TEST_ASSERT(cnt >= 1 && cnt <= 2,
+                    "Expected 1..2 GetTelemetrySubscriptions, got %d",
+                    (int)cnt);
+
+        rd_kafka_destroy(rk);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
 int main_0199_int_overflow_mock(int argc, char **argv) {
         TEST_SKIP_MOCK_CLUSTER(0);
 
@@ -390,6 +430,10 @@ int main_0199_int_overflow_mock(int argc, char **argv) {
         do_test_txn_socket_timeout();
 
         do_test_propagation_max();
+
+        do_test_telemetry_push_interval(LARGE_MS_INT, rd_false);
+        /* Larger, to overflow with the smallest jitter too */
+        do_test_telemetry_push_interval(5000000, rd_true);
 
         return 0;
 }

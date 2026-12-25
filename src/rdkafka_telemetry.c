@@ -521,8 +521,8 @@ void rd_kafka_handle_get_telemetry_subscriptions(rd_kafka_t *rk,
                 rd_kafka_match_requested_metrics(rk);
 
                 /* Some metrics are requested. Start the timer accordingly */
-                next_scheduled = (int)(jitter_multiplier * 1000 *
-                                       rk->rk_telemetry.push_interval_ms);
+                next_scheduled = (rd_ts_t)(jitter_multiplier * 1000 *
+                                           rk->rk_telemetry.push_interval_ms);
 
                 rk->rk_telemetry.state = RD_KAFKA_TELEMETRY_PUSH_SCHEDULED;
 
@@ -540,7 +540,8 @@ void rd_kafka_handle_get_telemetry_subscriptions(rd_kafka_t *rk,
 
         } else {
                 /* No metrics requested, or we're in error. */
-                next_scheduled = rk->rk_telemetry.push_interval_ms * 1000;
+                next_scheduled =
+                    (rd_ts_t)rk->rk_telemetry.push_interval_ms * 1000;
                 rk->rk_telemetry.state =
                     RD_KAFKA_TELEMETRY_GET_SUBSCRIPTIONS_SCHEDULED;
         }
@@ -582,7 +583,7 @@ void rd_kafka_handle_push_telemetry(rd_kafka_t *rk, rd_kafka_resp_err_t err) {
                 rk->rk_telemetry.state = RD_KAFKA_TELEMETRY_PUSH_SCHEDULED;
                 rd_kafka_timer_start_oneshot(
                     &rk->rk_timers, &rk->rk_telemetry.request_timer, rd_false,
-                    rk->rk_telemetry.push_interval_ms * 1000,
+                    (rd_ts_t)rk->rk_telemetry.push_interval_ms * 1000,
                     rd_kafka_telemetry_fsm_tmr_cb, (void *)rk);
         } else { /* error */
                 rd_kafka_dbg(rk, TELEMETRY, "PUSH",
@@ -610,7 +611,8 @@ void rd_kafka_handle_push_telemetry(rd_kafka_t *rk, rd_kafka_resp_err_t err) {
                             RD_KAFKA_TELEMETRY_PUSH_SCHEDULED;
                         rd_kafka_timer_start_oneshot(
                             &rk->rk_timers, &rk->rk_telemetry.request_timer,
-                            rd_false, rk->rk_telemetry.push_interval_ms * 1000,
+                            rd_false,
+                            (rd_ts_t)rk->rk_telemetry.push_interval_ms * 1000,
                             rd_kafka_telemetry_fsm_tmr_cb, (void *)rk);
                         return;
                 }
@@ -618,7 +620,7 @@ void rd_kafka_handle_push_telemetry(rd_kafka_t *rk, rd_kafka_resp_err_t err) {
                 rd_ts_t next_scheduled =
                     err == RD_KAFKA_RESP_ERR_UNKNOWN_SUBSCRIPTION_ID
                         ? 0
-                        : rk->rk_telemetry.push_interval_ms * 1000;
+                        : (rd_ts_t)rk->rk_telemetry.push_interval_ms * 1000;
 
                 rk->rk_telemetry.state =
                     RD_KAFKA_TELEMETRY_GET_SUBSCRIPTIONS_SCHEDULED;

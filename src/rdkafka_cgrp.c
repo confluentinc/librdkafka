@@ -3459,7 +3459,7 @@ err:
 
         if (actions & RD_KAFKA_ERR_ACTION_SPECIAL) {
                 rd_ts_t min_error_interval =
-                    RD_MAX(rkcg->rkcg_heartbeat_intvl_ms * 1000,
+                    RD_MAX((rd_ts_t)rkcg->rkcg_heartbeat_intvl_ms * 1000,
                            /* default group.consumer.heartbeat.interval.ms */
                            5000000);
                 if (rkcg->rkcg_last_err != err ||
@@ -3785,7 +3785,7 @@ err:
 
         if (actions & RD_KAFKA_ERR_ACTION_SPECIAL) {
                 rd_ts_t min_error_interval =
-                    RD_MAX(rkcg->rkcg_heartbeat_intvl_ms * 1000,
+                    RD_MAX((rd_ts_t)rkcg->rkcg_heartbeat_intvl_ms * 1000,
                            /* default group.consumer.heartbeat.interval.ms */
                            5000000);
                 if (rkcg->rkcg_last_err != err ||
@@ -7011,13 +7011,14 @@ void rd_kafka_cgrp_consumer_serve(rd_kafka_cgrp_t *rkcg) {
         }
 
         if (rd_kafka_cgrp_consumer_heartbeat_preconditions_met(rkcg)) {
-                rd_ts_t next_heartbeat =
-                    rd_interval(&rkcg->rkcg_heartbeat_intvl,
-                                rkcg->rkcg_heartbeat_intvl_ms * 1000, 0);
+                rd_ts_t next_heartbeat = rd_interval(
+                    &rkcg->rkcg_heartbeat_intvl,
+                    (rd_ts_t)rkcg->rkcg_heartbeat_intvl_ms * 1000, 0);
                 if (next_heartbeat > 0) {
                         rd_kafka_cgrp_consumer_group_heartbeat(
                             rkcg, full_request, send_ack);
-                        next_heartbeat = rkcg->rkcg_heartbeat_intvl_ms * 1000;
+                        next_heartbeat =
+                            (rd_ts_t)rkcg->rkcg_heartbeat_intvl_ms * 1000;
                 } else {
                         next_heartbeat = -1 * next_heartbeat;
                 }
@@ -7261,9 +7262,9 @@ void rd_kafka_cgrp_consumer_expedite_next_heartbeat(rd_kafka_cgrp_t *rkcg,
 
         /* Reset the interval as it happened `rkcg_heartbeat_intvl_ms`
          * milliseconds ago. */
-        rd_interval_reset_to_now(&rkcg->rkcg_heartbeat_intvl,
-                                 rd_clock() -
-                                     rkcg->rkcg_heartbeat_intvl_ms * 1000);
+        rd_interval_reset_to_now(
+            &rkcg->rkcg_heartbeat_intvl,
+            rd_clock() - (rd_ts_t)rkcg->rkcg_heartbeat_intvl_ms * 1000);
         /* Set the exponential backoff. */
         rd_interval_backoff(&rkcg->rkcg_heartbeat_intvl, backoff);
 

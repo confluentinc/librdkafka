@@ -271,6 +271,37 @@ static void do_test_coord_query_interval(void) {
 }
 
 
+/**
+ * @brief A large heartbeat interval provided by the broker must not send
+ *        continuous ConsumerGroupHeartbeats.
+ */
+static void do_test_broker_heartbeat_interval(void) {
+        const char *bootstraps;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_t *c;
+        size_t cnt;
+
+        SUB_TEST_QUICK();
+
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        rd_kafka_mock_set_group_consumer_heartbeat_interval_ms(mcluster,
+                                                               LARGE_MS_INT);
+        rd_kafka_mock_start_request_tracking(mcluster);
+        c = subscribe(mcluster, new_conf(bootstraps));
+        poll_for(c, 3000);
+
+        cnt = request_cnt(mcluster, RD_KAFKAP_ConsumerGroupHeartbeat);
+        TEST_ASSERT(cnt >= 1 && cnt <= 5,
+                    "Expected 1..5 ConsumerGroupHeartbeat, got %d", (int)cnt);
+
+        test_consumer_close(c);
+        rd_kafka_destroy(c);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
 int main_0199_int_overflow_mock(int argc, char **argv) {
         TEST_SKIP_MOCK_CLUSTER(0);
 
@@ -283,6 +314,9 @@ int main_0199_int_overflow_mock(int argc, char **argv) {
                 do_test_heartbeat_interval();
 
         do_test_coord_query_interval();
+
+        if (!test_consumer_group_protocol_classic())
+                do_test_broker_heartbeat_interval();
 
         return 0;
 }

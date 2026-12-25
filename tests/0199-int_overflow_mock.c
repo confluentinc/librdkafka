@@ -302,6 +302,36 @@ static void do_test_broker_heartbeat_interval(void) {
 }
 
 
+/**
+ * @brief socket.timeout.ms defaults to transaction.timeout.ms - 100 for a
+ *        transactional producer, which may exceed the maximum of an explicit
+ *        socket.timeout.ms. Requests must not time out early.
+ */
+static void do_test_txn_socket_timeout(void) {
+        const char *bootstraps;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_conf_t *conf;
+        rd_kafka_t *rk;
+
+        SUB_TEST_QUICK();
+
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        conf     = new_conf(bootstraps);
+        test_conf_set(conf, "transactional.id", "mytxn");
+        test_conf_set(conf, "transaction.timeout.ms", "2147584");
+        /* Keep requests in flight across the request timeout scans. */
+        rd_kafka_mock_broker_set_rtt(mcluster, 1, 1500);
+        rk = test_create_handle(RD_KAFKA_PRODUCER, conf);
+
+        TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, 30 * 1000));
+
+        rd_kafka_destroy(rk);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
 int main_0199_int_overflow_mock(int argc, char **argv) {
         TEST_SKIP_MOCK_CLUSTER(0);
 
@@ -317,6 +347,8 @@ int main_0199_int_overflow_mock(int argc, char **argv) {
 
         if (!test_consumer_group_protocol_classic())
                 do_test_broker_heartbeat_interval();
+
+        do_test_txn_socket_timeout();
 
         return 0;
 }

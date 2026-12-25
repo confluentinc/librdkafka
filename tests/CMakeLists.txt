@@ -143,6 +143,7 @@ set(
     0196-fetch_throttle.c
     0197-cgrp_close_leave_group_mock.c
     0198-metadata_max_age_mock.c
+    0199-int_overflow_mock.c
     8001-fetch_from_follower_mock_manual.c
     test.c
     rusage.c

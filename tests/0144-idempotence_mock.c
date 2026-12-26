@@ -601,12 +601,12 @@ static void do_test_idempo_abort_inflight(rd_bool_t stored_but_refused) {
         TEST_CALL_ERR__(rd_kafka_query_watermark_offsets(
             rk, topic, 0, &low, &high, tmout_multip(5000)));
         stored = (int)(high - low);
-        /* The mock broker keeps aborted records in the log. The next
-         * transaction's message must still be stored: 1 record if the
-         * first batch was refused, 2 if it was stored and then refused. */
-        TEST_ASSERT(stored >= (stored_but_refused ? 2 : 1),
-                    "expected at least %d stored messages, not %d",
-                    stored_but_refused ? 2 : 1, stored);
+        /* The next transaction's message must be stored, followed by its
+         * commit marker. If the first batch was stored and then refused, it
+         * and its abort marker are in the log too. */
+        TEST_ASSERT(stored == (stored_but_refused ? 4 : 2),
+                    "expected %d records in the log, not %d",
+                    stored_but_refused ? 4 : 2, stored);
 
         rd_kafka_destroy(rk);
 
@@ -614,9 +614,8 @@ static void do_test_idempo_abort_inflight(rd_bool_t stored_but_refused) {
 }
 
 /**
- * @brief Aborting unsent messages must not leave a sequence gap, and a later
- *        abort that did send messages must bump the epoch so the next
- *        transaction can still commit.
+ * @brief Aborting unsent messages must not leave a sequence gap, and the next
+ *        transaction must still commit after aborting a delivered message.
  */
 static void do_test_idempo_abort_sequence_continuity(void) {
         rd_kafka_t *rk;
@@ -664,7 +663,7 @@ static void do_test_idempo_abort_sequence_continuity(void) {
         TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
         TEST_CALL_ERROR__(rd_kafka_commit_transaction(rk, tmout_multip(10000)));
 
-        /* Third abort after a message was sent, then another commit. */
+        /* Abort after a message was delivered, then another commit. */
         TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
         err = rd_kafka_producev(
             rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
@@ -684,11 +683,10 @@ static void do_test_idempo_abort_sequence_continuity(void) {
 
         TEST_CALL_ERR__(rd_kafka_query_watermark_offsets(
             rk, topic, 0, &low, &high, tmout_multip(5000)));
-        /* Mock keeps aborted records. Committed messages must still be
-         * stored: a, c and e, plus any aborted records that were sent. */
-        TEST_ASSERT(high - low >= 3,
-                    "expected committed messages to be stored, "
-                    "log span %" PRId64,
+        /* The log must hold a, c, d and e, each followed by a commit or
+         * abort marker. */
+        TEST_ASSERT(high - low == 8,
+                    "expected 8 records in the log, not %" PRId64,
                     high - low);
 
         rd_kafka_destroy(rk);

@@ -4782,6 +4782,12 @@ static int rd_kafka_toppar_producer_serve(rd_kafka_broker_t *rkb,
                 }
         }
 
+        /* Read this before the queue: at 0, any messages to retry are
+         * back in it. The old leader may still be finishing a late
+         * Produce response (including an implicit ack that removes
+         * messages from rktp_xmit_msgq) after a leader change. */
+        inflight = rd_atomic32_get(&rktp->rktp_msgs_inflight);
+
         if (unlikely(!may_send)) {
                 /* Sends prohibited on the broker or instance level */
                 max_requests = 0;
@@ -4806,6 +4812,18 @@ static int rd_kafka_toppar_producer_serve(rd_kafka_broker_t *rkb,
                     (rktp->rktp_msgq.rkmq_msg_cnt > 0 ||
                      rktp->rktp_xmit_msgq.rkmq_msg_cnt > 0))
                         rkb->rkb_persistconn.internal++;
+        } else if (unlikely(rd_kafka_is_idempotent(rkb->rkb_rk) &&
+                            inflight > 0 &&
+                            rktp->rktp_eos.acked_msgid <
+                                rktp->rktp_eos.epoch_base_msgid &&
+                            !rktp->rktp_eos.wait_drain)) {
+                /* Idempotent producer: until the broker has acked a batch in
+                 * this epoch it might not have any state for the producer on
+                 * this partition, such as when the topic was just created,
+                 * and would accept any sequence. A later batch could then
+                 * succeed although an earlier one failed, so send one batch
+                 * at a time. */
+                max_requests = 0;
         } else if (max_requests > 0) {
                 /* Move messages from locked partition produce queue
                  * to broker-local xmit queue. */
@@ -4861,8 +4879,6 @@ static int rd_kafka_toppar_producer_serve(rd_kafka_broker_t *rkb,
                                     RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
                                     rktp->rktp_partition);
                 }
-
-                inflight = rd_atomic32_get(&rktp->rktp_msgs_inflight);
 
                 if (unlikely(rktp->rktp_eos.wait_drain)) {
                         if (inflight) {

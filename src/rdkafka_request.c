@@ -4655,45 +4655,105 @@ static int rd_kafka_handle_Produce_error(rd_kafka_broker_t *rkb,
                         perr->status = RD_KAFKA_MSG_STATUS_NOT_PERSISTED;
                 }
 
-                if (rd_kafka_is_idempotent(rk)) {
-                        /* Any currently in-flight requests will
-                         * fail with ERR_OUT_OF_ORDER_SEQUENCE_NUMBER,
-                         * which should not be treated as a fatal error
-                         * since this request and sub-sequent requests
-                         * will be retried and thus return to order.
-                         * In case the message is possibly persisted
-                         * we still treat it as not persisted,
-                         * expecting DUPLICATE_SEQUENCE_NUMBER
-                         * in case it was persisted or NO_ERROR in case
-                         * it wasn't. */
-                        perr->update_next_ack = rd_false;
-                        perr->update_next_err = rd_true;
+                if (rd_kafka_txn_is_aborting(rk)) {
+                        /* abort_transaction() has already purged the
+                         * partition queues and will not send again.
+                         * Re-queuing these messages would leave them
+                         * neither sent nor purged, so abort would stall
+                         * until the API timeout. Fail them here instead.
+                         * The broker might have stored them even though
+                         * the request failed, so skip their sequence
+                         * numbers and bump the epoch on abort. */
+                        int abort_cnt = rd_kafka_msgq_len(&batch->msgq);
 
-                        /* Drain outstanding requests so that retries
-                         * are attempted with proper state knowledge and
-                         * without any in-flight requests. */
                         rd_kafka_toppar_lock(rktp);
-                        rd_kafka_idemp_drain_toppar(rktp,
-                                                    "drain before retrying");
+                        rktp->rktp_eos.epoch_base_msgid += abort_cnt;
+                        rd_kafka_dbg(
+                            rk, TOPIC | RD_KAFKA_DBG_EOS, "ADVBASE",
+                            "%.*s [%" PRId32
+                            "] advancing epoch base msgid to %" PRIu64
+                            " due to %d retried message(s) during abort",
+                            RD_KAFKAP_STR_PR(rktp->rktp_rkt->rkt_topic),
+                            rktp->rktp_partition,
+                            rktp->rktp_eos.epoch_base_msgid, abort_cnt);
                         rd_kafka_toppar_unlock(rktp);
-                }
 
-                /* Since requests are specific to a broker
-                 * we move the retryable messages from the request
-                 * back to the partition queue (prepend) and then
-                 * let the new broker construct a new request.
-                 * While doing this we also make sure the retry count
-                 * for each message is honoured, any messages that
-                 * would exceeded the retry count will not be
-                 * moved but instead fail below. */
-                rd_kafka_toppar_retry_msgq(rktp, &batch->msgq, perr->incr_retry,
-                                           perr->status);
+                        rd_atomic32_set(&rk->rk_eos.txn_purged_sent, 1);
+                        perr->err     = RD_KAFKA_RESP_ERR__PURGE_QUEUE;
+                        perr->actions = 0;
+                } else {
+                        if (rd_kafka_is_idempotent(rk)) {
+                                /* Any currently in-flight requests will
+                                 * fail with ERR_OUT_OF_ORDER_SEQUENCE_NUMBER,
+                                 * which should not be treated as a fatal error
+                                 * since this request and sub-sequent requests
+                                 * will be retried and thus return to order.
+                                 * In case the message is possibly persisted
+                                 * we still treat it as not persisted,
+                                 * expecting DUPLICATE_SEQUENCE_NUMBER
+                                 * in case it was persisted or NO_ERROR in case
+                                 * it wasn't. */
+                                perr->update_next_ack = rd_false;
+                                perr->update_next_err = rd_true;
 
-                if (rd_kafka_msgq_len(&batch->msgq) == 0) {
-                        /* No need do anything more with the request
-                         * here since the request no longer has any
-                         * messages associated with it. */
-                        return 0;
+                                /* Drain outstanding requests so that retries
+                                 * are attempted with proper state knowledge
+                                 * and without any in-flight requests. */
+                                rd_kafka_toppar_lock(rktp);
+                                rd_kafka_idemp_drain_toppar(
+                                    rktp, "drain before retrying");
+                                rd_kafka_toppar_unlock(rktp);
+                        }
+
+                        /* Since requests are specific to a broker
+                         * we move the retryable messages from the request
+                         * back to the partition queue (prepend) and then
+                         * let the new broker construct a new request.
+                         * While doing this we also make sure the retry count
+                         * for each message is honoured, any messages that
+                         * would exceeded the retry count will not be
+                         * moved but instead fail below. */
+                        rd_kafka_toppar_retry_msgq(
+                            rktp, &batch->msgq, perr->incr_retry, perr->status);
+
+                        if (rd_kafka_txn_is_aborting(rk)) {
+                                /* abort_transaction() started after the check
+                                 * above and purged the queues before these
+                                 * messages were put back. Purge them now so
+                                 * the abort flush does not wait for messages
+                                 * that will not be sent.
+                                 * Retries are placed on rktp_msgq, and
+                                 * BEGIN_ABORT does not move messages to
+                                 * rktp_xmit_msgq, so the transmit queue is
+                                 * left to the broker-thread purge. Passing
+                                 * include_xmit_msgq here would also race a
+                                 * leader change: this handler may run on the
+                                 * previous leader thread. */
+                                rd_kafka_toppar_purge_queues(
+                                    rktp,
+                                    RD_KAFKA_PURGE_F_QUEUE |
+                                        RD_KAFKA_PURGE_F_ABORT_TXN,
+                                    rd_false /*!xmit*/);
+                                if (rd_kafka_msgq_len(&batch->msgq) == 0)
+                                        return 0;
+                                /* Messages that exceeded retries stayed in
+                                 * the batch: skip their sequence numbers and
+                                 * fail them as purged too. */
+                                rd_kafka_toppar_lock(rktp);
+                                rktp->rktp_eos.epoch_base_msgid +=
+                                    rd_kafka_msgq_len(&batch->msgq);
+                                rd_kafka_toppar_unlock(rktp);
+                                rd_atomic32_set(&rk->rk_eos.txn_purged_sent, 1);
+                                perr->err     = RD_KAFKA_RESP_ERR__PURGE_QUEUE;
+                                perr->actions = 0;
+                        }
+
+                        if (rd_kafka_msgq_len(&batch->msgq) == 0) {
+                                /* No need do anything more with the request
+                                 * here since the request no longer has any
+                                 * messages associated with it. */
+                                return 0;
+                        }
                 }
         }
 
@@ -4966,14 +5026,9 @@ static void rd_kafka_msgbatch_handle_Produce_result(
         rd_kafka_t *rk               = rkb->rkb_rk;
         rd_kafka_toppar_t *rktp      = batch->rktp;
         rd_kafka_msg_status_t status = RD_KAFKA_MSG_STATUS_POSSIBLY_PERSISTED;
+        const int msg_cnt            = rd_kafka_msgq_len(&batch->msgq);
         rd_bool_t last_inflight;
         int32_t next_seq;
-
-        /* Decrease partition's messages in-flight counter */
-        rd_assert(rd_atomic32_get(&rktp->rktp_msgs_inflight) >=
-                  rd_kafka_msgq_len(&batch->msgq));
-        last_inflight = !rd_atomic32_sub(&rktp->rktp_msgs_inflight,
-                                         rd_kafka_msgq_len(&batch->msgq));
 
         /* Next expected sequence (and handle wrap) */
         next_seq = rd_kafka_seq_wrap(batch->first_seq +
@@ -5021,6 +5076,13 @@ static void rd_kafka_msgbatch_handle_Produce_result(
                 status = perr.status;
         }
 
+        /* Decrease partition's messages in-flight counter, now that any
+         * messages to retry are back in its queue and a successful
+         * later batch has finished any implicit ack of earlier ones.
+         * The next leader waits for this count to reach 0 before
+         * reading rktp_xmit_msgq. */
+        rd_assert(rd_atomic32_get(&rktp->rktp_msgs_inflight) >= msg_cnt);
+        last_inflight = !rd_atomic32_sub(&rktp->rktp_msgs_inflight, msg_cnt);
 
         /* Messages to retry will have been removed from the request's queue */
         if (likely(rd_kafka_msgq_len(&batch->msgq) > 0)) {

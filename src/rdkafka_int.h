@@ -573,6 +573,9 @@ struct rd_kafka_s {
                                                           *   take action when
                                                           *   the broker state
                                                           *   changes. */
+                rd_atomic32_t txn_purged_sent; /**< Messages that had been sent
+                                                *   were purged: bump the epoch
+                                                *   on abort. */
                 rd_bool_t txn_requires_epoch_bump; /**< Coordinator epoch bump
                                                     *   required to recover from
                                                     *   idempotent producer

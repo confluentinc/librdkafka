@@ -2122,6 +2122,7 @@ static void rd_kafka_txn_complete(rd_kafka_t *rk, rd_bool_t is_commit) {
         rd_kafka_txn_clear_partitions(rk);
 
         rk->rk_eos.txn_requires_epoch_bump = rd_false;
+        rd_atomic32_set(&rk->rk_eos.txn_purged_sent, 0);
         rk->rk_eos.txn_started             = rd_false;
         rk->rk_eos.txn_addparts_unresolved = rd_false;
         rk->rk_eos.txn_abort_wait_resolve  = rd_false;
@@ -2153,7 +2154,8 @@ static void rd_kafka_txn_endtxn_complete(rd_kafka_t *rk) {
          * idemp_state_change() and we can complete the local transaction state
          * and set the final API call result.
          * If the bumping fails a fatal error will be raised. */
-        if (rk->rk_eos.txn_requires_epoch_bump) {
+        if (rk->rk_eos.txn_requires_epoch_bump ||
+            (!is_commit && rd_atomic32_get(&rk->rk_eos.txn_purged_sent))) {
                 rd_kafka_resp_err_t bump_err = rk->rk_eos.txn_err;
                 rd_dassert(!is_commit);
 
@@ -3358,6 +3360,7 @@ void rd_kafka_txns_term(rd_kafka_t *rk) {
  */
 void rd_kafka_txns_init(rd_kafka_t *rk) {
         rd_atomic32_init(&rk->rk_eos.txn_may_enq, 0);
+        rd_atomic32_init(&rk->rk_eos.txn_purged_sent, 0);
         mtx_init(&rk->rk_eos.txn_pending_lock, mtx_plain);
         TAILQ_INIT(&rk->rk_eos.txn_pending_rktps);
         TAILQ_INIT(&rk->rk_eos.txn_waitresp_rktps);

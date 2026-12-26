@@ -358,6 +358,344 @@ static void do_test_idempo_success_after_possibly_persisted(void) {
         SUB_TEST_PASS();
 }
 
+/**
+ * @brief The first batch to a partition is refused. The broker has no state
+ *        for the producer yet, so it would accept any later batch: verify that
+ *        no message is reported as delivered without being stored. See #5728.
+ */
+static void do_test_idempo_first_batch_refused(void) {
+        rd_kafka_t *rk;
+        rd_kafka_mock_cluster_t *mcluster;
+        const char *topic = "mytopic";
+        int64_t low, high;
+
+        SUB_TEST_QUICK();
+
+        rk = create_idempo_producer(&mcluster, 1, "batch.num.messages", "1",
+                                    "linger.ms", "0", NULL);
+        TEST_CALL_ERR__(rd_kafka_mock_topic_create(mcluster, topic, 1, 1));
+
+        /* Leave time for later batches to be sent before the response. */
+        rd_kafka_mock_broker_push_request_error_rtts(
+            mcluster, 1, RD_KAFKAP_Produce, 1,
+            RD_KAFKA_RESP_ERR_NOT_LEADER_FOR_PARTITION, 500);
+
+        /* Produce 5 messages, all must be delivered. */
+        test_produce_msgs2(rk, topic, 0, 0, 0, 5, NULL, 64);
+
+        TEST_CALL_ERR__(rd_kafka_query_watermark_offsets(
+            rk, topic, 0, &low, &high, tmout_multip(5000)));
+        TEST_ASSERT(high - low == 5, "expected 5 stored messages, not %" PRId64,
+                    high - low);
+
+        rd_kafka_destroy(rk);
+
+        SUB_TEST_PASS();
+}
+
+/**
+ * @brief Late success on the old leader while the partition moves must not
+ *        race with the new leader building a request from the transmit queue.
+ */
+static void do_test_idempo_leader_change_late_success(void) {
+        rd_kafka_t *rk;
+        rd_kafka_mock_cluster_t *mcluster;
+        const char *topic = "race";
+        int i;
+        int remains = 0;
+
+        SUB_TEST_QUICK();
+
+        rk = create_idempo_producer(&mcluster, 2, "batch.num.messages", "3",
+                                    "linger.ms", "0", "retry.backoff.ms", "10",
+                                    "topic.metadata.refresh.interval.ms", "100",
+                                    NULL);
+        TEST_CALL_ERR__(rd_kafka_mock_topic_create(mcluster, topic, 1, 2));
+        TEST_CALL_ERR__(
+            rd_kafka_mock_partition_set_leader(mcluster, topic, 0, 1));
+
+        test_produce_msgs2(rk, topic, 0, 0, 0, 1, NULL, 64);
+
+        rd_kafka_mock_broker_push_request_error_rtts(
+            mcluster, 1, RD_KAFKAP_Produce, 2,
+            RD_KAFKA_RESP_ERR_NOT_ENOUGH_REPLICAS_AFTER_APPEND, 0,
+            RD_KAFKA_RESP_ERR_NO_ERROR, 400);
+
+        test_produce_msgs2_nowait(rk, topic, 0, 0, 0, 6, NULL, 64, &remains);
+        rd_kafka_poll(rk, 50);
+        TEST_CALL_ERR__(
+            rd_kafka_mock_partition_set_leader(mcluster, topic, 0, 2));
+
+        for (i = 0; i < 30; i++) {
+                test_produce_msgs2_nowait(rk, topic, 0, 0, 0, 1, NULL, 64,
+                                          &remains);
+                rd_kafka_poll(rk, 10);
+        }
+
+        rd_kafka_flush(rk, tmout_multip(10000));
+        rd_kafka_destroy(rk);
+
+        SUB_TEST_PASS();
+}
+
+/**
+ * @brief Purge while a late success on the old leader may still be updating
+ *        the transmit queue. The new leader must take the partition lock
+ *        before purging that queue. Purged messages are expected to fail.
+ */
+static void do_test_idempo_leader_change_purge(void) {
+        rd_kafka_t *rk;
+        rd_kafka_mock_cluster_t *mcluster;
+        const char *topic = "racepurge";
+        rd_kafka_resp_err_t err;
+        int64_t low, high;
+        int i;
+
+        SUB_TEST_QUICK();
+
+        rk = create_idempo_producer(&mcluster, 2, "batch.num.messages", "3",
+                                    "linger.ms", "0", "retry.backoff.ms", "10",
+                                    "topic.metadata.refresh.interval.ms", "100",
+                                    NULL);
+        test_curr->ignore_dr_err = rd_true;
+        TEST_CALL_ERR__(rd_kafka_mock_topic_create(mcluster, topic, 1, 2));
+        TEST_CALL_ERR__(
+            rd_kafka_mock_partition_set_leader(mcluster, topic, 0, 1));
+
+        err = rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+            RD_KAFKA_V_VALUE("a", 1), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+            RD_KAFKA_V_END);
+        TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
+        rd_kafka_flush(rk, tmout_multip(10000));
+
+        rd_kafka_mock_broker_push_request_error_rtts(
+            mcluster, 1, RD_KAFKAP_Produce, 2,
+            RD_KAFKA_RESP_ERR_NOT_ENOUGH_REPLICAS_AFTER_APPEND, 0,
+            RD_KAFKA_RESP_ERR_NO_ERROR, 400);
+
+        for (i = 0; i < 6; i++) {
+                err = rd_kafka_producev(
+                    rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+                    RD_KAFKA_V_VALUE("b", 1),
+                    RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY), RD_KAFKA_V_END);
+                TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
+        }
+        rd_kafka_poll(rk, 50);
+        TEST_CALL_ERR__(
+            rd_kafka_mock_partition_set_leader(mcluster, topic, 0, 2));
+
+        for (i = 0; i < 30; i++) {
+                err = rd_kafka_producev(
+                    rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+                    RD_KAFKA_V_VALUE("c", 1),
+                    RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY), RD_KAFKA_V_END);
+                TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
+                rd_kafka_purge(rk, RD_KAFKA_PURGE_F_QUEUE);
+                rd_kafka_poll(rk, 10);
+        }
+
+        /* A message produced after the purges must still be stored. */
+        err = rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+            RD_KAFKA_V_VALUE("d", 1), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+            RD_KAFKA_V_END);
+        TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
+        rd_kafka_flush(rk, tmout_multip(10000));
+
+        TEST_CALL_ERR__(rd_kafka_query_watermark_offsets(
+            rk, topic, 0, &low, &high, tmout_multip(5000)));
+        TEST_ASSERT(high > low, "expected the post-purge message to be stored");
+
+        rd_kafka_destroy(rk);
+
+        SUB_TEST_PASS();
+}
+
+static rd_bool_t abort_rewrite_first_success;
+
+/**
+ * @brief Rewrite the first successful ProduceResponse to
+ *        NOT_LEADER_FOR_PARTITION after the mock has stored the batch.
+ */
+static rd_kafka_resp_err_t
+abort_handle_ProduceResponse(rd_kafka_t *rk,
+                             int32_t brokerid,
+                             uint64_t msgid,
+                             rd_kafka_resp_err_t err) {
+        (void)rk;
+        (void)brokerid;
+        (void)msgid;
+        if (abort_rewrite_first_success && !err) {
+                abort_rewrite_first_success = rd_false;
+                return RD_KAFKA_RESP_ERR_NOT_LEADER_FOR_PARTITION;
+        }
+        return err;
+}
+
+/**
+ * @brief abort_transaction() while a ProduceRequest is in flight: a later
+ *        failure must not leave retried messages queued, and the next
+ *        transaction must not report unstored messages as delivered.
+ *
+ * @param stored_but_refused If true, the mock stores the first batch and the
+ *        client is told NOT_LEADER_FOR_PARTITION.
+ */
+static void do_test_idempo_abort_inflight(rd_bool_t stored_but_refused) {
+        rd_kafka_t *rk;
+        rd_kafka_mock_cluster_t *mcluster;
+        const char *topic = "txnabort";
+        rd_kafka_resp_err_t err;
+        test_timing_t t_abort;
+        int64_t low, high;
+        int stored;
+
+        SUB_TEST_QUICK("%s",
+                       stored_but_refused ? "stored but refused" : "refused");
+
+        abort_rewrite_first_success = stored_but_refused;
+        rk = create_idempo_producer(&mcluster, 1, "transactional.id",
+                                    "txn-abort", "batch.num.messages", "1",
+                                    "linger.ms", "0", "retry.backoff.ms", "50",
+                                    "ut_handle_ProduceResponse",
+                                    (char *)abort_handle_ProduceResponse, NULL);
+        test_curr->ignore_dr_err = rd_true;
+        TEST_CALL_ERR__(rd_kafka_mock_topic_create(mcluster, topic, 1, 1));
+        TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, tmout_multip(5000)));
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+
+        rd_kafka_mock_broker_push_request_error_rtts(
+            mcluster, 1, RD_KAFKAP_Produce, 2,
+            stored_but_refused ? RD_KAFKA_RESP_ERR_NO_ERROR
+                               : RD_KAFKA_RESP_ERR_NOT_LEADER_FOR_PARTITION,
+            200, RD_KAFKA_RESP_ERR_NO_ERROR, 800);
+
+        err = rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+            RD_KAFKA_V_VALUE("a", 1), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+            RD_KAFKA_V_END);
+        TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
+        err = rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+            RD_KAFKA_V_VALUE("b", 1), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+            RD_KAFKA_V_END);
+        TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
+
+        rd_usleep(80 * 1000, 0);
+
+        TIMING_START(&t_abort, "abort_transaction");
+        TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, tmout_multip(5000)));
+        TIMING_STOP(&t_abort);
+        TEST_ASSERT(TIMING_DURATION(&t_abort) < 3000 * 1000,
+                    "abort_transaction took %.0fms",
+                    (double)TIMING_DURATION(&t_abort) / 1000.0);
+
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+        err = rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+            RD_KAFKA_V_VALUE("c", 1), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+            RD_KAFKA_V_END);
+        TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
+        TEST_CALL_ERROR__(rd_kafka_commit_transaction(rk, tmout_multip(10000)));
+
+        TEST_CALL_ERR__(rd_kafka_query_watermark_offsets(
+            rk, topic, 0, &low, &high, tmout_multip(5000)));
+        stored = (int)(high - low);
+        /* The mock broker keeps aborted records in the log. The next
+         * transaction's message must still be stored: 1 record if the
+         * first batch was refused, 2 if it was stored and then refused. */
+        TEST_ASSERT(stored >= (stored_but_refused ? 2 : 1),
+                    "expected at least %d stored messages, not %d",
+                    stored_but_refused ? 2 : 1, stored);
+
+        rd_kafka_destroy(rk);
+
+        SUB_TEST_PASS();
+}
+
+/**
+ * @brief Aborting unsent messages must not leave a sequence gap, and a later
+ *        abort that did send messages must bump the epoch so the next
+ *        transaction can still commit.
+ */
+static void do_test_idempo_abort_sequence_continuity(void) {
+        rd_kafka_t *rk;
+        rd_kafka_mock_cluster_t *mcluster;
+        const char *topic = "txnseq";
+        rd_kafka_resp_err_t err;
+        int64_t low, high;
+        int i;
+
+        SUB_TEST_QUICK();
+
+        rk = create_idempo_producer(&mcluster, 1, "transactional.id", "txn-seq",
+                                    "batch.num.messages", "1", "linger.ms",
+                                    "5000", NULL);
+        test_curr->ignore_dr_err = rd_true;
+        TEST_CALL_ERR__(rd_kafka_mock_topic_create(mcluster, topic, 1, 1));
+        TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, tmout_multip(5000)));
+
+        /* First transaction commits one message so the broker has state. */
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+        err = rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+            RD_KAFKA_V_VALUE("a", 1), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+            RD_KAFKA_V_END);
+        TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
+        TEST_CALL_ERROR__(rd_kafka_commit_transaction(rk, tmout_multip(10000)));
+
+        /* Second transaction queues messages that are never sent, then
+         * abort. The next transaction must reuse those sequence numbers. */
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+        for (i = 0; i < 3; i++) {
+                err = rd_kafka_producev(
+                    rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+                    RD_KAFKA_V_VALUE("b", 1),
+                    RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY), RD_KAFKA_V_END);
+                TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
+        }
+        TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, tmout_multip(5000)));
+
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+        err = rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+            RD_KAFKA_V_VALUE("c", 1), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+            RD_KAFKA_V_END);
+        TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
+        TEST_CALL_ERROR__(rd_kafka_commit_transaction(rk, tmout_multip(10000)));
+
+        /* Third abort after a message was sent, then another commit. */
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+        err = rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+            RD_KAFKA_V_VALUE("d", 1), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+            RD_KAFKA_V_END);
+        TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
+        rd_kafka_flush(rk, tmout_multip(5000));
+        TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, tmout_multip(5000)));
+
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+        err = rd_kafka_producev(
+            rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
+            RD_KAFKA_V_VALUE("e", 1), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
+            RD_KAFKA_V_END);
+        TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
+        TEST_CALL_ERROR__(rd_kafka_commit_transaction(rk, tmout_multip(10000)));
+
+        TEST_CALL_ERR__(rd_kafka_query_watermark_offsets(
+            rk, topic, 0, &low, &high, tmout_multip(5000)));
+        /* Mock keeps aborted records. Committed messages must still be
+         * stored: a, c and e, plus any aborted records that were sent. */
+        TEST_ASSERT(high - low >= 3,
+                    "expected committed messages to be stored, "
+                    "log span %" PRId64,
+                    high - low);
+
+        rd_kafka_destroy(rk);
+
+        SUB_TEST_PASS();
+}
+
 int main_0144_idempotence_mock(int argc, char **argv) {
         TEST_SKIP_MOCK_CLUSTER(0);
 
@@ -368,6 +706,17 @@ int main_0144_idempotence_mock(int argc, char **argv) {
         do_test_idempo_duplicate_sequence_number_after_possibly_persisted();
 
         do_test_idempo_success_after_possibly_persisted();
+
+        do_test_idempo_first_batch_refused();
+
+        do_test_idempo_leader_change_late_success();
+
+        do_test_idempo_leader_change_purge();
+
+        do_test_idempo_abort_inflight(rd_false);
+        do_test_idempo_abort_inflight(rd_true);
+
+        do_test_idempo_abort_sequence_continuity();
 
         return 0;
 }

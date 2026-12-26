@@ -143,6 +143,24 @@ and vcpkg-based packages (#5712).
   message was retried immediately instead of after `retry.backoff.max.ms`
   (#5646).
 
+* Issues: #5728.
+  Fix the idempotent producer reporting messages as delivered that were never
+  stored. When the first batch to a partition failed, e.g. with
+  `NOT_LEADER_FOR_PARTITION` just after the topic was automatically created,
+  the broker had no state for the producer and accepted the next batch, which
+  was taken as proof that the first one was stored too. Only one batch per
+  partition is now in flight until the broker has acknowledged one.
+  Happening since 1.0.0 (@axm0, #5728).
+
+* Fix a race on the partition transmit queue during a leader change with
+  `enable.idempotence=true`. The old leader decremented the in-flight count
+  before finishing a late Produce success, so the new leader could build a
+  request from the same queue. The in-flight count is now lowered only after
+  that handling has finished. `rd_kafka_purge()` could also take messages
+  from that queue without the partition lock while the old leader was still
+  implicitly acknowledging them. The purge now holds the partition lock
+  before touching the transmit queue. Happening since 1.0.0 (@axm0).
+
 ### Transactional producer fixes
 
 * Fix `abort_transaction()` failing with a fatal `INVALID_TXN_STATE` error
@@ -152,6 +170,13 @@ and vcpkg-based packages (#5712).
   first completes an `AddPartitionsToTxn` request whose outcome is
   unknown, retrying it if needed as the Java producer does, and sends
   `EndTxn` only if the coordinator started the transaction (#4849, #5678).
+
+* Fix `abort_transaction()` stalling when an in-flight ProduceRequest failed
+  after the abort purge. Those messages were put back on the partition queue,
+  where nothing sent or purged them. They are now failed immediately. If a
+  purged message had already been sent, the producer epoch is bumped so the
+  next transaction cannot reuse a sequence number the broker may have stored
+  (@axm0).
 
 ### Consumer fixes
 

@@ -4827,6 +4827,23 @@ int rd_kafka_toppar_pid_change(rd_kafka_toppar_t *rktp,
 
 
 /**
+ * @returns true if any message in \p rkmq has already been sent in a
+ *          ProduceRequest. Such messages have last_msgid set when a
+ *          failed batch is reconstructed for retry.
+ */
+static rd_bool_t rd_kafka_msgq_any_was_sent(const rd_kafka_msgq_t *rkmq) {
+        const rd_kafka_msg_t *rkm;
+
+        TAILQ_FOREACH(rkm, &rkmq->rkmq_msgs, rkm_link) {
+                if (rkm->rkm_u.producer.last_msgid)
+                        return rd_true;
+        }
+
+        return rd_false;
+}
+
+
+/**
  * @brief Purge messages in partition queues.
  *        Delivery reports will be enqueued for all purged messages, the error
  *        code is set to RD_KAFKA_RESP_ERR__PURGE_QUEUE.
@@ -4847,6 +4864,7 @@ int rd_kafka_toppar_purge_queues(rd_kafka_toppar_t *rktp,
                                  rd_bool_t include_xmit_msgq) {
         rd_kafka_t *rk       = rktp->rktp_rkt->rkt_rk;
         rd_kafka_msgq_t rkmq = RD_KAFKA_MSGQ_INITIALIZER(rkmq);
+        rd_bool_t was_sent   = rd_false;
         int cnt;
 
         rd_assert(rk->rk_type == RD_KAFKA_PRODUCER);
@@ -4861,15 +4879,20 @@ int rd_kafka_toppar_purge_queues(rd_kafka_toppar_t *rktp,
         if (!(purge_flags & RD_KAFKA_PURGE_F_QUEUE))
                 return 0;
 
+        /* Take the lock before touching rktp_xmit_msgq. The current leader
+         * thread owns that queue, but after a leader change the previous
+         * leader may still be in rd_kafka_dr_implicit_ack(), which updates
+         * the same queue while holding this lock. */
+        rd_kafka_toppar_lock(rktp);
+
         if (include_xmit_msgq) {
-                /* xmit_msgq is owned by the toppar handler thread
-                 * (broker thread) and requires no locking. */
                 rd_assert(rktp->rktp_broker);
                 rd_assert(thrd_is_current(rktp->rktp_broker->rkb_thread));
+                was_sent = rd_kafka_msgq_any_was_sent(&rktp->rktp_xmit_msgq);
                 rd_kafka_msgq_concat(&rkmq, &rktp->rktp_xmit_msgq);
         }
 
-        rd_kafka_toppar_lock(rktp);
+        was_sent |= rd_kafka_msgq_any_was_sent(&rktp->rktp_msgq);
         rd_kafka_msgq_concat(&rkmq, &rktp->rktp_msgq);
         cnt = rd_kafka_msgq_len(&rkmq);
 
@@ -4889,6 +4912,12 @@ int rd_kafka_toppar_purge_queues(rd_kafka_toppar_t *rktp,
                              rktp->rktp_eos.epoch_base_msgid, cnt);
         }
         rd_kafka_toppar_unlock(rktp);
+
+        if (was_sent && (purge_flags & RD_KAFKA_PURGE_F_ABORT_TXN))
+                /* The broker might have stored these messages although the
+                 * request failed, so their sequence numbers can't be reused:
+                 * bump the epoch when the transaction is aborted. */
+                rd_atomic32_set(&rk->rk_eos.txn_purged_sent, 1);
 
         rd_kafka_dr_msgq(rktp->rktp_rkt, &rkmq, RD_KAFKA_RESP_ERR__PURGE_QUEUE);
 

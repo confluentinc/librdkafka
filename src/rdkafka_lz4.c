@@ -37,6 +37,10 @@
 
 #include "rdbuf.h"
 
+/** Uncompressed block size of the frames produced: the LZ4F default,
+ *  LZ4F_max64KB. */
+#define RD_KAFKA_LZ4_BLOCK_SIZE (64 * 1024)
+
 /**
  * Fix-up bad LZ4 framing caused by buggy Kafka client / broker.
  * The LZ4F framing format is described in detail here:
@@ -324,6 +328,61 @@ done:
 
 
 /**
+ * @brief Compress all of \p slice, which must not be empty nor larger than
+ *        RD_KAFKA_LZ4_BLOCK_SIZE, to a frame with a single block.
+ *
+ * The streaming API used for larger input allocates a compression context and
+ * zeroes a block-sized staging buffer for each frame, no matter how small, and
+ * needs an output buffer that is larger than a block. For a single block it is
+ * cheaper to gather the slice in a buffer of its own size: the output is the
+ * same.
+ *
+ * @returns allocated buffer in \p *outbuf, length in \p *outlenp.
+ */
+static rd_kafka_resp_err_t
+rd_kafka_lz4_compress_block(rd_kafka_broker_t *rkb,
+                            int proper_hc,
+                            const LZ4F_preferences_t *prefs,
+                            rd_slice_t *slice,
+                            void **outbuf,
+                            size_t *outlenp) {
+        size_t len    = rd_slice_remains(slice);
+        size_t out_sz = LZ4F_compressFrameBound(len, prefs);
+        char *in      = rd_malloc(len);
+        char *out     = rd_malloc(out_sz);
+        size_t r;
+        rd_kafka_resp_err_t err = RD_KAFKA_RESP_ERR_NO_ERROR;
+
+        rd_slice_read(slice, in, len);
+
+        r = LZ4F_compressFrame(out, out_sz, in, len, prefs);
+        rd_free(in);
+
+        if (unlikely(LZ4F_isError(r))) {
+                rd_rkb_dbg(rkb, MSG, "LZ4COMPR",
+                           "LZ4 compression of %" PRIusz
+                           " bytes failed "
+                           "(out buffer is %" PRIusz " bytes): %s",
+                           len, out_sz, LZ4F_getErrorName(r));
+                err = RD_KAFKA_RESP_ERR__BAD_COMPRESSION;
+        } else if (!proper_hc) {
+                /* See rd_kafka_lz4_compress() */
+                err = rd_kafka_lz4_compress_break_framing(rkb, out, r);
+        }
+
+        if (err) {
+                rd_free(out);
+                return err;
+        }
+
+        *outbuf  = out;
+        *outlenp = r;
+
+        return RD_KAFKA_RESP_ERR_NO_ERROR;
+}
+
+
+/**
  * Allocate space for \p *outbuf and compress all \p iovlen buffers in \p iov.
  * @param proper_hc generate a proper HC (checksum) (kafka >=0.10.0.0,
  * MsgVersion >= 1)
@@ -355,6 +414,10 @@ rd_kafka_resp_err_t rd_kafka_lz4_compress(rd_kafka_broker_t *rkb,
             .compressionLevel = comp_level};
 
         *outbuf = NULL;
+
+        if (len > 0 && len <= RD_KAFKA_LZ4_BLOCK_SIZE)
+                return rd_kafka_lz4_compress_block(rkb, proper_hc, &prefs,
+                                                   slice, outbuf, outlenp);
 
         out_sz = LZ4F_compressBound(len, NULL) + 1000;
         if (LZ4F_isError(out_sz)) {

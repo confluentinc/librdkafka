@@ -36,6 +36,7 @@
 #include "rdxxhash.h"
 
 #include "rdbuf.h"
+#include "rdunittest.h"
 
 /** Uncompressed block size of the frames produced: the LZ4F default,
  *  LZ4F_max64KB. */
@@ -511,3 +512,129 @@ done:
 
         return err;
 }
+
+
+/**
+ * @name Unit tests
+ * @{
+ */
+
+/**
+ * @brief Compress \p len bytes of \p data, split in segments of \p seg_size
+ *        bytes, and verify that decompressing gives the same bytes.
+ */
+static int ut_lz4_roundtrip(rd_kafka_broker_t *rkb,
+                            const char *data,
+                            size_t len,
+                            size_t seg_size,
+                            int comp_level,
+                            int proper_hc) {
+        rd_buf_t rbuf;
+        rd_slice_t slice;
+        void *compressed = NULL, *out = NULL;
+        size_t compressed_len = 0, out_len = 0, of;
+        uint8_t hc;
+        rd_kafka_resp_err_t err;
+
+        rd_buf_init(&rbuf, 0, 0);
+        for (of = 0; of < len; of += seg_size)
+                rd_buf_push(&rbuf, data + of, RD_MIN(seg_size, len - of), NULL);
+        rd_slice_init_full(&slice, &rbuf);
+
+        err = rd_kafka_lz4_compress(rkb, proper_hc, comp_level, &slice,
+                                    &compressed, &compressed_len);
+        RD_UT_ASSERT(!err,
+                     "compress failed: %s (len %" PRIusz ", segments %" PRIusz
+                     ", level %d, proper_hc %d)",
+                     rd_kafka_err2name(err), len, seg_size, comp_level,
+                     proper_hc);
+        RD_UT_ASSERT(rd_slice_remains(&slice) == 0,
+                     "%" PRIusz " of %" PRIusz " bytes not compressed",
+                     rd_slice_remains(&slice), len);
+
+        /* The frame header is 7 bytes: magic, FLG, BD and its checksum, which
+         * is only correct with proper_hc. */
+        hc = (uint8_t)(XXH32((char *)compressed + 4, 2, 0) >> 8);
+        RD_UT_ASSERT((((uint8_t *)compressed)[6] == hc) == proper_hc,
+                     "expected a %s frame header checksum",
+                     proper_hc ? "correct" : "legacy");
+
+        err = rd_kafka_lz4_decompress(rkb, proper_hc, 0, compressed,
+                                      compressed_len, &out, &out_len);
+        RD_UT_ASSERT(!err,
+                     "decompress failed: %s (len %" PRIusz ", segments %" PRIusz
+                     ", level %d, proper_hc %d)",
+                     rd_kafka_err2name(err), len, seg_size, comp_level,
+                     proper_hc);
+        RD_UT_ASSERT(out_len == len && !memcmp(out, data, len),
+                     "decompressed %" PRIusz " bytes differ from the %" PRIusz
+                     " compressed (segments %" PRIusz
+                     ", level %d, proper_hc %d)",
+                     out_len, len, seg_size, comp_level, proper_hc);
+
+        rd_free(out);
+        rd_free(compressed);
+        rd_buf_destroy(&rbuf);
+
+        return 0;
+}
+
+/**
+ * @brief Round trips for contiguous and fragmented input of sizes around the
+ *        block size, compressible or not.
+ */
+int unittest_lz4(void) {
+        static const size_t lens[] = {1,
+                                      100,
+                                      2500,
+                                      RD_KAFKA_LZ4_BLOCK_SIZE - 1,
+                                      RD_KAFKA_LZ4_BLOCK_SIZE,
+                                      RD_KAFKA_LZ4_BLOCK_SIZE + 1,
+                                      RD_KAFKA_LZ4_BLOCK_SIZE * 2,
+                                      RD_KAFKA_LZ4_BLOCK_SIZE * 3 + 100};
+        /* The first one is larger than all lens: a single segment. */
+        static const size_t seg_sizes[] = {RD_KAFKA_LZ4_BLOCK_SIZE * 4, 7, 300};
+        static const int comp_levels[]  = {0, 9};
+        const size_t max_len            = lens[RD_ARRAYSIZE(lens) - 1];
+        rd_kafka_t *rk                  = rd_calloc(1, sizeof(*rk));
+        rd_kafka_broker_t *rkb          = rd_calloc(1, sizeof(*rkb));
+        char *data                      = rd_malloc(max_len);
+        uint32_t rnd                    = 1;
+        size_t i, j, k;
+        int compressible, proper_hc;
+
+        RD_UT_BEGIN();
+
+        rk->rk_conf.max_msg_size      = 1000000;
+        rk->rk_conf.recv_max_msg_size = 100000000;
+        rkb->rkb_rk                   = rk;
+
+        for (compressible = 0; compressible <= 1; compressible++) {
+                for (i = 0; i < max_len; i++) {
+                        rnd     = rnd * 1103515245 + 12345;
+                        data[i] = compressible && i % 40 > 8
+                                      ? (char)('a' + i % 40 % 26)
+                                      : (char)(rnd >> 16);
+                }
+
+                for (i = 0; i < RD_ARRAYSIZE(lens); i++)
+                        for (j = 0; j < RD_ARRAYSIZE(seg_sizes); j++)
+                                for (k = 0; k < RD_ARRAYSIZE(comp_levels); k++)
+                                        for (proper_hc = 0; proper_hc <= 1;
+                                             proper_hc++)
+                                                if (ut_lz4_roundtrip(
+                                                        rkb, data, lens[i],
+                                                        seg_sizes[j],
+                                                        comp_levels[k],
+                                                        proper_hc))
+                                                        return 1;
+        }
+
+        rd_free(data);
+        rd_free(rkb);
+        rd_free(rk);
+
+        RD_UT_PASS();
+}
+
+/**@}*/

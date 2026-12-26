@@ -436,6 +436,7 @@ extern int unittest_sasl_oauthbearer_oidc_assertion(void);
 #endif
 extern int unittest_admin(void);
 extern int unittest_telemetry(void);
+extern int unittest_lz4(void);
 extern int unittest_telemetry_decode(void);
 extern int unittest_assignment(void);
 #if WITH_SSL
@@ -488,6 +489,7 @@ int rd_unittest(void) {
 #endif
             {"admin", unittest_admin},
             {"telemetry", unittest_telemetry},
+            {"lz4", unittest_lz4},
             {"telemetry_decode", unittest_telemetry_decode},
             {"assignment", unittest_assignment},
             {"fetcher_share_filter_forward",

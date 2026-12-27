@@ -103,7 +103,7 @@ int rd_kafka_global_cnt;
  * Last API error code, per thread.
  * Shared among all rd_kafka_t instances.
  */
-rd_kafka_resp_err_t RD_TLS rd_kafka_last_error_code;
+RD_TLS rd_kafka_resp_err_t rd_kafka_last_error_code;
 
 
 /**
@@ -118,7 +118,7 @@ int rd_kafka_thread_cnt(void) {
 /**
  * Current thread's log name (TLS)
  */
-char RD_TLS rd_kafka_thread_name[64] = "app";
+RD_TLS char rd_kafka_thread_name[64] = "app";
 
 void rd_kafka_set_thread_name(const char *fmt, ...) {
         va_list ap;
@@ -135,7 +135,7 @@ void rd_kafka_set_thread_name(const char *fmt, ...) {
  * Note the name must be 15 characters or less, because it is passed to
  * pthread_setname_np on Linux which imposes this limit.
  */
-static char RD_TLS rd_kafka_thread_sysname[16] = "app";
+static RD_TLS char rd_kafka_thread_sysname[16] = "app";
 
 /**
  * @brief Seed the PRNG with current microseconds and thread ID.

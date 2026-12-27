@@ -252,6 +252,132 @@ static void test_destroy_during_leader_query(rd_bool_t offsets_for_times) {
 }
 
 /**
+ * @brief The leader is removed from the cluster while the ListOffsets requests
+ *        are waiting to be retried on it: decommissioning its handle fails
+ *        them with ERR__DESTROY_BROKER and the query must move on to the new
+ *        leader.
+ */
+static void test_query_watermark_offsets_broker_decommission(void) {
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_conf_t *conf;
+        const char *bootstraps;
+        const char *topic = test_mk_topic_name(__FUNCTION__, 1);
+        struct leader_query_thread_arg arg;
+        int64_t low, high;
+        thrd_t thrd;
+        int ret;
+
+        SUB_TEST_QUICK();
+
+        rd_atomic32_init(&arg.started, 0);
+        rd_atomic32_init(&arg.done, 0);
+        arg.topic             = topic;
+        arg.offsets_for_times = rd_false;
+
+        mcluster = test_mock_cluster_new(2, &bootstraps);
+        rd_kafka_mock_topic_create(mcluster, topic, 1, 2);
+        rd_kafka_mock_partition_set_leader(mcluster, topic, 0, 1);
+
+        test_conf_init(&conf, NULL, 60);
+        test_conf_set(conf, "bootstrap.servers", bootstraps);
+        test_conf_set(conf, "topic.metadata.refresh.interval.ms", "500");
+        /* Keep the retry queued until the broker handle is gone */
+        test_conf_set(conf, "retry.backoff.ms", "5000");
+        test_conf_set(conf, "retry.backoff.max.ms", "5000");
+        arg.rk = test_create_handle(RD_KAFKA_PRODUCER, conf);
+
+        TEST_CALL_ERR__(rd_kafka_query_watermark_offsets(arg.rk, topic, 0, &low,
+                                                         &high, 10 * 1000));
+
+        /* Hold back both responses so the requests are in flight when the
+         * broker is decommissioned. */
+        rd_kafka_mock_broker_push_request_error_rtts(
+            mcluster, 1, 2 /*ListOffsets*/, 2, RD_KAFKA_RESP_ERR_NO_ERROR, 3000,
+            RD_KAFKA_RESP_ERR_NO_ERROR, 3000);
+
+        if (thrd_create(&thrd, leader_query_thread_main, &arg) != thrd_success)
+                TEST_FAIL("Failed to create thread");
+
+        rd_sleep(1);
+        rd_kafka_mock_broker_decommission(mcluster, 1);
+
+        if (thrd_join(thrd, &ret) != thrd_success)
+                TEST_FAIL("thrd_join failed");
+
+        TEST_SAY("Query returned %s after %.3fs\n", rd_kafka_err2name(arg.err),
+                 (double)arg.elapsed_us / 1e6);
+        TEST_ASSERT(!arg.err, "Expected success, got %s",
+                    rd_kafka_err2name(arg.err));
+
+        rd_kafka_destroy(arg.rk);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+/**
+ * @brief The only broker goes down while the ListOffsets requests are in
+ *        flight. The re-bootstrap this triggers decommissions the broker
+ *        handle they are waiting to be retried on: the query must go on with
+ *        the new handle instead of failing with ERR__DESTROY_BROKER.
+ */
+static void test_query_watermark_offsets_rebootstrap(void) {
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_conf_t *conf;
+        const char *bootstraps;
+        const char *topic = test_mk_topic_name(__FUNCTION__, 1);
+        struct leader_query_thread_arg arg;
+        int64_t low, high;
+        thrd_t thrd;
+        int ret;
+
+        SUB_TEST_QUICK();
+
+        rd_atomic32_init(&arg.started, 0);
+        rd_atomic32_init(&arg.done, 0);
+        arg.topic             = topic;
+        arg.offsets_for_times = rd_false;
+
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        rd_kafka_mock_topic_create(mcluster, topic, 1, 1);
+
+        test_conf_init(&conf, NULL, 60);
+        test_conf_set(conf, "bootstrap.servers", bootstraps);
+        arg.rk = test_create_handle(RD_KAFKA_PRODUCER, conf);
+
+        /* Get the metadata and a connection in place */
+        TEST_CALL_ERR__(rd_kafka_query_watermark_offsets(arg.rk, topic, 0, &low,
+                                                         &high, 10 * 1000));
+
+        /* Hold back both responses so the requests are in flight when the
+         * broker goes down. */
+        rd_kafka_mock_broker_push_request_error_rtts(
+            mcluster, 1, 2 /*ListOffsets*/, 2, RD_KAFKA_RESP_ERR_NO_ERROR, 3000,
+            RD_KAFKA_RESP_ERR_NO_ERROR, 3000);
+
+        if (thrd_create(&thrd, leader_query_thread_main, &arg) != thrd_success)
+                TEST_FAIL("Failed to create thread");
+
+        rd_sleep(1);
+        rd_kafka_mock_broker_set_down(mcluster, 1);
+        rd_sleep(2);
+        rd_kafka_mock_broker_set_up(mcluster, 1);
+
+        if (thrd_join(thrd, &ret) != thrd_success)
+                TEST_FAIL("thrd_join failed");
+
+        TEST_SAY("Query returned %s after %.3fs\n", rd_kafka_err2name(arg.err),
+                 (double)arg.elapsed_us / 1e6);
+        TEST_ASSERT(!arg.err, "Expected success, got %s",
+                    rd_kafka_err2name(arg.err));
+
+        rd_kafka_destroy(arg.rk);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+/**
  * Verify that rd_kafka_(query|get)_watermark_offsets() works.
  */
 int main_0031_get_offsets(int argc, char **argv) {
@@ -341,6 +467,10 @@ int main_0031_get_offsets_mock(int argc, char **argv) {
         test_destroy_during_leader_query(rd_false);
 
         test_destroy_during_leader_query(rd_true);
+
+        test_query_watermark_offsets_broker_decommission();
+
+        test_query_watermark_offsets_rebootstrap();
 
         return 0;
 }

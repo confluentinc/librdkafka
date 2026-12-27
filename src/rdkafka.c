@@ -5607,12 +5607,18 @@ static void rd_kafka_query_wmark_offsets_resp_cb(rd_kafka_t *rk,
 }
 
 
-rd_kafka_resp_err_t rd_kafka_query_watermark_offsets(rd_kafka_t *rk,
-                                                     const char *topic,
-                                                     int32_t partition,
-                                                     int64_t *low,
-                                                     int64_t *high,
-                                                     int timeout_ms) {
+/**
+ * @brief Query the watermark offsets from the current partition leader.
+ *
+ * @sa rd_kafka_query_watermark_offsets()
+ */
+static rd_kafka_resp_err_t
+rd_kafka_query_watermark_offsets_leader(rd_kafka_t *rk,
+                                        const char *topic,
+                                        int32_t partition,
+                                        int64_t *low,
+                                        int64_t *high,
+                                        int timeout_ms) {
         rd_kafka_q_t *rkq;
         struct _query_wmark_offsets_state state;
         rd_ts_t ts_end = rd_timeout_init(timeout_ms);
@@ -5698,6 +5704,50 @@ rd_kafka_resp_err_t rd_kafka_query_watermark_offsets(rd_kafka_t *rk,
                 *low = *high;
 
         return RD_KAFKA_RESP_ERR_NO_ERROR;
+}
+
+
+rd_kafka_resp_err_t rd_kafka_query_watermark_offsets(rd_kafka_t *rk,
+                                                     const char *topic,
+                                                     int32_t partition,
+                                                     int64_t *low,
+                                                     int64_t *high,
+                                                     int timeout_ms) {
+        rd_ts_t ts_end      = rd_timeout_init(timeout_ms);
+        rd_bool_t requeried = rd_false;
+        rd_kafka_resp_err_t err;
+
+        while (1) {
+                int state_version = rd_kafka_brokers_get_state_version(rk);
+
+                err = rd_kafka_query_watermark_offsets_leader(
+                    rk, topic, partition, low, high,
+                    rd_timeout_remains(ts_end));
+
+                /* The leader's broker handle may be decommissioned, e.g. by
+                 * a re-bootstrap, while the requests are waiting on it. They
+                 * can't be retried on that handle, so look up the leader
+                 * again. ERR__DESTROY_BROKER is what the requests still on
+                 * the handle fail with, ERR__TRANSPORT is returned if the
+                 * handle was already terminating when the retry was
+                 * attempted.
+                 * On a later lookup ERR__UNKNOWN_PARTITION only means that
+                 * no broker could be asked yet: the partition had a leader
+                 * before. */
+                if (err != RD_KAFKA_RESP_ERR__DESTROY_BROKER &&
+                    err != RD_KAFKA_RESP_ERR__TRANSPORT &&
+                    !(requeried && err == RD_KAFKA_RESP_ERR__UNKNOWN_PARTITION))
+                        break;
+
+                if (rd_timeout_expired(rd_timeout_remains(ts_end)))
+                        break;
+
+                requeried = rd_true;
+                rd_kafka_brokers_wait_state_change(
+                    rk, state_version, rd_timeout_remains_limit(ts_end, 100));
+        }
+
+        return err;
 }
 
 

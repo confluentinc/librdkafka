@@ -155,6 +155,13 @@ and vcpkg-based packages (#5712).
 
 ### Consumer fixes
 
+* Issues: #5753.
+  `rd_kafka_query_watermark_offsets()` could return
+  `RD_KAFKA_RESP_ERR__DESTROY_BROKER` or `RD_KAFKA_RESP_ERR__TRANSPORT`
+  before its timeout when the leader's broker was decommissioned, e.g. by a
+  re-bootstrap, while the query was waiting on it. The leader is now looked up
+  again and the query retried (@MinhazCodes-R).
+
 * Fix an integer overflow in the exponential backoff between heartbeat
   retries of the KIP-848 `consumer` group protocol and of share consumers:
   from the 32nd consecutive heartbeat without a successful response the

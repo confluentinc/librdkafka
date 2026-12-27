@@ -54,6 +54,10 @@
 #include "rdkafka_zstd.h"
 #endif
 
+#if WITH_ZLIB
+#include <zlib.h>
+#endif
+
 
 /**
  * @brief Alignment-safe big-endian writers.
@@ -1491,6 +1495,190 @@ static int unittest_msgset_all_error_types_with_valid(void) {
 
 
 /**
+ * @brief Write a MessageSet v2 holding one record whose value length is
+ *        \p value_len, while the value itself is always 5 bytes.
+ *        The MessageSet itself is complete and has a correct CRC.
+ *
+ * @returns the size of the MessageSet.
+ */
+static size_t ut_build_msgset_v2_value_len(char *buf, int64_t value_len) {
+        char body[64];
+        size_t body_size = 0, size;
+
+        body[body_size++] = 0;                              /* Attributes */
+        body_size += ut_write_varint(body + body_size, 0);  /* TimestampDelta */
+        body_size += ut_write_varint(body + body_size, 0);  /* OffsetDelta */
+        body_size += ut_write_varint(body + body_size, -1); /* KeyLen */
+        body_size += ut_write_varint(body + body_size, value_len);
+        memcpy(body + body_size, "hello", 5);
+        body_size += 5;
+        body_size += ut_write_varint(body + body_size, 0); /* Headers */
+
+        size = 61; /* MessageSet v2 header */
+        size += ut_write_varint(buf + size, (int64_t)body_size);
+        memcpy(buf + size, body, body_size);
+        size += body_size;
+
+        ut_write_msgset_v2_header(buf, 0, (int32_t)(size - 12), -1, 2, 0, 0, 0,
+                                  0, 0, -1, -1, -1, 1);
+        ut_put_be32(buf + 17, (int32_t)rd_crc32c(0, buf + 21, size - 21));
+
+        return size;
+}
+
+/**
+ * @brief Write a MessageSet v0 or v1 message whose value length is
+ *        \p value_len, followed by \p value_size bytes of value.
+ *        The message itself is complete.
+ *
+ * @returns the size of the MessageSet.
+ */
+static size_t ut_build_msg_v0_1(char *buf,
+                                int8_t MagicByte,
+                                int8_t Attributes,
+                                int32_t value_len,
+                                const void *value,
+                                size_t value_size) {
+        size_t of = 12; /* Offset and MessageSize */
+
+        of += 4; /* Crc: not verified since check.crcs=false */
+        buf[of++] = MagicByte;
+        buf[of++] = Attributes;
+        if (MagicByte == 1) {
+                ut_put_be64(buf + of, 0); /* Timestamp */
+                of += 8;
+        }
+        ut_put_be32(buf + of, -1); /* Key */
+        of += 4;
+        ut_put_be32(buf + of, value_len);
+        of += 4;
+        memcpy(buf + of, value, value_size);
+        of += value_size;
+
+        ut_put_be64(buf, 0);
+        ut_put_be32(buf + 8, (int32_t)(of - 12));
+
+        return of;
+}
+
+/**
+ * @brief Parse \p data as a regular consumer and verify that it results in
+ *        a single BAD_MSG error op for offset 0.
+ */
+static int ut_verify_bad_length(rd_kafka_t *rk,
+                                const char *what,
+                                const char *data,
+                                size_t size) {
+        rd_kafka_toppar_t *rktp;
+        rd_kafka_buf_t *rkbuf;
+        rd_kafka_op_t *rko;
+        rd_kafka_resp_err_t err;
+        struct rd_kafka_toppar_ver tver = {.version = 1};
+
+        rktp = ut_create_mock_toppar(rk, "test-topic-bad-length", 0);
+        RD_UT_ASSERT(rktp, "Failed to create toppar");
+        rktp->rktp_offsets.fetch_pos.offset = 0;
+
+        rkbuf            = rd_kafka_buf_new_shadow(data, size, NULL);
+        rkbuf->rkbuf_rkb = rd_kafka_broker_internal(rk);
+
+        err = rd_kafka_msgset_parse(rkbuf, NULL, rktp, NULL, &tver);
+
+        RD_UT_ASSERT(err == RD_KAFKA_RESP_ERR__BAD_MSG,
+                     "%s: expected BAD_MSG, got %s", what,
+                     rd_kafka_err2name(err));
+
+        rko = rd_kafka_q_pop(rktp->rktp_fetchq, 0, 0);
+        RD_UT_ASSERT(rko, "%s: no error op", what);
+        RD_UT_ASSERT(rko->rko_type == RD_KAFKA_OP_CONSUMER_ERR,
+                     "%s: expected CONSUMER_ERR, got %d", what, rko->rko_type);
+        RD_UT_ASSERT(rko->rko_err == RD_KAFKA_RESP_ERR__BAD_MSG,
+                     "%s: expected BAD_MSG, got %s", what,
+                     rd_kafka_err2name(rko->rko_err));
+        RD_UT_ASSERT(rko->rko_u.err.offset == 0,
+                     "%s: expected offset 0, got %" PRId64, what,
+                     rko->rko_u.err.offset);
+        rd_kafka_op_destroy(rko);
+
+        RD_UT_ASSERT(!rd_kafka_q_pop(rktp->rktp_fetchq, 0, 0),
+                     "%s: unexpected extra op", what);
+
+        rd_kafka_buf_destroy(rkbuf);
+        rd_kafka_toppar_destroy(rktp);
+
+        return 0;
+}
+
+/**
+ * @brief A length that is wrong inside a complete MessageSet must be reported
+ *        to the application rather than treated as a partial response.
+ */
+static int unittest_msgset_bad_length(void) {
+        rd_kafka_t *rk;
+        char errstr[512];
+        char data[256];
+        size_t size;
+        const int32_t value_lens[] = {1000, -5};
+        int i;
+
+        RD_UT_BEGIN();
+
+        rk = rd_kafka_new(RD_KAFKA_CONSUMER, NULL, errstr, sizeof(errstr));
+        RD_UT_ASSERT(rk, "Failed to create consumer: %s", errstr);
+
+        for (i = 0; i < (int)RD_ARRAY_SIZE(value_lens); i++) {
+                int8_t MagicByte;
+
+                size = ut_build_msgset_v2_value_len(data, value_lens[i]);
+                if (ut_verify_bad_length(rk, "v2", data, size))
+                        return 1;
+
+                for (MagicByte = 0; MagicByte <= 1; MagicByte++) {
+                        size = ut_build_msg_v0_1(data, MagicByte, 0,
+                                                 value_lens[i], "hello", 5);
+                        if (ut_verify_bad_length(rk, "v0/v1", data, size))
+                                return 1;
+                }
+        }
+
+#if WITH_ZLIB
+        {
+                /* A compressed MessageSet v1: the wrong length is on the
+                 * message inside it. */
+                char inner[128], compressed[128];
+                size_t inner_size;
+                z_stream strm = RD_ZERO_INIT;
+
+                inner_size = ut_build_msg_v0_1(inner, 1, 0, 1000, "hello", 5);
+
+                RD_UT_ASSERT(deflateInit2(&strm, Z_DEFAULT_COMPRESSION,
+                                          Z_DEFLATED, 15 + 16 /* gzip */, 8,
+                                          Z_DEFAULT_STRATEGY) == Z_OK,
+                             "deflateInit2 failed");
+                strm.next_in   = (Bytef *)inner;
+                strm.avail_in  = (uInt)inner_size;
+                strm.next_out  = (Bytef *)compressed;
+                strm.avail_out = sizeof(compressed);
+                RD_UT_ASSERT(deflate(&strm, Z_FINISH) == Z_STREAM_END,
+                             "deflate failed");
+
+                size = ut_build_msg_v0_1(data, 1, RD_KAFKA_COMPRESSION_GZIP,
+                                         (int32_t)strm.total_out, compressed,
+                                         strm.total_out);
+                deflateEnd(&strm);
+
+                if (ut_verify_bad_length(rk, "v1 gzip", data, size))
+                        return 1;
+        }
+#endif
+
+        rd_kafka_destroy(rk);
+
+        RD_UT_PASS();
+}
+
+
+/**
  * @brief Run all MessageSet error handling unit tests
  */
 int rd_kafka_unittest_msgset_errors(void) {
@@ -1516,6 +1704,9 @@ int rd_kafka_unittest_msgset_errors(void) {
 #if WITH_ZSTD
         fails += unittest_msgset_all_error_types_with_valid();
 #endif
+
+        /* Regular consumer */
+        fails += unittest_msgset_bad_length();
 
         return fails;
 }

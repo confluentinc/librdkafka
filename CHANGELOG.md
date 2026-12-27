@@ -155,6 +155,13 @@ and vcpkg-based packages (#5712).
 
 ### Consumer fixes
 
+* Issues: #5756.
+  Fix a consumer stalling without any error on a partition when a length
+  inside a complete MessageSet is wrong. The parse error was taken for a
+  partial response and the same MessageSet was fetched again and again. It
+  is now raised as `RD_KAFKA_RESP_ERR__BAD_MSG`, so the application can seek
+  past the MessageSet (@MinhazCodes-R).
+
 * Fix an integer overflow in the exponential backoff between heartbeat
   retries of the KIP-848 `consumer` group protocol and of share consumers:
   from the 32nd consecutive heartbeat without a successful response the

@@ -1,3 +1,17 @@
+# librdkafka v2.x.x (Unreleased)
+
+## Fixes
+
+### General fixes
+
+* Fix the build with `--enable-werror` on glibc 2.43 (Ubuntu 26.04) with
+  GCC 15: it failed in `rdkafka_aux.c`, where `bsearch()` now returns a
+  pointer to const, and in test 0195. Also put `RD_TLS` first in thread-local
+  variable declarations, so `-Wextra` no longer warns about them
+  (`-Wold-style-declaration`) in every file that includes `rdkafka_int.h`
+  (#5069).
+
+
 # librdkafka v2.17.0
 
 ## Security considerations

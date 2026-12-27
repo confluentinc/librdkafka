@@ -1045,12 +1045,37 @@ rd_kafka_mock_partition_find(const rd_kafka_mock_topic_t *mtopic,
 }
 
 
+/**
+ * @brief topics_by_name key comparator: (const rd_kafkap_str_t *) of
+ *        rd_kafka_mock_topic_t.name_key or of a lookup, whose len is not -1.
+ */
+static int rd_kafka_mock_topic_name_cmp(const void *_a, const void *_b) {
+        const rd_kafkap_str_t *a = _a, *b = _b;
+
+        if (a->len != b->len)
+                return a->len < b->len ? -1 : 1;
+        return a->len ? memcmp(a->str, b->str, a->len) : 0;
+}
+
+/**
+ * @brief topics_by_name key hash: (const rd_kafkap_str_t *), as for
+ *        rd_kafka_mock_topic_name_cmp().
+ */
+static unsigned int rd_kafka_mock_topic_name_hash(const void *_a) {
+        const rd_kafkap_str_t *a = _a;
+
+        return rd_string_hash(a->str, a->len);
+}
+
+
 static void rd_kafka_mock_topic_destroy(rd_kafka_mock_topic_t *mtopic) {
         int i;
 
         for (i = 0; i < mtopic->partition_cnt; i++)
                 rd_kafka_mock_partition_destroy(&mtopic->partitions[i]);
 
+        rd_map_delete(&mtopic->cluster->topics_by_name, &mtopic->name_key);
+        rd_map_delete(&mtopic->cluster->topics_by_id, &mtopic->id);
         TAILQ_REMOVE(&mtopic->cluster->topics, mtopic, link);
         mtopic->cluster->topic_cnt--;
 
@@ -1070,9 +1095,11 @@ rd_kafka_mock_topic_new(rd_kafka_mock_cluster_t *mcluster,
 
         mtopic = rd_calloc(1, sizeof(*mtopic));
         /* Assign random topic id */
-        mtopic->id      = rd_kafka_Uuid_random();
-        mtopic->name    = rd_strdup(topic);
-        mtopic->cluster = mcluster;
+        mtopic->id           = rd_kafka_Uuid_random();
+        mtopic->name         = rd_strdup(topic);
+        mtopic->name_key.str = mtopic->name;
+        mtopic->name_key.len = (int)strlen(mtopic->name);
+        mtopic->cluster      = mcluster;
 
         mtopic->partition_cnt = partition_cnt;
         mtopic->partitions =
@@ -1082,6 +1109,10 @@ rd_kafka_mock_topic_new(rd_kafka_mock_cluster_t *mcluster,
                 rd_kafka_mock_partition_init(mtopic, &mtopic->partitions[i], i,
                                              replication_factor);
 
+        /* Topic names are unique: the callers looked the name up first. */
+        rd_assert(!rd_map_get(&mcluster->topics_by_name, &mtopic->name_key));
+        rd_map_set(&mcluster->topics_by_name, &mtopic->name_key, mtopic);
+        rd_map_set(&mcluster->topics_by_id, &mtopic->id, mtopic);
         TAILQ_INSERT_TAIL(&mcluster->topics, mtopic, link);
         mcluster->topic_cnt++;
 
@@ -1097,30 +1128,20 @@ rd_kafka_mock_topic_new(rd_kafka_mock_cluster_t *mcluster,
 rd_kafka_mock_topic_t *
 rd_kafka_mock_topic_find(const rd_kafka_mock_cluster_t *mcluster,
                          const char *name) {
-        const rd_kafka_mock_topic_t *mtopic;
+        const rd_kafkap_str_t skel = {.len = (int)strlen(name), .str = name};
 
-        TAILQ_FOREACH(mtopic, &mcluster->topics, link) {
-                if (!strcmp(mtopic->name, name))
-                        return (rd_kafka_mock_topic_t *)mtopic;
-        }
-
-        return NULL;
+        return rd_map_get(&mcluster->topics_by_name, &skel);
 }
 
 
 rd_kafka_mock_topic_t *
 rd_kafka_mock_topic_find_by_kstr(const rd_kafka_mock_cluster_t *mcluster,
                                  const rd_kafkap_str_t *kname) {
-        const rd_kafka_mock_topic_t *mtopic;
+        /* A null string finds the topic named "", if any. */
+        const rd_kafkap_str_t skel = {.len = RD_KAFKAP_STR_LEN(kname),
+                                      .str = kname->str};
 
-        TAILQ_FOREACH(mtopic, &mcluster->topics, link) {
-                if (!strncmp(mtopic->name, kname->str,
-                             RD_KAFKAP_STR_LEN(kname)) &&
-                    mtopic->name[RD_KAFKAP_STR_LEN(kname)] == '\0')
-                        return (rd_kafka_mock_topic_t *)mtopic;
-        }
-
-        return NULL;
+        return rd_map_get(&mcluster->topics_by_name, &skel);
 }
 
 /**
@@ -1135,14 +1156,7 @@ rd_kafka_mock_topic_find_by_kstr(const rd_kafka_mock_cluster_t *mcluster,
 rd_kafka_mock_topic_t *
 rd_kafka_mock_topic_find_by_id(const rd_kafka_mock_cluster_t *mcluster,
                                rd_kafka_Uuid_t id) {
-        const rd_kafka_mock_topic_t *mtopic;
-
-        TAILQ_FOREACH(mtopic, &mcluster->topics, link) {
-                if (!rd_kafka_Uuid_cmp(mtopic->id, id))
-                        return (rd_kafka_mock_topic_t *)mtopic;
-        }
-
-        return NULL;
+        return rd_map_get(&mcluster->topics_by_id, &id);
 }
 
 
@@ -3563,6 +3577,8 @@ static void rd_kafka_mock_cluster_destroy0(rd_kafka_mock_cluster_t *mcluster) {
 
         while ((mtopic = TAILQ_FIRST(&mcluster->topics)))
                 rd_kafka_mock_topic_destroy(mtopic);
+        rd_map_destroy(&mcluster->topics_by_name);
+        rd_map_destroy(&mcluster->topics_by_id);
 
         while ((mrkb = TAILQ_FIRST(&mcluster->brokers)))
                 rd_kafka_mock_broker_destroy(mrkb);
@@ -3688,6 +3704,10 @@ rd_kafka_mock_cluster_t *rd_kafka_mock_cluster_new(rd_kafka_t *rk,
         mtx_init(&mcluster->lock, mtx_plain);
 
         TAILQ_INIT(&mcluster->topics);
+        rd_map_init(&mcluster->topics_by_name, 0, rd_kafka_mock_topic_name_cmp,
+                    rd_kafka_mock_topic_name_hash, NULL, NULL);
+        rd_map_init(&mcluster->topics_by_id, 0, rd_kafka_Uuid_ptr_cmp,
+                    rd_kafka_Uuid_map_hash, NULL, NULL);
         mcluster->defaults.partition_cnt      = 4;
         mcluster->defaults.replication_factor = RD_MIN(3, broker_cnt);
         mcluster->defaults.group_initial_rebalance_delay_ms     = 3000;
@@ -4861,6 +4881,116 @@ static int ut_mock_txn_offset_is_aborted(void) {
 }
 
 /**
+ * @brief Mock topics are found by name, also from a protocol string that is
+ *        not NUL-terminated or null, and by id, as topics are created and
+ *        deleted.
+ */
+static int ut_mock_topic_find(void) {
+        static const char *names[] = {"", "a", "ab", "abc", "b"};
+        rd_kafka_mock_topic_t *mtopics[RD_ARRAYSIZE(names) + 40];
+        const rd_kafkap_str_t null_kstr = RD_KAFKAP_STR_INITIALIZER;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_mock_topic_t *mtopic;
+        rd_kafka_Uuid_t ab_id;
+        char errstr[512];
+        rd_kafka_t *rk;
+        size_t i;
+
+        RD_UT_BEGIN();
+
+        rk = rd_kafka_new(RD_KAFKA_CONSUMER, NULL, errstr, sizeof(errstr));
+        mcluster = rd_kafka_mock_cluster_new(rk, 1);
+
+        mtx_lock(&mcluster->lock);
+
+        for (i = 0; i < RD_ARRAYSIZE(mtopics); i++) {
+                char name[16];
+
+                if (i < RD_ARRAYSIZE(names))
+                        rd_snprintf(name, sizeof(name), "%s", names[i]);
+                else
+                        rd_snprintf(name, sizeof(name), "topic%" PRIusz, i);
+                mtopics[i] = rd_kafka_mock_topic_new(mcluster, name, 1, 1);
+        }
+
+#define UT_FIND_KSTR(STR, LEN, EXPECTED)                                       \
+        do {                                                                   \
+                const rd_kafkap_str_t _kstr = {.len = LEN, .str = STR};        \
+                mtopic = rd_kafka_mock_topic_find_by_kstr(mcluster, &_kstr);   \
+                RD_UT_ASSERT(mtopic == (EXPECTED),                             \
+                             "\"%.*s\": found %p, not %p", (int)(LEN), STR,    \
+                             (void *)mtopic, (void *)(EXPECTED));              \
+        } while (0)
+
+        for (i = 0; i < RD_ARRAYSIZE(mtopics); i++) {
+                const char *name = mtopics[i]->name;
+
+                mtopic = rd_kafka_mock_topic_find(mcluster, name);
+                RD_UT_ASSERT(mtopic == mtopics[i], "\"%s\": found %p, not %p",
+                             name, (void *)mtopic, (void *)mtopics[i]);
+                UT_FIND_KSTR(name, (int)strlen(name), mtopics[i]);
+                mtopic =
+                    rd_kafka_mock_topic_find_by_id(mcluster, mtopics[i]->id);
+                RD_UT_ASSERT(mtopic == mtopics[i],
+                             "id of \"%s\": found %p, not %p", name,
+                             (void *)mtopic, (void *)mtopics[i]);
+        }
+
+        /* Prefixes of "abc", which are not NUL-terminated. */
+        UT_FIND_KSTR("abc", 2, mtopics[2]);
+        UT_FIND_KSTR("abc", 1, mtopics[1]);
+        UT_FIND_KSTR("abc", 0, mtopics[0]);
+        mtopic = rd_kafka_mock_topic_find_by_kstr(mcluster, &null_kstr);
+        RD_UT_ASSERT(mtopic == mtopics[0], "null: found %p, not %p",
+                     (void *)mtopic, (void *)mtopics[0]);
+        UT_FIND_KSTR("abcd", 4, NULL);
+        RD_UT_ASSERT(!rd_kafka_mock_topic_find(mcluster, "abd"),
+                     "\"abd\" found");
+        RD_UT_ASSERT(
+            !rd_kafka_mock_topic_find_by_id(mcluster, RD_KAFKA_UUID_ZERO),
+            "zero id found");
+        RD_UT_ASSERT(
+            !rd_kafka_mock_topic_find_by_id(mcluster, rd_kafka_Uuid_random()),
+            "random id found");
+
+        /* Deleted topics are not found, the others still are. */
+        ab_id = mtopics[2]->id;
+        rd_kafka_mock_topic_destroy(mtopics[2]);
+        rd_kafka_mock_topic_destroy(mtopics[0]);
+        RD_UT_ASSERT(!rd_kafka_mock_topic_find(mcluster, "ab"),
+                     "deleted \"ab\" found");
+        UT_FIND_KSTR("abc", 2, NULL);
+        UT_FIND_KSTR("abc", 0, NULL);
+        RD_UT_ASSERT(!rd_kafka_mock_topic_find_by_kstr(mcluster, &null_kstr),
+                     "deleted \"\" found");
+        RD_UT_ASSERT(!rd_kafka_mock_topic_find_by_id(mcluster, ab_id),
+                     "id of deleted \"ab\" found");
+        UT_FIND_KSTR("abc", 3, mtopics[3]);
+        UT_FIND_KSTR("abc", 1, mtopics[1]);
+        mtopic = rd_kafka_mock_topic_find_by_id(mcluster, mtopics[4]->id);
+        RD_UT_ASSERT(mtopic == mtopics[4], "\"b\" by id: found %p, not %p",
+                     (void *)mtopic, (void *)mtopics[4]);
+
+        /* A topic created again has another id. */
+        mtopics[2] = rd_kafka_mock_topic_new(mcluster, "ab", 2, 1);
+        UT_FIND_KSTR("abc", 2, mtopics[2]);
+        mtopic = rd_kafka_mock_topic_find_by_id(mcluster, mtopics[2]->id);
+        RD_UT_ASSERT(mtopic == mtopics[2], "\"ab\" by id: found %p, not %p",
+                     (void *)mtopic, (void *)mtopics[2]);
+        RD_UT_ASSERT(!rd_kafka_mock_topic_find_by_id(mcluster, ab_id),
+                     "id of deleted \"ab\" found");
+
+#undef UT_FIND_KSTR
+
+        mtx_unlock(&mcluster->lock);
+
+        rd_kafka_mock_cluster_destroy(mcluster);
+        rd_kafka_destroy(rk);
+
+        RD_UT_PASS();
+}
+
+/**
  * @brief Mock cluster unit tests
  */
 int unittest_mock_cluster(void) {
@@ -4873,6 +5003,8 @@ int unittest_mock_cluster(void) {
         fails += ut_mock_txn_lso_calculation();
         fails += ut_mock_txn_aborted_range_recorded();
         fails += ut_mock_txn_offset_is_aborted();
+
+        fails += ut_mock_topic_find();
 
         return fails;
 }

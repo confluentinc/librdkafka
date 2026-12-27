@@ -416,6 +416,7 @@ static int unittest_rdclock(void) {
 /**@}*/
 
 extern int unittest_string(void);
+extern int unittest_regex(void);
 extern int unittest_cgrp(void);
 extern int unittest_mock_cluster(void);
 #if WITH_SASL_SCRAM
@@ -450,6 +451,7 @@ int rd_unittest(void) {
         } unittests[] = {
             {"sysqueue", unittest_sysqueue},
             {"string", unittest_string},
+            {"regex", unittest_regex},
             {"map", unittest_map},
             {"rdbuf", unittest_rdbuf},
             {"rdvarint", unittest_rdvarint},

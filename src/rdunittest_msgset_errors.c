@@ -121,9 +121,14 @@ static void ut_destroy_share_consumer(rd_kafka_share_t *rkshare) {
 static rd_kafka_toppar_t *
 ut_create_mock_toppar(rd_kafka_t *rk, const char *topic, int32_t partition) {
         rd_kafka_topic_t *rkt = rd_kafka_topic_new(rk, topic, NULL);
+        rd_kafka_toppar_t *rktp;
         if (!rkt)
                 return NULL;
-        return rd_kafka_toppar_new(rkt, partition);
+        rktp = rd_kafka_toppar_new(rkt, partition);
+        /* The toppar holds its own topic reference: drop the application
+         * one, or the topic outlives rd_kafka_destroy(). */
+        rd_kafka_topic_destroy(rkt);
+        return rktp;
 }
 
 /**

@@ -511,6 +511,15 @@ unit_test_telemetry_decoded_type(void *opaque,
         unit_test_data.current_field++;
 }
 
+/**
+ * @returns true if \p name is the name of a rate metric: the delta of a
+ *          counter divided by the seconds since the previous push.
+ */
+static rd_bool_t unit_test_telemetry_is_rate(const char *name) {
+        size_t len = strlen(name);
+        return len > 5 && !strcmp(name + len - 5, ".rate");
+}
+
 static void
 unit_test_telemetry_decode_error(void *opaque, const char *error, ...) {
         char buffer[1024];
@@ -565,6 +574,7 @@ int unit_test_telemetry(rd_kafka_type_t rk_type,
             (rd_uclock() - 1000 * 1000) * 1000;
         rk->rk_telemetry.rk_historic_c.ts_last =
             (rd_uclock() - 1000 * 1000) * 1000;
+        const rd_ts_t ts_last = rk->rk_telemetry.rk_historic_c.ts_last;
 
         rd_avg_init(&rk->rk_telemetry.rd_avg_current.rk_avg_poll_idle_ratio,
                     RD_AVG_GAUGE, 0, 500 * 1000, 2, rd_true);
@@ -670,13 +680,23 @@ int unit_test_telemetry(rd_kafka_type_t rk_type,
         RD_UT_ASSERT(strcmp(unit_test_data.metric_description,
                             expected_description) == 0,
                      "Metric description mismatch");
-        if (is_double)
-                RD_UT_ASSERT(
-                    rd_dbl_eq0(unit_test_data.metric_value_double,
-                               unit_test_data.expected_metric_value_double,
-                               0.01),
-                    "Metric value mismatch");
-        else
+        if (is_double) {
+                double expected = unit_test_data.expected_metric_value_double;
+                /* A rate is divided by the seconds from ts_last to the
+                 * encoder's own clock reading, which it then stores in
+                 * ts_last: one second plus however long the setup above
+                 * took, which is milliseconds under valgrind or on a loaded
+                 * host. */
+                if (unit_test_telemetry_is_rate(expected_name))
+                        expected /=
+                            (double)(rk->rk_telemetry.rk_historic_c.ts_last -
+                                     ts_last) /
+                            1e9;
+                RD_UT_ASSERT(rd_dbl_eq0(unit_test_data.metric_value_double,
+                                        expected, 0.01),
+                             "Metric value mismatch: %f != %f",
+                             unit_test_data.metric_value_double, expected);
+        } else
                 RD_UT_ASSERT(unit_test_data.metric_value_int ==
                                  unit_test_data.expected_metric_value_int,
                              "Metric value mismatch");

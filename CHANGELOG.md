@@ -64,6 +64,11 @@ and vcpkg-based packages (#5712).
   `-DWITH_CXX=OFF`, which skips the C++ library (`rdkafka++`), the C++
   examples and the C++ tests. The C tests are still built. With mklove, use
   `./configure --disable-cxx` (#4364).
+* Look topics up by topic id in a hash table instead of comparing the id of
+  every topic the client knows. Consumers look up each topic of a Fetch
+  response by id from Fetch v13 (Apache Kafka 3.1) on: with 10000 topics,
+  handling a Fetch response took 335 ms of CPU time and now takes 21 ms
+  (#3099, #5768).
 
 ## Fixes
 
@@ -186,6 +191,12 @@ and vcpkg-based packages (#5712).
   ranges, cached entries expired as soon as they were inserted, so a KIP-848
   `consumer` group protocol consumer never got any partition.
   Happening since 0.9.4 (@shimonturjeman, #5740).
+
+* The Fetch response handler, from Fetch v13 on, and the ShareFetch response
+  handler looked topics up by topic id without the lock of the client's topic
+  list, while other threads could add topics to it, change their ids or
+  remove them. They now hold it for the lookup, as the lookups by name do.
+  Happening since 2.5.0, and since 2.15.0 for share consumers (#5768).
 
 
 # librdkafka v2.16.0

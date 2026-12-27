@@ -88,7 +88,9 @@ static rd_kafka_topic_t *ut_ack_register_topic(rd_kafka_t *rk,
                 return NULL;
 
         /* Set the topic_id on the registered topic */
-        rkt->rkt_topic_id = topic_id;
+        rd_kafka_wrlock(rk);
+        rd_kafka_topic_set_topic_id(rkt, topic_id);
+        rd_kafka_wrunlock(rk);
 
         return rkt;
 }

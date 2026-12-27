@@ -1139,6 +1139,7 @@ void rd_kafka_destroy_final(rd_kafka_t *rk) {
         rd_kafkap_str_destroy(rk->rk_eos.transactional_id);
         rd_kafka_anyconf_destroy(_RK_GLOBAL, &rk->rk_conf);
         rd_list_destroy(&rk->rk_broker_by_id);
+        rd_map_destroy(&rk->rk_topics_by_id);
 
         mtx_destroy(&rk->rk_conf.sasl.lock);
         rwlock_destroy(&rk->rk_lock);
@@ -2681,6 +2682,11 @@ rd_kafka_t *rd_kafka_new(rd_kafka_type_t type,
         TAILQ_INIT(&rk->rk_brokers);
         TAILQ_INIT(&rk->rk_topics);
         rd_kafka_timers_init(&rk->rk_timers, rk, rk->rk_ops);
+        /* Sized for 30000 topics (1741 buckets, 14 KB): rd_map does not
+         * grow, and its default of 199 buckets makes 10000 topics take
+         * twice as long to look up. */
+        rd_map_init(&rk->rk_topics_by_id, 30000, rd_kafka_Uuid_ptr_cmp,
+                    rd_kafka_topic_id_hash, NULL, NULL);
         rd_kafka_metadata_cache_init(rk);
         rd_kafka_coord_cache_init(&rk->rk_coord_cache,
                                   rk->rk_conf.metadata_max_age_ms);

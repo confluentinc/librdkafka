@@ -1128,6 +1128,7 @@ void rd_kafka_destroy_final(rd_kafka_t *rk) {
 
         mtx_destroy(&rk->rk_suppress.sparse_connect_lock);
         RD_MAP_DESTROY(&rk->rk_reconnect_states.map);
+        rd_map_destroy(&rk->rk_topics_by_name);
         mtx_destroy(&rk->rk_reconnect_states.lock);
 
         cnd_destroy(&rk->rk_init_cnd);
@@ -2680,6 +2681,8 @@ rd_kafka_t *rd_kafka_new(rd_kafka_type_t type,
         rd_list_init(&rk->additional_brokerlists, 0, rd_free);
         TAILQ_INIT(&rk->rk_brokers);
         TAILQ_INIT(&rk->rk_topics);
+        rd_map_init(&rk->rk_topics_by_name, 0, rd_kafka_topic_name_cmp,
+                    rd_kafka_topic_name_hash, NULL, NULL);
         rd_kafka_timers_init(&rk->rk_timers, rk, rk->rk_ops);
         rd_kafka_metadata_cache_init(rk);
         rd_kafka_coord_cache_init(&rk->rk_coord_cache,

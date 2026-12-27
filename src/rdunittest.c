@@ -423,6 +423,7 @@ extern int unittest_scram(void);
 #endif
 extern int unittest_assignors(void);
 extern int unittest_map(void);
+extern int unittest_topic(void);
 extern int unittest_fetcher_share_filter_forward(void);
 extern int unittest_share_acknowledge(void);
 extern int rd_kafka_unittest_msgset_errors(void);
@@ -451,6 +452,7 @@ int rd_unittest(void) {
             {"sysqueue", unittest_sysqueue},
             {"string", unittest_string},
             {"map", unittest_map},
+            {"topic", unittest_topic},
             {"rdbuf", unittest_rdbuf},
             {"rdvarint", unittest_rdvarint},
             {"crc32c", unittest_rd_crc32c},

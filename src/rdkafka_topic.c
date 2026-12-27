@@ -37,6 +37,7 @@
 #include "rdkafka_metadata.h"
 #include "rdkafka_offset.h"
 #include "rdlog.h"
+#include "rdunittest.h"
 #include "rdsysqueue.h"
 #include "rdtime.h"
 #include "rdregex.h"
@@ -90,6 +91,79 @@ static void rd_kafka_topic_destroy_app(rd_kafka_topic_t *app_rkt) {
 
 
 /**
+ * @brief Up to this many topics, rd_kafka_topic_find() and
+ *        rd_kafka_topic_find0() compare the names of rk_topics in turn:
+ *        hashing a name costs about as much as comparing it with 16 others.
+ */
+#ifndef RD_KAFKA_TOPIC_FIND_SCAN_MAX
+#define RD_KAFKA_TOPIC_FIND_SCAN_MAX 16
+#endif
+
+/**
+ * @brief rk_topics_by_name key comparator: (const rd_kafkap_str_t *).
+ */
+int rd_kafka_topic_name_cmp(const void *_a, const void *_b) {
+        return rd_kafkap_str_cmp(_a, _b);
+}
+
+/**
+ * @brief rk_topics_by_name key hash: (const rd_kafkap_str_t *).
+ */
+unsigned int rd_kafka_topic_name_hash(const void *_a) {
+        const rd_kafkap_str_t *a = _a;
+        return rd_string_hash(a->str, RD_KAFKAP_STR_LEN(a));
+}
+
+/**
+ * @brief Add \p rkt, just appended to rk_topics, to rk_topics_by_name.
+ *
+ * @locks_required rk_wrlock
+ */
+static void rd_kafka_topic_name_index_add(rd_kafka_t *rk,
+                                          rd_kafka_topic_t *rkt) {
+        rd_kafka_topic_t *prev =
+            rd_map_get(&rk->rk_topics_by_name, rkt->rkt_topic);
+
+        rkt->rkt_same_name_next = NULL;
+        if (!prev) {
+                rd_map_set(&rk->rk_topics_by_name, (void *)rkt->rkt_topic, rkt);
+                return;
+        }
+
+        /* Keep the order of rk_topics: rkt is the last one. */
+        while (prev->rkt_same_name_next)
+                prev = prev->rkt_same_name_next;
+        prev->rkt_same_name_next = rkt;
+}
+
+/**
+ * @brief Remove \p rkt from rk_topics_by_name.
+ *
+ * @locks_required rk_wrlock
+ */
+static void rd_kafka_topic_name_index_del(rd_kafka_t *rk,
+                                          rd_kafka_topic_t *rkt) {
+        rd_kafka_topic_t *prev =
+            rd_map_get(&rk->rk_topics_by_name, rkt->rkt_topic);
+
+        rd_assert(prev != NULL);
+        if (prev == rkt) {
+                /* The element holds rkt's name: replace it, if needed, with
+                 * one holding the name of the next topic. */
+                rd_map_delete(&rk->rk_topics_by_name, rkt->rkt_topic);
+                if (rkt->rkt_same_name_next)
+                        rd_map_set(&rk->rk_topics_by_name,
+                                   (void *)rkt->rkt_same_name_next->rkt_topic,
+                                   rkt->rkt_same_name_next);
+                return;
+        }
+
+        while (prev->rkt_same_name_next != rkt)
+                prev = prev->rkt_same_name_next;
+        prev->rkt_same_name_next = rkt->rkt_same_name_next;
+}
+
+/**
  * Final destructor for topic. Refcnt must be 0.
  */
 void rd_kafka_topic_destroy_final(rd_kafka_topic_t *rkt) {
@@ -98,6 +172,7 @@ void rd_kafka_topic_destroy_final(rd_kafka_topic_t *rkt) {
         rd_kafka_assert(rkt->rkt_rk, rd_refcnt_get(&rkt->rkt_refcnt) == 0);
 
         rd_kafka_wrlock(rkt->rkt_rk);
+        rd_kafka_topic_name_index_del(rkt->rkt_rk, rkt);
         TAILQ_REMOVE(&rkt->rkt_rk->rk_topics, rkt, rkt_link);
         rkt->rkt_rk->rk_topic_cnt--;
         rd_kafka_wrunlock(rkt->rkt_rk);
@@ -156,12 +231,18 @@ rd_kafka_topic_t *rd_kafka_topic_find_fl(const char *func,
 
         if (do_lock)
                 rd_kafka_rdlock(rk);
-        TAILQ_FOREACH(rkt, &rk->rk_topics, rkt_link) {
-                if (!rd_kafkap_str_cmp_str(rkt->rkt_topic, topic)) {
-                        rd_kafka_topic_keep(rkt);
-                        break;
+        if (rk->rk_topic_cnt <= RD_KAFKA_TOPIC_FIND_SCAN_MAX) {
+                TAILQ_FOREACH(rkt, &rk->rk_topics, rkt_link) {
+                        if (!rd_kafkap_str_cmp_str(rkt->rkt_topic, topic))
+                                break;
                 }
+        } else {
+                const rd_kafkap_str_t skel = {.len = (int)strlen(topic),
+                                              .str = topic};
+                rkt = rd_map_get(&rk->rk_topics_by_name, &skel);
         }
+        if (rkt)
+                rd_kafka_topic_keep(rkt);
         if (do_lock)
                 rd_kafka_rdunlock(rk);
 
@@ -178,12 +259,16 @@ rd_kafka_topic_t *rd_kafka_topic_find0_fl(const char *func,
         rd_kafka_topic_t *rkt;
 
         rd_kafka_rdlock(rk);
-        TAILQ_FOREACH(rkt, &rk->rk_topics, rkt_link) {
-                if (!rd_kafkap_str_cmp(rkt->rkt_topic, topic)) {
-                        rd_kafka_topic_keep(rkt);
-                        break;
+        if (rk->rk_topic_cnt <= RD_KAFKA_TOPIC_FIND_SCAN_MAX) {
+                TAILQ_FOREACH(rkt, &rk->rk_topics, rkt_link) {
+                        if (!rd_kafkap_str_cmp(rkt->rkt_topic, topic))
+                                break;
                 }
+        } else {
+                rkt = rd_map_get(&rk->rk_topics_by_name, topic);
         }
+        if (rkt)
+                rd_kafka_topic_keep(rkt);
         rd_kafka_rdunlock(rk);
 
         return rkt;
@@ -490,6 +575,7 @@ rd_kafka_topic_t *rd_kafka_topic_new0(rd_kafka_t *rk,
 
         TAILQ_INSERT_TAIL(&rk->rk_topics, rkt, rkt_link);
         rk->rk_topic_cnt++;
+        rd_kafka_topic_name_index_add(rk, rkt);
 
         /* Populate from metadata cache. */
         if ((rkmce = rd_kafka_metadata_cache_find(rk, topic, 1 /*valid*/)) &&
@@ -654,6 +740,7 @@ rd_kafka_topic_t *rd_kafka_topic_new_with_id(rd_kafka_t *rk,
 
         TAILQ_INSERT_TAIL(&rk->rk_topics, rkt, rkt_link);
         rk->rk_topic_cnt++;
+        rd_kafka_topic_name_index_add(rk, rkt);
 
         rkmce = rd_kafka_metadata_cache_find_by_id(rk, topic_id, 1 /*valid*/);
         if (rkmce && !rkmce->rkmce_mtopic.err) {
@@ -2380,3 +2467,124 @@ void rd_ut_kafka_topic_set_topic_exists(rd_kafka_topic_t *rkt,
         rd_kafka_wrunlock(rkt->rkt_rk);
         rd_free(partitions);
 }
+
+
+/**
+ * @name Unit tests
+ * @{
+ */
+
+/**
+ * @brief rd_kafka_topic_find() and rd_kafka_topic_find0() return the first
+ *        topic of rk_topics with a name, also when later topics share it
+ *        (rd_kafka_topic_new_with_id()) and as topics leave rk_topics in
+ *        any order. Enough other topics stay in rk_topics for the lookups
+ *        to go through rk_topics_by_name.
+ */
+static int ut_topic_find_by_name(void) {
+        static const char *names[] = {"a",   "b",   "a",   "a",   "abc", "f0",
+                                      "f1",  "f2",  "f3",  "f4",  "f5",  "f6",
+                                      "f7",  "f8",  "f9",  "f10", "f11", "f12",
+                                      "f13", "f14", "f15", "f16", "f17"};
+        rd_kafka_topic_t *rkt[RD_ARRAYSIZE(names)];
+        rd_kafka_t *rk                 = rd_calloc(1, sizeof(*rk));
+        const rd_kafkap_str_t a_of_abc = {.len = 1, .str = "abc"};
+        rd_kafka_topic_t *found;
+        size_t i;
+
+        rwlock_init(&rk->rk_lock);
+        TAILQ_INIT(&rk->rk_topics);
+        rd_map_init(&rk->rk_topics_by_name, 0, rd_kafka_topic_name_cmp,
+                    rd_kafka_topic_name_hash, NULL, NULL);
+
+        for (i = 0; i < RD_ARRAYSIZE(names); i++) {
+                rkt[i] = rd_calloc(1, sizeof(*rkt[i]));
+                memcpy(rkt[i]->rkt_magic, "IRKT", 4);
+                rkt[i]->rkt_topic = rd_kafkap_str_new(names[i], -1);
+                rd_refcnt_init(&rkt[i]->rkt_refcnt, 0);
+                rd_kafka_wrlock(rk);
+                TAILQ_INSERT_TAIL(&rk->rk_topics, rkt[i], rkt_link);
+                rk->rk_topic_cnt++;
+                rd_kafka_topic_name_index_add(rk, rkt[i]);
+                rd_kafka_wrunlock(rk);
+        }
+
+#define UT_FIND(NAME, EXPECTED)                                                \
+        do {                                                                   \
+                RD_UT_ASSERT(rk->rk_topic_cnt > RD_KAFKA_TOPIC_FIND_SCAN_MAX,  \
+                             "%d topics: rk_topics_by_name is not used",       \
+                             rk->rk_topic_cnt);                                \
+                found = rd_kafka_topic_find(rk, NAME, 1 /*lock*/);             \
+                RD_UT_ASSERT(found == (EXPECTED), "%s: found %p, not %p",      \
+                             NAME, (void *)found, (void *)(EXPECTED));         \
+                if (found)                                                     \
+                        rd_refcnt_sub(&found->rkt_refcnt);                     \
+        } while (0)
+#define UT_DEL(I)                                                              \
+        do {                                                                   \
+                rd_kafka_wrlock(rk);                                           \
+                rd_kafka_topic_name_index_del(rk, rkt[I]);                     \
+                TAILQ_REMOVE(&rk->rk_topics, rkt[I], rkt_link);                \
+                rk->rk_topic_cnt--;                                            \
+                rd_kafka_wrunlock(rk);                                         \
+        } while (0)
+
+        UT_FIND("a", rkt[0]);
+        UT_FIND("b", rkt[1]);
+        UT_FIND("abc", rkt[4]);
+        UT_FIND("f5", rkt[10]);
+        UT_FIND("ab", NULL);
+        UT_FIND("", NULL);
+
+        /* A protocol string is not NUL-terminated. */
+        found = rd_kafka_topic_find0(rk, &a_of_abc);
+        RD_UT_ASSERT(found == rkt[0], "find0: found %p, not %p", (void *)found,
+                     (void *)rkt[0]);
+        rd_refcnt_sub(&found->rkt_refcnt);
+
+        /* The middle one of the three "a": the first one stays. */
+        UT_DEL(2);
+        UT_FIND("a", rkt[0]);
+        /* The first one: the next one in rk_topics takes over. */
+        UT_DEL(0);
+        UT_FIND("a", rkt[3]);
+        UT_DEL(3);
+        UT_FIND("a", NULL);
+        UT_FIND("b", rkt[1]);
+        UT_DEL(1);
+        UT_DEL(4);
+        UT_FIND("b", NULL);
+        UT_FIND("abc", NULL);
+        UT_FIND("f0", rkt[5]);
+
+        for (i = 5; i < RD_ARRAYSIZE(names); i++)
+                UT_DEL(i);
+
+#undef UT_FIND
+#undef UT_DEL
+
+        RD_UT_ASSERT(rd_map_is_empty(&rk->rk_topics_by_name),
+                     "%" PRIusz " names left in the index",
+                     rd_map_cnt(&rk->rk_topics_by_name));
+
+        for (i = 0; i < RD_ARRAYSIZE(names); i++) {
+                rd_kafkap_str_destroy(rkt[i]->rkt_topic);
+                rd_refcnt_destroy(&rkt[i]->rkt_refcnt);
+                rd_free(rkt[i]);
+        }
+        rd_map_destroy(&rk->rk_topics_by_name);
+        rwlock_destroy(&rk->rk_lock);
+        rd_free(rk);
+
+        RD_UT_PASS();
+}
+
+int unittest_topic(void) {
+        int fails = 0;
+
+        fails += ut_topic_find_by_name();
+
+        return fails;
+}
+
+/**@}*/

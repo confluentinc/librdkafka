@@ -144,6 +144,9 @@ struct rd_kafka_topic_s {
         char rkt_magic[4]; /**< "IRKT" */
 
         TAILQ_ENTRY(rd_kafka_topic_s) rkt_link;
+        /** Next topic of rk_topics with the same name, see
+         *  rk_topics_by_name (rk_lock). */
+        struct rd_kafka_topic_s *rkt_same_name_next;
 
         rd_refcnt_t rkt_refcnt;
 
@@ -263,6 +266,9 @@ rd_kafka_topic_t *rd_kafka_topic_new_with_id(rd_kafka_t *rk,
                                              const char *topic,
                                              rd_kafka_Uuid_t topic_id,
                                              int do_lock);
+
+int rd_kafka_topic_name_cmp(const void *_a, const void *_b);
+unsigned int rd_kafka_topic_name_hash(const void *_a);
 
 rd_kafka_topic_t *rd_kafka_topic_find_fl(const char *func,
                                          int line,

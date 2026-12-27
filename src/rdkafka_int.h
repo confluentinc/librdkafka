@@ -348,6 +348,11 @@ struct rd_kafka_s {
 
         TAILQ_HEAD(, rd_kafka_topic_s) rk_topics;
         int rk_topic_cnt;
+        /** rk_topics by name (const rd_kafkap_str_t *): the first topic of
+         *  rk_topics with the name, which links the later ones through
+         *  rkt_same_name_next. Protected by rk_lock: rd_map_get() only,
+         *  which writes nothing, under the read lock. */
+        rd_map_t rk_topics_by_name;
 
         struct rd_kafka_cgrp_s *rk_cgrp;
 

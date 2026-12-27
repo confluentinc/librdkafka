@@ -1,3 +1,17 @@
+# librdkafka v2.x.x (Unreleased)
+
+## Fixes
+
+### General fixes
+
+* Fix the build with `--enable-werror` against OpenSSL 4.x, where
+  `X509_get_issuer_name()` returns a pointer to const.
+* Setting `ssl.engine.location`, `ssl.engine.id` or `ssl_engine_callback_data`
+  with an OpenSSL without ENGINE support, such as OpenSSL 4.x, failed with
+  "OpenSSL >= 1.1.x not available at build time". The error now says that
+  ENGINE support is missing.
+
+
 # librdkafka v2.17.0
 
 ## Security considerations

@@ -490,6 +490,8 @@ void rd_kafka_broker_set_state(rd_kafka_broker_t *rkb, int state) {
                                  * attempt a re-connection because of sparse
                                  * broker connections. */
                                 reset_any_broker_down_reported = rd_true;
+
+                                rd_kafka_idemp_broker_up(rkb->rkb_rk);
                         }
 
                         trigger_monitors = rd_true;

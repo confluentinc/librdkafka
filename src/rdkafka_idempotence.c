@@ -763,6 +763,26 @@ void rd_kafka_idemp_start(rd_kafka_t *rk, rd_bool_t immediate) {
 
 
 /**
+ * @brief A broker connection came up: an idempotent producer that waits for
+ *        one to acquire its PID asks now instead of on its next timer tick,
+ *        which rd_kafka_idemp_init() set 500 ms after rd_kafka_new().
+ *        In any other PID state the state machine has nothing to do.
+ *        The transactional producer follows its coordinator instead.
+ *
+ * @locality broker thread
+ * @locks none
+ */
+void rd_kafka_idemp_broker_up(rd_kafka_t *rk) {
+        if (!rd_kafka_is_idempotent(rk) || rd_kafka_is_transactional(rk) ||
+            rd_kafka_terminating(rk))
+                return;
+
+        rd_kafka_idemp_pid_timer_restart(rk, rd_true /*immediately*/,
+                                         "Broker connection is up");
+}
+
+
+/**
  * @brief Initialize the idempotent producer.
  *
  * @remark Must be called from rd_kafka_new() and only once.

@@ -127,6 +127,11 @@ and vcpkg-based packages (#5712).
 
 ### Producer fixes
 
+* An idempotent producer asks for its producer ID as soon as a broker
+  connection is up, instead of on a timer 500 ms after `rd_kafka_new()`
+  that nothing advanced: its first messages waited about half a second
+  for the ID (#5767).
+
 * Reject malformed Produce response record-error counts before allocating
   memory (#5580, @shoemoney).
 

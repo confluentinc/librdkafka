@@ -1,4 +1,4 @@
-src/rdxxhash.[ch] src/lz4*.[ch]: git@github.com:lz4/lz4.git 5ff839680134437dbf4678f3d0c7b371d84f4964
+src/rdxxhash.[ch] src/lz4*.[ch]: git@github.com:lz4/lz4.git ebb370ca83af193212df4dcbadcc5d87bc0de2f0
 
 LZ4 Library
 Copyright (c) 2011-2020, Yann Collet

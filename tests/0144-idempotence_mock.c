@@ -432,7 +432,8 @@ static void do_test_idempo_leader_change_late_success(void) {
                 rd_kafka_poll(rk, 10);
         }
 
-        rd_kafka_flush(rk, tmout_multip(10000));
+        TEST_CALL_ERR__(rd_kafka_flush(rk, tmout_multip(10000)));
+        TEST_ASSERT(remains == 0, "%d messages not delivered", remains);
         rd_kafka_destroy(rk);
 
         SUB_TEST_PASS();
@@ -448,7 +449,6 @@ static void do_test_idempo_leader_change_purge(void) {
         rd_kafka_mock_cluster_t *mcluster;
         const char *topic = "racepurge";
         rd_kafka_resp_err_t err;
-        int64_t low, high;
         int i;
 
         SUB_TEST_QUICK();
@@ -495,17 +495,11 @@ static void do_test_idempo_leader_change_purge(void) {
                 rd_kafka_poll(rk, 10);
         }
 
-        /* A message produced after the purges must still be stored. */
-        err = rd_kafka_producev(
-            rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
-            RD_KAFKA_V_VALUE("d", 1), RD_KAFKA_V_MSGFLAGS(RD_KAFKA_MSG_F_COPY),
-            RD_KAFKA_V_END);
-        TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
-        rd_kafka_flush(rk, tmout_multip(10000));
+        TEST_CALL_ERR__(rd_kafka_flush(rk, tmout_multip(10000)));
 
-        TEST_CALL_ERR__(rd_kafka_query_watermark_offsets(
-            rk, topic, 0, &low, &high, tmout_multip(5000)));
-        TEST_ASSERT(high > low, "expected the post-purge message to be stored");
+        /* A message produced after the purges must still be stored. */
+        test_curr->ignore_dr_err = rd_false;
+        test_produce_msgs2(rk, topic, 0, 0, 0, 1, NULL, 64);
 
         rd_kafka_destroy(rk);
 
@@ -686,8 +680,7 @@ static void do_test_idempo_abort_sequence_continuity(void) {
         /* The log must hold a, c, d and e, each followed by a commit or
          * abort marker. */
         TEST_ASSERT(high - low == 8,
-                    "expected 8 records in the log, not %" PRId64,
-                    high - low);
+                    "expected 8 records in the log, not %" PRId64, high - low);
 
         rd_kafka_destroy(rk);
 

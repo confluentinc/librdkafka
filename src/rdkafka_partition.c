@@ -4864,7 +4864,6 @@ int rd_kafka_toppar_purge_queues(rd_kafka_toppar_t *rktp,
                                  rd_bool_t include_xmit_msgq) {
         rd_kafka_t *rk       = rktp->rktp_rkt->rkt_rk;
         rd_kafka_msgq_t rkmq = RD_KAFKA_MSGQ_INITIALIZER(rkmq);
-        rd_bool_t was_sent   = rd_false;
         int cnt;
 
         rd_assert(rk->rk_type == RD_KAFKA_PRODUCER);
@@ -4888,11 +4887,9 @@ int rd_kafka_toppar_purge_queues(rd_kafka_toppar_t *rktp,
         if (include_xmit_msgq) {
                 rd_assert(rktp->rktp_broker);
                 rd_assert(thrd_is_current(rktp->rktp_broker->rkb_thread));
-                was_sent = rd_kafka_msgq_any_was_sent(&rktp->rktp_xmit_msgq);
                 rd_kafka_msgq_concat(&rkmq, &rktp->rktp_xmit_msgq);
         }
 
-        was_sent |= rd_kafka_msgq_any_was_sent(&rktp->rktp_msgq);
         rd_kafka_msgq_concat(&rkmq, &rktp->rktp_msgq);
         cnt = rd_kafka_msgq_len(&rkmq);
 
@@ -4913,7 +4910,8 @@ int rd_kafka_toppar_purge_queues(rd_kafka_toppar_t *rktp,
         }
         rd_kafka_toppar_unlock(rktp);
 
-        if (was_sent && (purge_flags & RD_KAFKA_PURGE_F_ABORT_TXN))
+        if ((purge_flags & RD_KAFKA_PURGE_F_ABORT_TXN) &&
+            rd_kafka_msgq_any_was_sent(&rkmq))
                 /* The broker might have stored these messages although the
                  * request failed, so their sequence numbers can't be reused:
                  * bump the epoch when the transaction is aborted. */

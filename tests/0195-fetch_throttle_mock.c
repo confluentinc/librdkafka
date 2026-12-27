@@ -635,7 +635,7 @@ static void do_test_held_back_by_other_request(void) {
         test_conf_log_interceptor_t *interceptor;
         rd_kafka_t *rk;
         struct consumed c;
-        int64_t ts;
+        int64_t ts = 0;
         int ms, broker;
 
         SUB_TEST_QUICK();

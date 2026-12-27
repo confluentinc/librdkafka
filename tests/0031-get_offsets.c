@@ -252,6 +252,56 @@ static void test_destroy_during_leader_query(rd_bool_t offsets_for_times) {
 }
 
 /**
+ * @brief A broker that only supports ListOffsets v0 can't look up offsets by
+ *        timestamp: rd_kafka_offsets_for_times() must say so rather than
+ *        report that no offset matched. BEGINNING and END still work.
+ */
+static void test_offsets_for_times_listoffsets_v0(void) {
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_conf_t *conf;
+        rd_kafka_t *rk;
+        rd_kafka_topic_partition_list_t *offsets;
+        const char *bootstraps;
+        const char *topic               = test_mk_topic_name(__FUNCTION__, 1);
+        const int64_t logical_offsets[] = {RD_KAFKA_OFFSET_BEGINNING,
+                                           RD_KAFKA_OFFSET_END};
+        rd_kafka_resp_err_t err;
+        size_t i;
+
+        SUB_TEST_QUICK();
+
+        mcluster = test_mock_cluster_new(1, &bootstraps);
+        rd_kafka_mock_topic_create(mcluster, topic, 1, 1);
+        rd_kafka_mock_set_apiversion(mcluster, 2 /*ListOffsets*/, 0, 0);
+
+        test_conf_init(&conf, NULL, 30);
+        test_conf_set(conf, "bootstrap.servers", bootstraps);
+        rk = test_create_handle(RD_KAFKA_PRODUCER, conf);
+
+        offsets = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(offsets, topic, 0)->offset = 1000;
+
+        err = rd_kafka_offsets_for_times(rk, offsets, 10 * 1000);
+        TEST_ASSERT(err == RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE,
+                    "Expected %s, got %s with offset %" PRId64,
+                    rd_kafka_err2name(RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE),
+                    rd_kafka_err2name(err), offsets->elems[0].offset);
+
+        for (i = 0; i < RD_ARRAY_SIZE(logical_offsets); i++) {
+                offsets->elems[0].offset = logical_offsets[i];
+                err = rd_kafka_offsets_for_times(rk, offsets, 10 * 1000);
+                TEST_ASSERT(!err, "offsets_for_times(%" PRId64 ") failed: %s",
+                            logical_offsets[i], rd_kafka_err2str(err));
+        }
+
+        rd_kafka_topic_partition_list_destroy(offsets);
+        rd_kafka_destroy(rk);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+/**
  * Verify that rd_kafka_(query|get)_watermark_offsets() works.
  */
 int main_0031_get_offsets(int argc, char **argv) {
@@ -341,6 +391,8 @@ int main_0031_get_offsets_mock(int argc, char **argv) {
         test_destroy_during_leader_query(rd_false);
 
         test_destroy_during_leader_query(rd_true);
+
+        test_offsets_for_times_listoffsets_v0();
 
         return 0;
 }

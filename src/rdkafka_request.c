@@ -828,6 +828,20 @@ rd_kafka_make_ListOffsetsRequest(rd_kafka_broker_t *rkb,
                 return RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE;
         }
 
+        /* v0 can only look up logical offsets (BEGINNING, END), it returns
+         * no offsets for a timestamp it can't resolve. */
+        for (i = 0; ApiVersion == 0 && i < partitions->cnt; i++) {
+                if (partitions->elems[i].offset < 0)
+                        continue;
+
+                if (errstr)
+                        rd_snprintf(errstr, errstr_size,
+                                    "ListOffsets by timestamp not supported "
+                                    "by broker, requires broker version "
+                                    ">= 0.10.1");
+                return RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE;
+        }
+
         if (ApiVersion >= 6) {
                 rd_kafka_buf_upgrade_flexver_request(rkbuf);
         }

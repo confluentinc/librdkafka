@@ -1522,8 +1522,7 @@ static void rd_kafka_rebalance_op(rd_kafka_cgrp_t *rkcg,
                              err == RD_KAFKA_RESP_ERR__REVOKE_PARTITIONS
                                  ? "unassign"
                                  : "assign",
-                             rkcg->rkcg_group_assignment->cnt,
-                             rd_kafka_error_string(error));
+                             assignment->cnt, rd_kafka_error_string(error));
                 rd_kafka_error_destroy(error);
 
                 rd_kafka_cgrp_set_join_state(rkcg,

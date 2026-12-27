@@ -155,6 +155,13 @@ and vcpkg-based packages (#5712).
 
 ### Consumer fixes
 
+* Issues: #5708.
+  Fix a crash in a `classic` protocol consumer without a rebalance callback
+  when its first eager assignment couldn't be applied, for example when the
+  group leader assigned a partition twice: the error log read the group
+  assignment before it was set.
+  Happening since 1.6.0 (@MinhazCodes-R).
+
 * Fix an integer overflow in the exponential backoff between heartbeat
   retries of the KIP-848 `consumer` group protocol and of share consumers:
   from the 32nd consecutive heartbeat without a successful response the

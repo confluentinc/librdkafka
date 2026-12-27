@@ -1179,7 +1179,7 @@ int rd_kafka_ssl_probe_and_set_default_ca_location(rd_kafka_t *rk,
  */
 static int rd_kafka_ssl_cert_issuer_match(STACK_OF(X509_NAME) * ca_dns,
                                           X509 *ca) {
-        X509_NAME *issuer_dn = X509_get_issuer_name(ca);
+        const X509_NAME *issuer_dn = X509_get_issuer_name(ca);
         X509_NAME *dn;
         int i;
 

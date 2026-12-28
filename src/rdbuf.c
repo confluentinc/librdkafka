@@ -445,7 +445,7 @@ size_t rd_buf_get_writable(rd_buf_t *rbuf, void **p) {
  *         uninitialized memory in any new segments allocated from this
  *         function).
  */
-size_t rd_buf_write(rd_buf_t *rbuf, const void *payload, size_t size) {
+size_t rd_buf_write_slow(rd_buf_t *rbuf, const void *payload, size_t size) {
         size_t remains = size;
         size_t initial_absof;
         const char *psrc = (const char *)payload;

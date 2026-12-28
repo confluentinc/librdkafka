@@ -527,6 +527,11 @@ abort_handle_ProduceResponse(rd_kafka_t *rk,
         return err;
 }
 
+static rd_bool_t abort_is_ProduceRequest(rd_kafka_mock_request_t *request,
+                                         void *opaque) {
+        return rd_kafka_mock_request_api_key(request) == RD_KAFKAP_Produce;
+}
+
 /**
  * @brief abort_transaction() while a ProduceRequest is in flight: a later
  *        failure must not leave retried messages queued, and the next
@@ -534,24 +539,29 @@ abort_handle_ProduceResponse(rd_kafka_t *rk,
  *
  * @param stored_but_refused If true, the mock stores the first batch and the
  *        client is told NOT_LEADER_FOR_PARTITION.
+ * @param before_retry If true, abort while the refused batch is queued for its
+ *        retry instead of while it is in flight.
  */
-static void do_test_idempo_abort_inflight(rd_bool_t stored_but_refused) {
+static void do_test_idempo_abort_inflight(rd_bool_t stored_but_refused,
+                                          rd_bool_t before_retry) {
         rd_kafka_t *rk;
         rd_kafka_mock_cluster_t *mcluster;
-        const char *topic = "txnabort";
+        const char *topic      = "txnabort";
+        const char *backoff_ms = before_retry ? "1000" : "50";
         rd_kafka_resp_err_t err;
         test_timing_t t_abort;
         int64_t low, high;
         int stored;
 
-        SUB_TEST_QUICK("%s",
-                       stored_but_refused ? "stored but refused" : "refused");
+        SUB_TEST_QUICK("%s, abort %s",
+                       stored_but_refused ? "stored but refused" : "refused",
+                       before_retry ? "before retry" : "in flight");
 
         abort_rewrite_first_success = stored_but_refused;
         rk = create_idempo_producer(&mcluster, 1, "transactional.id",
                                     "txn-abort", "batch.num.messages", "1",
-                                    "linger.ms", "0", "retry.backoff.ms", "50",
-                                    "ut_handle_ProduceResponse",
+                                    "linger.ms", "0", "retry.backoff.ms",
+                                    backoff_ms, "ut_handle_ProduceResponse",
                                     (char *)abort_handle_ProduceResponse, NULL);
         test_curr->ignore_dr_err = rd_true;
         TEST_CALL_ERR__(rd_kafka_mock_topic_create(mcluster, topic, 1, 1));
@@ -562,7 +572,8 @@ static void do_test_idempo_abort_inflight(rd_bool_t stored_but_refused) {
             mcluster, 1, RD_KAFKAP_Produce, 2,
             stored_but_refused ? RD_KAFKA_RESP_ERR_NO_ERROR
                                : RD_KAFKA_RESP_ERR_NOT_LEADER_FOR_PARTITION,
-            200, RD_KAFKA_RESP_ERR_NO_ERROR, 800);
+            500, RD_KAFKA_RESP_ERR_NO_ERROR, 800);
+        rd_kafka_mock_start_request_tracking(mcluster);
 
         err = rd_kafka_producev(
             rk, RD_KAFKA_V_TOPIC(topic), RD_KAFKA_V_PARTITION(0),
@@ -575,7 +586,11 @@ static void do_test_idempo_abort_inflight(rd_bool_t stored_but_refused) {
             RD_KAFKA_V_END);
         TEST_ASSERT(!err, "produce failed: %s", rd_kafka_err2str(err));
 
-        rd_usleep(80 * 1000, 0);
+        /* Wait until the broker has the first batch. The response takes 500ms
+         * and the retry is sent at least 800ms after that. */
+        test_mock_wait_matching_requests(mcluster, 1, before_retry ? 850 : 0,
+                                         abort_is_ProduceRequest, NULL);
+        rd_kafka_mock_stop_request_tracking(mcluster);
 
         TIMING_START(&t_abort, "abort_transaction");
         TEST_CALL_ERROR__(rd_kafka_abort_transaction(rk, tmout_multip(5000)));
@@ -704,8 +719,9 @@ int main_0144_idempotence_mock(int argc, char **argv) {
 
         do_test_idempo_leader_change_purge();
 
-        do_test_idempo_abort_inflight(rd_false);
-        do_test_idempo_abort_inflight(rd_true);
+        do_test_idempo_abort_inflight(rd_false, rd_false);
+        do_test_idempo_abort_inflight(rd_true, rd_false);
+        do_test_idempo_abort_inflight(rd_true, rd_true);
 
         do_test_idempo_abort_sequence_continuity();
 

@@ -175,8 +175,9 @@ and vcpkg-based packages (#5712).
   after the abort purge. Those messages were put back on the partition queue,
   where nothing sent or purged them. They are now failed immediately. If a
   purged message had already been sent, the producer epoch is bumped so the
-  next transaction cannot reuse a sequence number the broker may have stored
-  (@axm0).
+  next transaction cannot reuse a sequence number the broker may have stored.
+  Brokers older than 2.5 can't bump the epoch, so there such an abort now ends
+  in a fatal error and the producer has to be recreated (@axm0).
 
 ### Consumer fixes
 

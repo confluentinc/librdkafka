@@ -1253,9 +1253,9 @@ static void rd_kafka_destroy_app(rd_kafka_t *rk, int flags) {
         rd_atomic32_set(&rk->rk_terminate,
                         flags | RD_KAFKA_DESTROY_F_TERMINATE);
 
-        /* Wake up calls waiting for metadata cache changes and wait
-         * for them to return before the cache and rk are destroyed. */
-        rd_kafka_metadata_cache_wait_terminate(rk);
+        /* From here on the main thread may run rd_kafka_destroy_internal()
+         * at any time, so this thread must not use anything it destroys,
+         * e.g. the metadata cache and its locks. */
 
         rd_kafka_dbg(rk, GENERIC, "TERMINATE", "Interrupting timers");
         rd_kafka_wrlock(rk);
@@ -1357,6 +1357,11 @@ static void rd_kafka_destroy_internal(rd_kafka_t *rk) {
         int i;
 
         rd_kafka_dbg(rk, ALL, "DESTROY", "Destroy internal");
+
+        /* Wake up calls waiting for metadata cache changes and wait
+         * for them to return before the cache and rk are destroyed.
+         * This must be done by the thread that destroys the cache. */
+        rd_kafka_metadata_cache_wait_terminate(rk);
 
         /* Trigger any state-change waiters (which should check the
          * terminate flag whenever they wake up). */

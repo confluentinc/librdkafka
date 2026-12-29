@@ -2090,7 +2090,13 @@ static void rd_kafka_toppar_pause_resume(rd_kafka_toppar_t *rktp,
                          * things going.
                          * Typical case is when a partition is paused
                          * before anything has been consumed by app
-                         * yet thus having rktp_app_offset=INVALID. */
+                         * yet thus having rktp_app_offset=INVALID.
+                         *
+                         * While waiting for the start offset the version bump
+                         * above makes the reply outdated, so look up the same
+                         * position again: with an INVALID offset it would
+                         * start from auto.offset.reset instead of the
+                         * committed offset. */
                         if (!RD_KAFKA_TOPPAR_IS_PAUSED(rktp) &&
                             (rktp->rktp_fetch_state ==
                                  RD_KAFKA_TOPPAR_FETCH_ACTIVE ||
@@ -2099,7 +2105,11 @@ static void rd_kafka_toppar_pause_resume(rd_kafka_toppar_t *rktp,
                             rktp->rktp_next_fetch_start.offset ==
                                 RD_KAFKA_OFFSET_INVALID)
                                 rd_kafka_toppar_next_offset_handle(
-                                    rktp, rktp->rktp_next_fetch_start);
+                                    rktp,
+                                    rktp->rktp_fetch_state ==
+                                            RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT
+                                        ? rktp->rktp_query_pos
+                                        : rktp->rktp_next_fetch_start);
 
                 } else
                         rd_kafka_dbg(

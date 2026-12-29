@@ -232,6 +232,15 @@ and vcpkg-based packages (#5712).
   were consumed again, when it was unassigned, committed and assigned again
   while its committed offset was being fetched.
   Happening since 1.6.0 (#5589).
+* Fix a legacy consumer (`rd_kafka_consume_start()`) that started from
+  `auto.offset.reset` instead of the committed offset, so that messages were
+  skipped or consumed again, when a partition was paused and resumed while its
+  committed offset was being fetched.
+  Happening since 0.9.2 (#5589).
+* Fix `rd_kafka_committed()` without a timeout, and other calls to the consumer
+  group, that never returned when another thread closed the consumer at the
+  same time.
+  Happening since 2.10.0 (#5589).
 
 
 # librdkafka v2.16.0

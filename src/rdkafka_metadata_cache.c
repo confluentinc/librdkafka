@@ -979,14 +979,31 @@ void rd_kafka_metadata_cache_wait_end(rd_kafka_t *rk) {
 
 
 /**
- * @brief Wake up calls waiting in rd_kafka_metadata_cache_wait_change()
- *        and wait for all registered calls to return.
- *
- * @remark Must be called after the terminate flag is set.
+ * @brief Wake up calls waiting in rd_kafka_metadata_cache_wait_change(),
+ *        without waiting for them to return.
  *
  * @locks none
  * @locks_acquired rkmc_cnd_lock
- * @locality application thread calling rd_kafka_destroy()
+ * @locality rdkafka main thread
+ */
+void rd_kafka_metadata_cache_wakeup_waiters(rd_kafka_t *rk) {
+        mtx_lock(&rk->rk_metadata_cache.rkmc_cnd_lock);
+        cnd_broadcast(&rk->rk_metadata_cache.rkmc_cnd);
+        mtx_unlock(&rk->rk_metadata_cache.rkmc_cnd_lock);
+}
+
+
+/**
+ * @brief Wake up calls waiting in rd_kafka_metadata_cache_wait_change()
+ *        and wait for all registered calls to return.
+ *
+ * @remark Must be called after the terminate flag is set, by the thread
+ *         that then calls rd_kafka_metadata_cache_destroy(): any other
+ *         thread could still be using the lock when it's destroyed.
+ *
+ * @locks none
+ * @locks_acquired rkmc_cnd_lock
+ * @locality rdkafka main thread, or application thread if rd_kafka_new() fails
  */
 void rd_kafka_metadata_cache_wait_terminate(rd_kafka_t *rk) {
         rd_assert(rd_kafka_terminating(rk));

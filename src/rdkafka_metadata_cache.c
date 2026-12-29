@@ -979,6 +979,21 @@ void rd_kafka_metadata_cache_wait_end(rd_kafka_t *rk) {
 
 
 /**
+ * @brief Wake up calls waiting in rd_kafka_metadata_cache_wait_change(),
+ *        without waiting for them to return.
+ *
+ * @locks none
+ * @locks_acquired rkmc_cnd_lock
+ * @locality rdkafka main thread
+ */
+void rd_kafka_metadata_cache_wakeup_waiters(rd_kafka_t *rk) {
+        mtx_lock(&rk->rk_metadata_cache.rkmc_cnd_lock);
+        cnd_broadcast(&rk->rk_metadata_cache.rkmc_cnd);
+        mtx_unlock(&rk->rk_metadata_cache.rkmc_cnd_lock);
+}
+
+
+/**
  * @brief Wake up calls waiting in rd_kafka_metadata_cache_wait_change()
  *        and wait for all registered calls to return.
  *

@@ -2489,6 +2489,13 @@ static int rd_kafka_thread_main(void *arg) {
                 int timeout_ms = (sleeptime + 999) / 1000;
                 rd_kafka_q_serve(rk->rk_ops, timeout_ms, 0,
                                  RD_KAFKA_Q_CB_CALLBACK, NULL, NULL);
+
+                /* Terminating the cgrp may take up to session.timeout.ms,
+                 * don't keep calls waiting for metadata cache changes
+                 * blocked until rd_kafka_destroy_internal(). */
+                if (unlikely(rd_kafka_terminating(rk)))
+                        rd_kafka_metadata_cache_wakeup_waiters(rk);
+
                 if (rk->rk_cgrp) /* FIXME: move to timer-triggered */
                         rd_kafka_cgrp_serve(rk->rk_cgrp);
 

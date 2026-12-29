@@ -66,6 +66,12 @@ static test_ctx_t test_ctx_new_n(int nbrok) {
         memset(&ctx, 0, sizeof(ctx));
 
         ctx.mcluster = test_mock_cluster_new(nbrok, &ctx.bootstraps);
+        /* A mock broker drops its share sessions when any connection to it is
+         * closed, and clients close their bootstrap connection shortly after
+         * connecting. So if possible don't bootstrap from broker 1, to not
+         * lose the session with it in the middle of a test. */
+        if (nbrok > 1)
+                ctx.bootstraps = strchr(ctx.bootstraps, ',') + 1;
 
         TEST_ASSERT(rd_kafka_mock_set_apiversion(
                         ctx.mcluster, RD_KAFKAP_ShareGroupHeartbeat, 1, 1) ==
@@ -92,6 +98,22 @@ static test_ctx_t test_ctx_new_n(int nbrok) {
 
 static test_ctx_t test_ctx_new(void) {
         return test_ctx_new_n(1);
+}
+
+/**
+ * @brief Create topic with all its partitions on broker 1. With
+ *        test_ctx_new_n(2) broker 2 is then only used to bootstrap from.
+ */
+static void mock_topic_create_on_broker1(rd_kafka_mock_cluster_t *mcluster,
+                                         const char *topic,
+                                         int partition_cnt) {
+        int i;
+
+        TEST_CALL_ERR__(
+            rd_kafka_mock_topic_create(mcluster, topic, partition_cnt, 1));
+        for (i = 0; i < partition_cnt; i++)
+                TEST_CALL_ERR__(
+                    rd_kafka_mock_partition_set_leader(mcluster, topic, i, 1));
 }
 
 static void test_ctx_destroy(test_ctx_t *ctx) {
@@ -1469,7 +1491,7 @@ static void do_test_socket_timeout_full_ack_then_more(int api_timeout_ms,
         rd_kafka_messages_t *phase2_batch = NULL;
         test_ack_cb_state_t cb_state      = {0};
         rd_ts_t t_p1_end_us, t_callbacks_done_us;
-        int actual_wait_ms, expected_wait_ms;
+        int actual_wait_ms, expected_wait_ms, max_wait_ms;
         int min_between_rtt_ms_socket_timeout_ms;
         int min_between_api_timeout_ms_rtt_ms_socket_timeout_ms;
         rd_kafka_resp_err_t expected_phase1_commit_err;
@@ -1573,6 +1595,10 @@ static void do_test_socket_timeout_full_ack_then_more(int api_timeout_ms,
                     socket_timeout_ms;
         expected_wait_ms = min_between_rtt_ms_socket_timeout_ms -
                            min_between_api_timeout_ms_rtt_ms_socket_timeout_ms;
+        /* The broker thread looks for timed out requests once per second, so
+         * a socket timeout is noticed up to 1s late. */
+        max_wait_ms = expected_wait_ms + wait_tolerance_ms +
+                      (socket_timeout_ms < rtt_ms ? 1000 : 0);
 
         if (rtt_ms < api_timeout_ms && rtt_ms < socket_timeout_ms) {
                 /* rtt_ms smaller than both other timers: broker reply
@@ -1617,7 +1643,7 @@ static void do_test_socket_timeout_full_ack_then_more(int api_timeout_ms,
                     RD_KAFKA_RESP_ERR_REQUEST_TIMED_OUT;
         }
 
-        ctx = test_ctx_new();
+        ctx = test_ctx_new_n(2);
         rd_kafka_mock_sharegroup_set_record_lock_duration(
             ctx.mcluster, SOCKET_TIMEOUT_MATRIX_RECORD_LOCK_MS);
 
@@ -1626,10 +1652,7 @@ static void do_test_socket_timeout_full_ack_then_more(int api_timeout_ms,
         rd_snprintf(group, sizeof(group), "sg-0182-fullack-a%d-s%d",
                     api_timeout_ms, socket_timeout_ms);
 
-        TEST_ASSERT(rd_kafka_mock_topic_create(ctx.mcluster, topic,
-                                               partitions_total,
-                                               1) == RD_KAFKA_RESP_ERR_NO_ERROR,
-                    "create topic");
+        mock_topic_create_on_broker1(ctx.mcluster, topic, partitions_total);
 
         for (i = 0; i < partitions_total; i++)
                 mock_produce_partition(
@@ -1699,12 +1722,13 @@ static void do_test_socket_timeout_full_ack_then_more(int api_timeout_ms,
         actual_wait_ms = (int)((t_callbacks_done_us - t_p1_end_us) / 1000);
         TEST_SAY(
             "Phase 1 wait t_callbacks_done - t_p1_end = %dms "
-            "(expected ~%dms, tolerance %dms)\n",
-            actual_wait_ms, expected_wait_ms, wait_tolerance_ms);
+            "(expected %d..%dms)\n",
+            actual_wait_ms, expected_wait_ms - wait_tolerance_ms, max_wait_ms);
         TEST_ASSERT(actual_wait_ms >= expected_wait_ms - wait_tolerance_ms &&
-                        actual_wait_ms <= expected_wait_ms + wait_tolerance_ms,
-                    "Phase 1 wait %dms outside expected %dms +/- %dms",
-                    actual_wait_ms, expected_wait_ms, wait_tolerance_ms);
+                        actual_wait_ms <= max_wait_ms,
+                    "Phase 1 wait %dms outside expected %d..%dms",
+                    actual_wait_ms, expected_wait_ms - wait_tolerance_ms,
+                    max_wait_ms);
 
         prev_callback_cnt = cb_state.callback_cnt;
 
@@ -1817,7 +1841,7 @@ do_test_socket_timeout_partial_ack_then_remaining(int api_timeout_ms,
         rd_kafka_messages_t *phase1_batch = NULL;
         test_ack_cb_state_t cb_state      = {0};
         rd_ts_t t_p1_end_us, t_callbacks_done_us;
-        int actual_wait_ms, expected_wait_ms;
+        int actual_wait_ms, expected_wait_ms, max_wait_ms;
         int min_between_rtt_ms_socket_timeout_ms;
         int min_between_api_timeout_ms_rtt_ms_socket_timeout_ms;
         rd_kafka_resp_err_t expected_phase1_commit_err;
@@ -1849,6 +1873,10 @@ do_test_socket_timeout_partial_ack_then_remaining(int api_timeout_ms,
                     socket_timeout_ms;
         expected_wait_ms = min_between_rtt_ms_socket_timeout_ms -
                            min_between_api_timeout_ms_rtt_ms_socket_timeout_ms;
+        /* The broker thread looks for timed out requests once per second, so
+         * a socket timeout is noticed up to 1s late. */
+        max_wait_ms = expected_wait_ms + wait_tolerance_ms +
+                      (socket_timeout_ms < rtt_ms ? 1000 : 0);
 
         if (rtt_ms < api_timeout_ms && rtt_ms < socket_timeout_ms) {
                 expected_phase1_commit_err   = RD_KAFKA_RESP_ERR_NO_ERROR;
@@ -1886,7 +1914,7 @@ do_test_socket_timeout_partial_ack_then_remaining(int api_timeout_ms,
             connection_killed ? RD_KAFKA_RESP_ERR_INVALID_SHARE_SESSION_EPOCH
                               : RD_KAFKA_RESP_ERR_NO_ERROR;
 
-        ctx = test_ctx_new();
+        ctx = test_ctx_new_n(2);
         rd_kafka_mock_sharegroup_set_record_lock_duration(
             ctx.mcluster, SOCKET_TIMEOUT_MATRIX_RECORD_LOCK_MS);
 
@@ -1895,10 +1923,7 @@ do_test_socket_timeout_partial_ack_then_remaining(int api_timeout_ms,
         rd_snprintf(group, sizeof(group), "sg-0182-partial-a%d-s%d-r%d",
                     api_timeout_ms, socket_timeout_ms, rtt_ms);
 
-        TEST_ASSERT(rd_kafka_mock_topic_create(ctx.mcluster, topic,
-                                               partitions_total,
-                                               1) == RD_KAFKA_RESP_ERR_NO_ERROR,
-                    "create topic");
+        mock_topic_create_on_broker1(ctx.mcluster, topic, partitions_total);
 
         for (i = 0; i < partitions_total; i++)
                 mock_produce_partition(
@@ -1969,12 +1994,13 @@ do_test_socket_timeout_partial_ack_then_remaining(int api_timeout_ms,
         actual_wait_ms = (int)((t_callbacks_done_us - t_p1_end_us) / 1000);
         TEST_SAY(
             "Phase 1 wait t_callbacks_done - t_p1_end = %dms "
-            "(expected ~%dms, tolerance %dms)\n",
-            actual_wait_ms, expected_wait_ms, wait_tolerance_ms);
+            "(expected %d..%dms)\n",
+            actual_wait_ms, expected_wait_ms - wait_tolerance_ms, max_wait_ms);
         TEST_ASSERT(actual_wait_ms >= expected_wait_ms - wait_tolerance_ms &&
-                        actual_wait_ms <= expected_wait_ms + wait_tolerance_ms,
-                    "Phase 1 wait %dms outside expected %dms +/- %dms",
-                    actual_wait_ms, expected_wait_ms, wait_tolerance_ms);
+                        actual_wait_ms <= max_wait_ms,
+                    "Phase 1 wait %dms outside expected %d..%dms",
+                    actual_wait_ms, expected_wait_ms - wait_tolerance_ms,
+                    max_wait_ms);
 
         prev_callback_cnt = cb_state.callback_cnt;
 
@@ -2632,11 +2658,12 @@ static void do_test_no_bounce_loop_on_down_broker(void) {
         rd_kafka_conf_t *conf;
         rd_atomic32_t broker_not_up_cnt;
         rd_kafka_error_t *error;
-        rd_kafka_messages_t *batch = NULL;
-        const char *topic          = "0182-no_bounce_loop";
-        const char *group          = "sg-0182-no-bounce-loop";
-        const int msgcnt_phase1    = 5;
-        const int msgcnt_phase2    = 5;
+        rd_kafka_topic_partition_list_t *partitions = NULL;
+        rd_kafka_messages_t *batch                  = NULL;
+        const char *topic                           = "0182-no_bounce_loop";
+        const char *group                           = "sg-0182-no-bounce-loop";
+        const int msgcnt_phase1                     = 5;
+        const int msgcnt_phase2                     = 5;
         int acked, cnt;
         size_t rcvd;
         size_t share_fetch_cnt_before_drain;
@@ -2689,10 +2716,21 @@ static void do_test_no_bounce_loop_on_down_broker(void) {
          * broker (the FANOUT iteration must always deliver cached
          * acks so the broker thread can surface the error), and the
          * broker thread would legitimately log "broker not up" once.
-         * That log is unrelated to the select_broker guard. */
-        error = rd_kafka_share_commit_async(rkshare);
-        TEST_ASSERT(!error, "commit_async error: %s",
+         * That log is unrelated to the select_broker guard.
+         *
+         * Wait for the broker's reply: acks still on their way when the
+         * broker goes down are lost, and the phase-1 records are then
+         * delivered again after recovery. */
+        error = rd_kafka_share_commit_sync(rkshare, 30000, &partitions);
+        TEST_ASSERT(!error, "commit_sync error: %s",
                     error ? rd_kafka_error_string(error) : "NULL");
+        TEST_ASSERT(partitions && partitions->cnt == 1,
+                    "expected 1 partition result, got %d",
+                    partitions ? partitions->cnt : 0);
+        TEST_ASSERT(!partitions->elems[0].err,
+                    "commit_sync partition error: %s",
+                    rd_kafka_err2name(partitions->elems[0].err));
+        rd_kafka_topic_partition_list_destroy(partitions);
 
         /* Phase-2 records sit in the partition log; the post-recovery
          * consume below drains them. */

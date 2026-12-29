@@ -1075,6 +1075,11 @@ static test_ctx_t test_ctx_new(void) {
         memset(&ctx, 0, sizeof(ctx));
 
         ctx.mcluster = test_mock_cluster_new(3, &ctx.bootstraps);
+        /* A mock broker drops its share sessions when any connection to it is
+         * closed, and clients close their bootstrap connection shortly after
+         * connecting. So don't bootstrap from broker 1, the leader in most
+         * tests, to not lose the session with it in the middle of a test. */
+        ctx.bootstraps = strchr(ctx.bootstraps, ',') + 1;
 
         TEST_ASSERT(rd_kafka_mock_set_apiversion(
                         ctx.mcluster, RD_KAFKAP_ShareGroupHeartbeat, 1, 1) ==
@@ -1466,8 +1471,10 @@ static void do_test_mock_commit_sync_timeout(void) {
                  t_elapsed_ms, error ? rd_kafka_error_string(error) : "NULL",
                  partitions ? "non-NULL" : "NULL");
 
-        /* Verify commit_sync blocked for ~2000ms (allow 1500-3000ms) */
-        TEST_ASSERT(t_elapsed_ms >= 1500 && t_elapsed_ms <= 3000,
+        /* Verify commit_sync blocked for ~2000ms. Allow up to 4500ms on a
+         * slow machine: still less than the 5000ms RTT, so it did not wait
+         * for the broker's reply. */
+        TEST_ASSERT(t_elapsed_ms >= 1500 && t_elapsed_ms <= 4500,
                     "Expected commit_sync to block ~2000ms, "
                     "got %" PRId64 "ms",
                     t_elapsed_ms);

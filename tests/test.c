@@ -1227,7 +1227,10 @@ void test_conf_init(rd_kafka_conf_t **conf,
                 if (test_on_ci)
                         test_conf_set(*conf, "request.timeout.ms", "10000");
 
-#ifdef SIGIO
+#if defined(SIGIO) && !defined(__APPLE__)
+                /* Not on macOS: a thread that gets a signal while waiting for
+                 * a contended pthread_rwlock_t may never be woken up there,
+                 * and rd_kafka_destroy() would sometimes hang. */
                 {
                         char buf[64];
 

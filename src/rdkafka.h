@@ -4727,9 +4727,14 @@ rd_kafka_commit_queue(rd_kafka_t *rk,
  * stable offsets for fully committed transactions will be returned, while
  * `read_uncommitted` may return offsets for not yet committed transactions.
  *
+ * Retriable errors, such as a group coordinator that is moving to another
+ * broker, are retried until \p timeout_ms expires. If \p timeout_ms is -1 this
+ * call blocks until the coordinator answers or the consumer is closed.
+ *
  * @returns RD_KAFKA_RESP_ERR_NO_ERROR on success in which case the
  *          \p offset or \p err field of each \p partitions' element is filled
- *          in with the stored offset, or a partition specific error.
+ *          in with the stored offset, or a partition specific error,
+ *          RD_KAFKA_RESP_ERR__TIMED_OUT if \p timeout_ms expired.
  *          Else returns an error code.
  */
 RD_EXPORT rd_kafka_resp_err_t

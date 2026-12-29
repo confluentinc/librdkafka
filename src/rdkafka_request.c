@@ -1439,9 +1439,22 @@ void rd_kafka_op_handle_OffsetFetch(rd_kafka_t *rk,
 
         if (err == RD_KAFKA_RESP_ERR__DESTROY) {
                 /* Termination, quick cleanup. */
-                rd_kafka_op_destroy(rko);
+                if (rko->rko_rktp)
+                        rd_kafka_op_destroy(rko);
+                else
+                        /* rd_kafka_committed() may be waiting for the reply
+                         * without a timeout, while another thread closed the
+                         * consumer. */
+                        rd_kafka_op_reply(rko, err);
                 return;
         }
+
+        if (err == RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE && request &&
+            request->rkbuf_reqhdr.ApiVersion != -1)
+                /* A retry built for a previous coordinator with an API
+                 * version the current one doesn't support: let the caller
+                 * send a new request. */
+                err = RD_KAFKA_RESP_ERR__WAIT_COORD;
 
         offsets = rd_kafka_topic_partition_list_copy(
             rko->rko_u.offset_fetch.partitions);

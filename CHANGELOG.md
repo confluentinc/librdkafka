@@ -71,7 +71,14 @@ and vcpkg-based packages (#5712).
   `COORDINATOR_NOT_AVAILABLE` until it gets the committed offsets or its
   timeout expires, as the Java consumer's `committed()` does. Before, it
   returned the error at once. If the coordinator doesn't answer in time, it
-  now returns `RD_KAFKA_RESP_ERR__TIMED_OUT` (#5589).
+  now returns `RD_KAFKA_RESP_ERR__TIMED_OUT`. With an infinite timeout (-1)
+  it waits until the coordinator answers or the consumer is closed (#5589).
+* If fetching the committed offsets of the assigned partitions fails with an
+  error that isn't retriable, such as `GROUP_AUTHORIZATION_FAILED`, the
+  consumer now queries them again every `retry.backoff.max.ms` (1 second by
+  default) and raises the error each time, until it succeeds or the
+  partitions are unassigned. Before, it raised the error once and never
+  consumed the partitions (#5589).
 
 
 ## Fixes
@@ -195,16 +202,35 @@ and vcpkg-based packages (#5712).
   ranges, cached entries expired as soon as they were inserted, so a KIP-848
   `consumer` group protocol consumer never got any partition.
   Happening since 0.9.4 (@shimonturjeman, #5740).
-* Issues: #5586.
+* Issues: #5586, #4963.
   Fix assigned partitions that were never consumed when fetching their
   committed offset failed with `NOT_COORDINATOR`, `COORDINATOR_NOT_AVAILABLE`
-  or `COORDINATOR_LOAD_IN_PROGRESS`, as can happen while the group coordinator
-  moves to another broker, or timed out or lost its connection while the
-  assignment changed. The consumer now retries the request, with backoff,
-  against the coordinator it finds, and queries the partitions again if the
-  request can't be retried. Before, the consumer raised a "Failed to fetch
-  committed offsets" error and kept the partitions waiting for a reply that
-  never came, until they were unassigned or the consumer was restarted.
+  or `COORDINATOR_LOAD_IN_PROGRESS`. It can happen while the group coordinator
+  moves to another broker and, with Apache Kafka 4.0 or later, when the
+  coordinator's `__consumer_offsets` partition is slow to replicate: it then
+  replies `NOT_COORDINATOR` without moving. It could also happen when the
+  request timed out or lost its connection while the assignment changed, or
+  failed with any other request-level error. The consumer now retries the
+  request, with backoff, against the coordinator it finds, and queries the
+  partitions again if the request can't be retried. Before, the consumer
+  raised a "Failed to fetch committed offsets" error and kept the partitions
+  waiting for a reply that never came, until they were unassigned or the
+  consumer was restarted.
+  Happening since 1.6.0 (#5589).
+* Issues: #4789.
+  Fix a crash of the consumer when fetching the committed offsets of the
+  assigned partitions got no reply and couldn't be retried, for example when
+  the coordinator restarted and its hostname couldn't be resolved while
+  reconnecting to it.
+  Happening since 1.6.1 (#5589).
+* Fix partitions that started from `auto.offset.reset` instead of their
+  committed offset, so that messages were skipped or consumed again, when the
+  assignment changed while an ongoing transaction was blocking the committed
+  offset (`UNSTABLE_OFFSET_COMMIT`).
+  Happening since 1.6.1 (#5589).
+* Fix a partition that started from an old committed offset, so that messages
+  were consumed again, when it was unassigned, committed and assigned again
+  while its committed offset was being fetched.
   Happening since 1.6.0 (#5589).
 
 

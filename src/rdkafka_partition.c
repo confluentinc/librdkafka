@@ -1463,6 +1463,8 @@ void rd_kafka_toppar_offset_fetch(rd_kafka_toppar_t *rktp,
         rko             = rd_kafka_op_new(RD_KAFKA_OP_OFFSET_FETCH);
         rko->rko_rktp   = rd_kafka_toppar_keep(rktp);
         rko->rko_replyq = replyq;
+        /* Don't retry the request once the partition is stopped or seeked. */
+        rko->rko_version = replyq.version;
 
         rko->rko_u.offset_fetch.partitions = part;
         rko->rko_u.offset_fetch.require_stable_offsets =

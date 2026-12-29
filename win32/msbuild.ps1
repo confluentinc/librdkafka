@@ -12,10 +12,22 @@ echo "Cleaning $config $platform $toolset"
 & $msbuild win32\librdkafka.sln /p:Configuration=$config /p:Platform=$platform /p:PlatformToolset=$toolset /target:Clean
 
 echo "Building $config $platform $toolset"
-& $msbuild win32\librdkafka.sln /p:Configuration=$config /p:Platform=$platform /p:PlatformToolset=$toolset
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "msbuild failed with exit code $LASTEXITCODE"
-    exit $LASTEXITCODE
+# vcpkg's build step compiles a helper into the temp directory and loads it
+# right away. On CI machines this sometimes fails with "MSB4175: ... Access to
+# the path ... is denied", so try again, but only for that error.
+$maxAttempts = 3
+for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+    & $msbuild win32\librdkafka.sln /p:Configuration=$config /p:Platform=$platform /p:PlatformToolset=$toolset | Tee-Object -Variable buildOutput
+    $buildExitCode = $LASTEXITCODE
+    if ($buildExitCode -eq 0 -or -not ($buildOutput -match "error MSB4175") -or $attempt -eq $maxAttempts) {
+        break
+    }
+    echo "msbuild failed with MSB4175 (attempt $attempt of $maxAttempts), trying again"
+    Start-Sleep -Seconds 10
+}
+if ($buildExitCode -ne 0) {
+    Write-Error "msbuild failed with exit code $buildExitCode"
+    exit $buildExitCode
 }
 
 cd tests

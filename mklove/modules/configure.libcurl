@@ -45,8 +45,8 @@ void foo (void) {
 function install_source {
     local name=$1
     local destdir=$2
-    local ver=8.22.0
-    local checksum="d54dd598bf05927a726deb38df31c6a255ba83ff1de57c5d1464dac3ed8f44a1"
+    local ver=8.24.0
+    local checksum="879678355aba249bff88332d297dae28c606dbd435720faa52d166c2abf15ef4"
 
     echo "### Installing $name $ver from source to $destdir"
     if [[ ! -f Makefile ]]; then
@@ -63,6 +63,19 @@ function install_source {
     # We patch curl's configure file to skip this check altogether.
     if ! mkl_patch libcurl 0000 ; then
         return 1
+    fi
+
+    # curl's configure turns every -I into -isystem, and on macOS clang searches
+    # /usr/local/include (e.g. Homebrew's OpenSSL) before -isystem dirs, so curl
+    # can be built against other OpenSSL headers than the bundled ones.
+    # Pass the bundled dir through CPATH (searched like -I) and drop it from
+    # CPPFLAGS: a dir given as both CPATH and -isystem is only searched as
+    # -isystem. Subshell so this does not leak into later mklove steps.
+    (
+    if [[ $MKL_DISTRO == osx ]]; then
+        local bundled_inc="-I${destdir}/usr/include"
+        export CPATH="${destdir}/usr/include${CPATH:+:$CPATH}"
+        export CPPFLAGS="${CPPFLAGS//"$bundled_inc"/}"
     fi
 
     # Clear out LIBS to not interfer with lib detection process.
@@ -89,6 +102,7 @@ function install_source {
 	--without-{librtmp,libidn2,winidn,nghttp2,nghttp3,ngtcp2,quiche,brotli,libpsl} &&
 	time make -j &&
 	make DESTDIR="${destdir}" prefix=/usr install
+    )
     local ret=$?
 
     if [[ $MKL_DISTRO == osx ]]; then

@@ -1,4 +1,53 @@
-# librdkafka v2.x.x (Unreleased)
+# librdkafka v2.17.0
+
+## Security considerations
+
+Bundled OpenSSL was upgraded: 3.5.8 → 3.5.10 (LTS) for source/autoconf
+builds, and 3.6.3 → 3.5.10 (LTS) for vcpkg-based packages. vcpkg moved back
+from the EOL 3.6 series to the 3.5 LTS series, so the vcpkg-based packages
+now use 3.5.10 too.
+
+ * OpenSSL upgrade (3.5.8 → 3.5.10) addresses CVE-2026-84782.
+
+ * OpenSSL upgrade for vcpkg-based packages (3.6.3 → 3.5.10) addresses
+   CVE-2026-75803 and CVE-2026-84782.
+
+Bundled libcurl was upgraded: 8.22.0 → 8.24.0 for source/autoconf builds,
+and 8.21.0 → 8.24.0 for vcpkg-based packages.
+
+ * libcurl upgrade (8.22.0 → 8.24.0) addresses CVE-2026-86410,
+   CVE-2026-86412, CVE-2026-86413, CVE-2026-86414, CVE-2026-86415,
+   CVE-2026-87861, CVE-2026-87862, CVE-2026-87863, CVE-2026-87865,
+   CVE-2026-87866, CVE-2026-92386, CVE-2026-92387, CVE-2026-92388,
+   CVE-2026-92389, CVE-2026-92390, CVE-2026-92391, CVE-2026-92392,
+   CVE-2026-94265, CVE-2026-94266, CVE-2026-107928, CVE-2026-107929,
+   CVE-2026-111480, CVE-2026-111481, CVE-2026-111482, CVE-2026-111483,
+   CVE-2026-111484, CVE-2026-111878, CVE-2026-111950, CVE-2026-111951,
+   CVE-2026-111952, CVE-2026-111953, CVE-2026-111954, CVE-2026-115528,
+   CVE-2026-115529, CVE-2026-124332, CVE-2026-124333, CVE-2026-124334,
+   CVE-2026-124335, CVE-2026-125700 and CVE-2026-125701.
+Bundled zstd was upgraded from 1.5.7 to 1.6.0 for source/autoconf builds
+and vcpkg-based packages (#5711).
+
+ * zstd upgrade (1.5.7 → 1.6.0) addresses CVE-2026-124851 and fixes
+   out-of-bounds reads in the decoders of the legacy (pre-1.0) zstd
+   formats. The bundled 1.5.7 was built with these legacy decoders, so
+   `ZSTD_decompress()` ran them on a zstd-compressed message batch that
+   held a crafted legacy frame. The source/autoconf builds no longer
+   include them, and Kafka clients never produce legacy frames.
+
+Bundled zlib was upgraded from 1.3.2 to 1.4 for source/autoconf builds
+and vcpkg-based packages (#5712).
+
+ * zlib upgrade (1.3.2 → 1.4) addresses CVE-2026-85091 (buffer overflow in
+   non-blocking `gzwrite()`) and the other memory-safety fixes of zlib 1.4.
+   librdkafka only uses zlib's `deflate()` and `inflate()`, not the gzip file
+   functions, so CVE-2026-85091 doesn't affect librdkafka, but it can still
+   trigger automatic scanners.
+
+ * The zlib DLL in the Windows packages is now named `libz.dll` instead of
+   `z.dll`, following its new name in zlib 1.4.
+
 
 ## Enhancements
 
@@ -38,6 +87,16 @@
   the brokers without it. The backoff is now kept when a broker is re-created
   for the same endpoint, and a needed connection no longer skips it.
   Happening since 1.5.0, more often since 2.16.0 (#5695).
+
+* Issues: #5665.
+  A broker whose name resolves to several addresses, e.g. `localhost`
+  resolving first to an IPv6 address the broker doesn't listen on, was
+  counted as down after its first failed address. With no other broker up,
+  a re-bootstrap re-created it with a reshuffled address list before it
+  tried the next one, so connecting could take several seconds. It's now
+  counted as down only after trying all its addresses, and it resolves its
+  name again (`broker.address.ttl`) only once it tried all of them.
+  Happening since 2.16.0 (#5730).
 
 * Fix building the self-contained static library with GNU ar when the
   source directory path contains a character that ar's script parser
@@ -92,6 +151,16 @@
   message was retried immediately instead of after `retry.backoff.max.ms`
   (#5646).
 
+### Transactional producer fixes
+
+* Fix `abort_transaction()` failing with a fatal `INVALID_TXN_STATE` error
+  when an `AddPartitionsToTxn` request had not succeeded, e.g. after it
+  failed with `CONCURRENT_TRANSACTIONS`: `EndTxn` was sent for a
+  transaction the coordinator had not started. `abort_transaction()` now
+  first completes an `AddPartitionsToTxn` request whose outcome is
+  unknown, retrying it if needed as the Java producer does, and sends
+  `EndTxn` only if the coordinator started the transaction (#4849, #5678).
+
 ### Consumer fixes
 
 * Fix an integer overflow in the exponential backoff between heartbeat
@@ -130,6 +199,15 @@
   still pending, the leave is likewise deferred until after that commit.
   Eager assignors and the KIP-848 `consumer` protocol were not affected.
   Happening since 1.6.0 (#5613).
+
+* Issues: #5740.
+  Fix an integer overflow in the metadata cache expiry time when
+  `metadata.max.age.ms` is above 2147483, which also happens when it is unset
+  and `topic.metadata.refresh.interval.ms` is above 715827. The result wrapped
+  to a wrong lifetime: for a max age of 2147484 to 4294967 ms, among other
+  ranges, cached entries expired as soon as they were inserted, so a KIP-848
+  `consumer` group protocol consumer never got any partition.
+  Happening since 0.9.4 (@shimonturjeman, #5740).
 
 
 # librdkafka v2.16.0

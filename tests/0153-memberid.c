@@ -66,19 +66,33 @@ void do_test_unique_memberid() {
         const char *group_id           = test_mk_topic_name("0153-memberid", 1);
 
 #define CONSUMER_CNT 500
+        /* Number of consumers running at the same time.
+         * Each consumer needs about four threads. On Windows each thread
+         * reserves 1 MB of stack by default, so running all the consumers at
+         * once can exhaust the 2 GB address space of a 32-bit process, and
+         * the broker threads can't be created. */
+#if defined(_WIN32) && !defined(_WIN64)
+#define CONSUMER_CONCURRENCY 100
+#else
+#define CONSUMER_CONCURRENCY CONSUMER_CNT
+#endif
         thrd_t thread_id[CONSUMER_CNT];
         consumer_t consumer_args[CONSUMER_CNT];
 
         SUB_TEST_QUICK();
 
-        for (i = 0; i < CONSUMER_CNT; i++) {
-                consumer_args[i].group_id = group_id;
-                consumer_args[i].memberid = NULL;
-                thrd_create(&thread_id[i], consumer_thread, &consumer_args[i]);
-        }
+        for (i = 0; i < CONSUMER_CNT; i += CONSUMER_CONCURRENCY) {
+                int end = RD_MIN(i + CONSUMER_CONCURRENCY, CONSUMER_CNT);
 
-        for (i = 0; i < CONSUMER_CNT; i++) {
-                thrd_join(thread_id[i], NULL);
+                for (j = i; j < end; j++) {
+                        consumer_args[j].group_id = group_id;
+                        consumer_args[j].memberid = NULL;
+                        thrd_create(&thread_id[j], consumer_thread,
+                                    &consumer_args[j]);
+                }
+
+                for (j = i; j < end; j++)
+                        thrd_join(thread_id[j], NULL);
         }
 
         for (i = 0; i < CONSUMER_CNT; i++) {

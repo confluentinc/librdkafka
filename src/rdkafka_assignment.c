@@ -187,6 +187,17 @@ rd_kafka_assignment_requeue_queried_delayed(rd_kafka_t *rk,
 }
 
 /**
+ * @brief The assignment changed: make the OffsetFetch request in flight, if
+ *        any, outdated and stop backing off after an earlier one that failed,
+ *        so that new partitions are queried at once.
+ */
+static void rd_kafka_assignment_changed(rd_kafka_t *rk) {
+        rk->rk_consumer.assignment.version++;
+        rd_kafka_timer_stop(&rk->rk_timers,
+                            &rk->rk_consumer.assignment.query_tmr, 1 /*lock*/);
+}
+
+/**
  * @brief Apply the fetched committed offsets to the current assignment's
  *        queried partitions.
  *
@@ -450,6 +461,9 @@ static void rd_kafka_assignment_handle_OffsetFetch(rd_kafka_t *rk,
                 rd_kafka_dbg(rk, CGRP, "OFFSET",
                              "Offset fetch error for %d partition(s): %s", cnt,
                              rd_kafka_err2str(err));
+                if (cnt == 0)
+                        return; /* All partitions were unassigned */
+
                 rd_kafka_consumer_err(
                     rk->rk_consumer.q, rd_kafka_broker_id(rkb), err, 0, NULL,
                     NULL, RD_KAFKA_OFFSET_INVALID,
@@ -692,7 +706,8 @@ static int rd_kafka_assignment_serve_pending(rd_kafka_t *rk) {
          *    avoid using a earlier queries response for a partition that
          *    is unassigned and then assigned again).
          *  - We're not backing off after a failed query (since other events,
-         *    such as a finished commit, also serve the assignment).
+         *    such as a finished commit, also serve the assignment). A change
+         *    of the assignment stops the backoff.
          */
         rd_kafka_broker_t *coord =
             rk->rk_cgrp ? rd_kafka_cgrp_get_coord(rk->rk_cgrp) : NULL;
@@ -1004,7 +1019,7 @@ int rd_kafka_assignment_clear(rd_kafka_t *rk) {
             rk->rk_consumer.assignment.removed, rk->rk_consumer.assignment.all);
         rd_kafka_topic_partition_list_clear(rk->rk_consumer.assignment.all);
 
-        rk->rk_consumer.assignment.version++;
+        rd_kafka_assignment_changed(rk);
 
         return cnt;
 }
@@ -1185,7 +1200,7 @@ rd_kafka_assignment_add(rd_kafka_t *rk,
                      rk->rk_consumer.assignment.pending->cnt,
                      rk->rk_consumer.assignment.queried->cnt);
 
-        rk->rk_consumer.assignment.version++;
+        rd_kafka_assignment_changed(rk);
 
         return NULL;
 }
@@ -1346,7 +1361,7 @@ rd_kafka_assignment_subtract(rd_kafka_t *rk,
                 rd_assert(rk->rk_consumer.assignment.queried->cnt == 0);
         }
 
-        rk->rk_consumer.assignment.version++;
+        rd_kafka_assignment_changed(rk);
 
         return NULL;
 }

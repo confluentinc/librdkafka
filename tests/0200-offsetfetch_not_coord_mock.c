@@ -832,18 +832,14 @@ static void do_test_subscribe_coord_moves(const char *assignor) {
 
 /**
  * @brief A second member joins while every OffsetFetch request fails with
- *        \p err: the first member must be able to give up one of its two
- *        partitions, so in the end each member must consume one partition from
- *        its committed offset.
+ *        \p err, and the requests only succeed after the first member was
+ *        asked to give up one of its two partitions: in the end each member
+ *        must consume one partition from its committed offset.
  *
- * @param until_balanced if true the errors only stop once each member has one
- *        partition: the rebalance must not wait for the committed offsets.
- *        Otherwise they stop after 5 seconds, which is after the first member
- *        was asked to give up a partition.
+ * With an incremental rebalance the first member only gives up the partition
+ * once it fetched the committed offset of the one it keeps.
  */
-static void do_test_two_members(rd_kafka_resp_err_t err,
-                                const char *assignor,
-                                rd_bool_t until_balanced) {
+static void do_test_two_members(rd_kafka_resp_err_t err, const char *assignor) {
         const char *topic;
         const char *bootstraps;
         rd_kafka_mock_cluster_t *mcluster;
@@ -857,8 +853,7 @@ static void do_test_two_members(rd_kafka_resp_err_t err,
         test_timing_t t_wait;
         int i;
 
-        SUB_TEST_QUICK("%s, %s, errors %s", rd_kafka_err2name(err), assignor,
-                       until_balanced ? "until balanced" : "for 5s");
+        SUB_TEST_QUICK("%s, %s", rd_kafka_err2name(err), assignor);
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 2, 2, &bootstraps);
@@ -919,9 +914,7 @@ static void do_test_two_members(rd_kafka_resp_err_t err,
                                  errors_on ? "failing" : "working");
                 }
 
-                if (errors_on && (until_balanced ? balanced
-                                                 : TIMING_DURATION(&t_wait) >=
-                                                       5 * 1000 * 1000)) {
+                if (errors_on && TIMING_DURATION(&t_wait) >= 5 * 1000 * 1000) {
                         TEST_SAY("Stopping the OffsetFetch errors\n");
                         rd_kafka_mock_clear_request_errors(
                             mcluster, RD_KAFKAP_OffsetFetch);
@@ -1475,9 +1468,11 @@ static void do_test_legacy_consumer(rd_kafka_resp_err_t err) {
 
 
 /**
- * @brief The legacy consumer pauses and resumes a partition while it waits for
- *        the committed offset: it must still start from the committed offset,
- *        not from auto.offset.reset.
+ * @brief The legacy consumer pauses and resumes a partition, more than once,
+ *        while it waits for the committed offset: it must still start from
+ *        the committed offset, not from auto.offset.reset, and not get stuck.
+ *        The same after it consumed, stopped, which commits, and started
+ *        again.
  */
 static void do_test_legacy_pause_resume(rd_kafka_resp_err_t err) {
         const char *topic;
@@ -1487,17 +1482,15 @@ static void do_test_legacy_pause_resume(rd_kafka_resp_err_t err) {
         rd_kafka_conf_t *conf;
         rd_kafka_topic_t *rkt;
         rd_kafka_topic_partition_list_t *parts;
-        rd_kafka_message_t *rkm = NULL;
-        test_timing_t t_consume;
+        int start, i;
 
         SUB_TEST_QUICK("%s", rd_kafka_err2name(err));
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 1, 1, &bootstraps);
-        push_offsetfetch_errors(mcluster, err, 500);
         rd_kafka_mock_start_request_tracking(mcluster);
 
-        test_conf_init(&conf, NULL, 30);
+        test_conf_init(&conf, NULL, 60);
         test_conf_set(conf, "bootstrap.servers", bootstraps);
         test_conf_set(conf, "group.id", topic);
         test_conf_set(conf, "auto.offset.reset", "earliest");
@@ -1505,36 +1498,54 @@ static void do_test_legacy_pause_resume(rd_kafka_resp_err_t err) {
         rkt = rd_kafka_topic_new(rk, topic, NULL);
         TEST_ASSERT(rkt, "topic_new() failed: %s",
                     rd_kafka_err2str(rd_kafka_last_error()));
-        TEST_ASSERT(!rd_kafka_consume_start(rkt, 0, RD_KAFKA_OFFSET_STORED),
-                    "consume_start() failed: %s",
-                    rd_kafka_err2str(rd_kafka_last_error()));
-        wait_requests(mcluster, RD_KAFKAP_OffsetFetch, 2);
-
         parts = rd_kafka_topic_partition_list_new(1);
         rd_kafka_topic_partition_list_add(parts, topic, 0);
-        TEST_CALL_ERR__(rd_kafka_pause_partitions(rk, parts));
-        TEST_CALL_ERR__(rd_kafka_resume_partitions(rk, parts));
-        rd_kafka_topic_partition_list_destroy(parts);
-        rd_kafka_mock_clear_request_errors(mcluster, RD_KAFKAP_OffsetFetch);
 
-        TIMING_START(&t_consume, "CONSUME");
-        while (!rkm) {
-                TEST_ASSERT(TIMING_DURATION(&t_consume) <
+        for (start = 1; start <= 2; start++) {
+                const int64_t exp_offset = COMMITTED_OFFSET + start - 1;
+                rd_kafka_message_t *rkm  = NULL;
+                test_timing_t t_consume;
+
+                push_offsetfetch_errors(mcluster, err, 500);
+                rd_kafka_mock_clear_requests(mcluster);
+
+                TEST_ASSERT(
+                    !rd_kafka_consume_start(rkt, 0, RD_KAFKA_OFFSET_STORED),
+                    "consume_start() failed: %s",
+                    rd_kafka_err2str(rd_kafka_last_error()));
+                wait_requests(mcluster, RD_KAFKAP_OffsetFetch, 2);
+
+                for (i = 0; i < 3; i++) {
+                        TEST_CALL_ERR__(rd_kafka_pause_partitions(rk, parts));
+                        TEST_CALL_ERR__(rd_kafka_resume_partitions(rk, parts));
+                        rd_usleep(100 * 1000, 0);
+                }
+                rd_kafka_mock_clear_request_errors(mcluster,
+                                                   RD_KAFKAP_OffsetFetch);
+
+                TIMING_START(&t_consume, "CONSUME");
+                while (!rkm) {
+                        TEST_ASSERT(
+                            TIMING_DURATION(&t_consume) <
                                 (int64_t)tmout_multip(10000) * 1000,
-                            "The partition isn't consumed");
-                rd_kafka_poll(rk, 0);
-                rkm = rd_kafka_consume(rkt, 0, 100);
+                            "The partition isn't consumed after start #%d",
+                            start);
+                        rd_kafka_poll(rk, 0);
+                        rkm = rd_kafka_consume(rkt, 0, 100);
+                }
+                TIMING_STOP(&t_consume);
+                TEST_ASSERT(!rkm->err, "Unexpected consumer error: %s",
+                            rd_kafka_message_errstr(rkm));
+                TEST_ASSERT(rkm->offset == exp_offset,
+                            "Expected offset %" PRId64
+                            " after start #%d, got %" PRId64,
+                            exp_offset, start, rkm->offset);
+                rd_kafka_message_destroy(rkm);
+                rd_kafka_consume_stop(rkt, 0);
         }
-        TIMING_STOP(&t_consume);
-        TEST_ASSERT(!rkm->err, "Unexpected consumer error: %s",
-                    rd_kafka_message_errstr(rkm));
-        TEST_ASSERT(rkm->offset == COMMITTED_OFFSET,
-                    "Expected offset %d, got %" PRId64, COMMITTED_OFFSET,
-                    rkm->offset);
-        rd_kafka_message_destroy(rkm);
 
+        rd_kafka_topic_partition_list_destroy(parts);
         rd_kafka_mock_stop_request_tracking(mcluster);
-        rd_kafka_consume_stop(rkt, 0);
         rd_kafka_topic_destroy(rkt);
         rd_kafka_destroy(rk);
         test_mock_cluster_destroy(mcluster);
@@ -1807,6 +1818,61 @@ static void do_test_permanent_error_commits(void) {
 }
 
 
+/**
+ * @brief The backoff after an error that may be permanent only applies to the
+ *        current assignment: when the assignment changes, its partitions must
+ *        be queried at once.
+ */
+static void do_test_permanent_error_new_assignment(rd_bool_t incremental) {
+        const char *topic;
+        const char *bootstraps;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_t *c;
+        rd_kafka_message_t *rkm = NULL;
+        test_timing_t t_consume;
+
+        SUB_TEST_QUICK("%s", incremental ? "incremental" : "unassign");
+
+        topic    = test_mk_topic_name(__FUNCTION__, 1);
+        mcluster = create_cluster(topic, 1, 2, 2, &bootstraps);
+        push_offsetfetch_errors(
+            mcluster, RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED, 1);
+
+        c = create_consumer_v(bootstraps, topic, "retry.backoff.max.ms",
+                              "30000", NULL);
+        incremental_assign(c, topic, 0, rd_false);
+        TIMING_START(&t_consume, "ERROR");
+        while (!rkm) {
+                TEST_ASSERT(TIMING_DURATION(&t_consume) <
+                                (int64_t)tmout_multip(10000) * 1000,
+                            "No error raised");
+                rkm = rd_kafka_consumer_poll(c, 100);
+        }
+        TIMING_STOP(&t_consume);
+        TEST_ASSERT(rkm->err == RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED,
+                    "Unexpected message or error: %s",
+                    rd_kafka_message_errstr(rkm));
+        rd_kafka_message_destroy(rkm);
+
+        /* Times out before the backoff has passed. */
+        if (incremental) {
+                incremental_assign(c, topic, 1, rd_false);
+                consume_from_committed(c, 2);
+        } else {
+                test_consumer_unassign("unassign", c);
+                test_consumer_assign_partition("assign", c, topic, 0,
+                                               RD_KAFKA_OFFSET_STORED);
+                consume_from_committed(c, 1);
+        }
+
+        test_consumer_close(c);
+        rd_kafka_destroy(c);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
 /** If set hostnames can't be resolved. */
 static rd_atomic32_t resolve_fails;
 
@@ -1993,7 +2059,10 @@ wait_committed(thrd_t thrd, struct committed_call *call, int timeout_ms) {
 /**
  * @brief The consumer is closed while another thread is in
  *        rd_kafka_committed() without a timeout, retrying \p err: the call
- *        must return instead of waiting forever.
+ *        must return instead of waiting forever or for socket.timeout.ms.
+ *
+ * @param err the request-level error, or __TRANSPORT if the coordinator is
+ *            down.
  */
 static void do_test_committed_closed(rd_kafka_resp_err_t err) {
         const char *topic;
@@ -2004,26 +2073,35 @@ static void do_test_committed_closed(rd_kafka_resp_err_t err) {
 
         SUB_TEST_QUICK("%s", rd_kafka_err2name(err));
 
+        test_curr->is_fatal_cb = test_error_is_not_fatal_cb;
+
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 1, 1, &bootstraps);
-        push_offsetfetch_errors(mcluster, err, 500);
+        if (err == RD_KAFKA_RESP_ERR__TRANSPORT)
+                TEST_CALL_ERR__(rd_kafka_mock_broker_set_down(mcluster, 1));
+        else
+                push_offsetfetch_errors(mcluster, err, 500);
         rd_kafka_mock_start_request_tracking(mcluster);
 
-        /* The request can wait up to socket.timeout.ms for the coordinator,
-         * unknown once the consumer is closed. */
-        call.c     = create_consumer_v(bootstraps, topic, "socket.timeout.ms",
-                                       "1500", NULL);
-        call.topic = topic;
+        call.c          = create_consumer(bootstraps, topic, NULL);
+        call.topic      = topic;
         call.timeout_ms = -1;
         rd_atomic32_init(&call.done, 0);
         TEST_ASSERT(thrd_create(&thrd, committed_thread_main, &call) ==
                         thrd_success,
                     "thrd_create() failed");
-        wait_requests(mcluster, RD_KAFKAP_OffsetFetch, 2);
+        if (err == RD_KAFKA_RESP_ERR__TRANSPORT)
+                rd_sleep(1);
+        else
+                wait_requests(mcluster, RD_KAFKAP_OffsetFetch, 2);
+        TEST_ASSERT(!rd_atomic32_get(&call.done),
+                    "rd_kafka_committed() returned %s before close",
+                    rd_kafka_err2name(call.err));
 
         test_consumer_close(call.c);
-        wait_committed(thrd, &call, tmout_multip(15000));
-        TEST_ASSERT(call.err, "Expected rd_kafka_committed() to fail");
+        wait_committed(thrd, &call, tmout_multip(5000));
+        TEST_ASSERT(call.err == RD_KAFKA_RESP_ERR__DESTROY,
+                    "Expected __DESTROY, got %s", rd_kafka_err2name(call.err));
 
         rd_kafka_mock_stop_request_tracking(mcluster);
         rd_kafka_destroy(call.c);
@@ -2066,10 +2144,8 @@ static void do_test_committed_close_race(void) {
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 1, 1, &bootstraps);
 
-        for (i = 0; i < 20; i++) {
-                /* See do_test_committed_closed(). */
-                rd_kafka_t *c = create_consumer_v(
-                    bootstraps, topic, "socket.timeout.ms", "1500", NULL);
+        for (i = 0; i < 40; i++) {
+                rd_kafka_t *c = create_consumer(bootstraps, topic, NULL);
 
                 for (j = 0; j < (int)RD_ARRAYSIZE(calls); j++) {
                         memset(&calls[j], 0, sizeof(calls[j]));
@@ -2086,8 +2162,7 @@ static void do_test_committed_close_race(void) {
                 rd_usleep(jitter(10, 50) * 1000, 0);
                 rd_kafka_consumer_close(c);
                 for (j = 0; j < (int)RD_ARRAYSIZE(calls); j++)
-                        wait_committed(thrds[j], &calls[j],
-                                       tmout_multip(15000));
+                        wait_committed(thrds[j], &calls[j], tmout_multip(5000));
                 rd_kafka_destroy(c);
         }
 
@@ -2173,13 +2248,15 @@ int main_0200_offsetfetch_not_coord_mock(int argc, char **argv) {
 
         do_test_committed(RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
         do_test_committed_closed(RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
+        do_test_committed_closed(RD_KAFKA_RESP_ERR__TRANSPORT);
+        do_test_committed_close_race();
         do_test_committed_older_version();
 
         do_test_subscribe(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 3,
                           "cooperative-sticky");
         do_test_subscribe_coord_moves("cooperative-sticky");
         do_test_two_members(RD_KAFKA_RESP_ERR_NOT_COORDINATOR,
-                            "cooperative-sticky", rd_false);
+                            "cooperative-sticky");
 
         for (action = 0; action < ACTION__CNT; action++) {
                 do_test_action_during_errors(action, rd_true);
@@ -2194,6 +2271,8 @@ int main_0200_offsetfetch_not_coord_mock(int argc, char **argv) {
         do_test_unstable_and_coord_errors();
         do_test_permanent_error(RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED);
         do_test_permanent_error_commits();
+        do_test_permanent_error_new_assignment(rd_false);
+        do_test_permanent_error_new_assignment(rd_true);
         do_test_legacy_consumer(RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
         do_test_legacy_pause_resume(RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
 
@@ -2214,15 +2293,13 @@ int main_0200_offsetfetch_not_coord_mock(int argc, char **argv) {
         do_test_committed(RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS);
         do_test_committed_closed(
             RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS);
-        do_test_committed_close_race();
         do_test_subscribe(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 3, "range");
         do_test_subscribe(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE, 3,
                           "cooperative-sticky");
         do_test_subscribe(RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS, 3,
                           "cooperative-sticky");
         do_test_subscribe_coord_moves("range");
-        do_test_two_members(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, "range",
-                            rd_false);
+        do_test_two_members(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, "range");
         do_test_long_outage(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 50);
         do_test_legacy_consumer(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE);
         do_test_legacy_pause_resume(

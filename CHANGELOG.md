@@ -241,6 +241,9 @@ and vcpkg-based packages (#5712).
   group, that never returned when another thread closed the consumer at the
   same time.
   Happening since 2.10.0 (#5589).
+* Mock cluster: OffsetFetch now fails with `NOT_COORDINATOR` on a broker that
+  isn't the group coordinator, and returns injected request-level errors at the
+  top level without partitions, as a broker does (#5589).
 
 
 # librdkafka v2.16.0

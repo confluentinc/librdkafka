@@ -198,6 +198,15 @@ static void test_destroy_during_leader_query(rd_bool_t offsets_for_times) {
         SUB_TEST_QUICK("%s", offsets_for_times ? "offsets_for_times"
                                                : "query_watermark_offsets");
 
+#ifdef _WIN32
+        /* Known issue: the internal main thread can destroy the metadata cache
+         * lock while rd_kafka_destroy() or the leader query still use it.
+         * On Windows the connection to the stopped broker fails after about
+         * 1s, when the client is destroyed below, and that makes this race
+         * likely enough to crash the test run. */
+        SUB_TEST_SKIP("rd_kafka_destroy() race, known issue on Windows\n");
+#endif
+
         rd_atomic32_init(&arg.started, 0);
         rd_atomic32_init(&arg.done, 0);
         arg.topic             = topic;

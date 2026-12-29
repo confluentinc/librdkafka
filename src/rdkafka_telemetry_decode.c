@@ -533,6 +533,9 @@ int unit_test_telemetry(rd_kafka_type_t rk_type,
                                                  rd_kafka_broker_t *),
                         int64_t expected_value_int,
                         double expected_value_double) {
+        const size_t name_len = strlen(expected_name);
+        const rd_bool_t is_rate =
+            name_len > 5 && !strcmp(expected_name + name_len - 5, ".rate");
         rd_kafka_t *rk = rd_calloc(1, sizeof(*rk));
         rwlock_init(&rk->rk_lock);
         rd_kafka_conf_t *conf = rd_kafka_conf_new();
@@ -561,10 +564,11 @@ int unit_test_telemetry(rd_kafka_type_t rk_type,
             rd_malloc(sizeof(rd_kafka_telemetry_producer_metric_name_t) *
                       rk->rk_telemetry.matched_metrics_cnt);
         rk->rk_telemetry.matched_metrics[0] = metric_name;
+        rd_ts_t ts_test_start               = rd_uclock();
         rk->rk_telemetry.rk_historic_c.ts_start =
-            (rd_uclock() - 1000 * 1000) * 1000;
+            (ts_test_start - 1000 * 1000) * 1000;
         rk->rk_telemetry.rk_historic_c.ts_last =
-            (rd_uclock() - 1000 * 1000) * 1000;
+            (ts_test_start - 1000 * 1000) * 1000;
 
         rd_avg_init(&rk->rk_telemetry.rd_avg_current.rk_avg_poll_idle_ratio,
                     RD_AVG_GAUGE, 0, 500 * 1000, 2, rd_true);
@@ -651,7 +655,13 @@ int unit_test_telemetry(rd_kafka_type_t rk_type,
         set_metric_value(rk, rkb);
 
         TAILQ_INSERT_HEAD(&rk->rk_brokers, rkb, rkb_link);
-        rd_buf_t *rbuf              = rd_kafka_telemetry_encode_metrics(rk);
+        rd_buf_t *rbuf = rd_kafka_telemetry_encode_metrics(rk);
+        /* Rates are divided by the real time since ts_last, which is 1s plus
+         * the time it took to get here, so on a slow machine they are
+         * lower than the expected value, down to this one. */
+        double min_expected_rate =
+            expected_value_double /
+            (1.0 + (double)(rd_uclock() - ts_test_start) / 1e6);
         void *metrics_payload       = rbuf->rbuf_wpos->seg_p;
         size_t metrics_payload_size = rbuf->rbuf_wpos->seg_of;
         RD_UT_SAY("metrics_payload_size: %" PRIusz, metrics_payload_size);
@@ -670,12 +680,24 @@ int unit_test_telemetry(rd_kafka_type_t rk_type,
         RD_UT_ASSERT(strcmp(unit_test_data.metric_description,
                             expected_description) == 0,
                      "Metric description mismatch");
-        if (is_double)
+        if (is_rate)
+                RD_UT_ASSERT(
+                    unit_test_data.metric_value_double >
+                            min_expected_rate - 0.01 &&
+                        unit_test_data.metric_value_double <
+                            unit_test_data.expected_metric_value_double + 0.01,
+                    "Metric value mismatch: expected %f..%f, got %f",
+                    min_expected_rate,
+                    unit_test_data.expected_metric_value_double,
+                    unit_test_data.metric_value_double);
+        else if (is_double)
                 RD_UT_ASSERT(
                     rd_dbl_eq0(unit_test_data.metric_value_double,
                                unit_test_data.expected_metric_value_double,
                                0.01),
-                    "Metric value mismatch");
+                    "Metric value mismatch: expected %f, got %f",
+                    unit_test_data.expected_metric_value_double,
+                    unit_test_data.metric_value_double);
         else
                 RD_UT_ASSERT(unit_test_data.metric_value_int ==
                                  unit_test_data.expected_metric_value_int,

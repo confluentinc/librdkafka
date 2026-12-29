@@ -169,9 +169,9 @@ static void rd_kafka_assignment_query_tmr_cb(rd_kafka_timers_t *rkts,
 
 /**
  * @brief Same as rd_kafka_assignment_requeue_queried() but for an error that
- *        may be permanent, such as a missing ACL: serves the assignment
- *        after retry.backoff.max.ms, since querying again at once could loop
- *        at network speed.
+ *        may be permanent, such as a missing ACL: no partition is queried
+ *        until retry.backoff.max.ms has passed, since querying again at once
+ *        could loop at network speed.
  */
 static void
 rd_kafka_assignment_requeue_queried_delayed(rd_kafka_t *rk,
@@ -691,12 +691,16 @@ static int rd_kafka_assignment_serve_pending(rd_kafka_t *rk) {
          *  - There are no outstanding queries already (since we want to
          *    avoid using a earlier queries response for a partition that
          *    is unassigned and then assigned again).
+         *  - We're not backing off after a failed query (since other events,
+         *    such as a finished commit, also serve the assignment).
          */
         rd_kafka_broker_t *coord =
             rk->rk_cgrp ? rd_kafka_cgrp_get_coord(rk->rk_cgrp) : NULL;
         rd_bool_t can_query_offsets =
             coord && rk->rk_consumer.wait_commit_cnt == 0 &&
-            rk->rk_consumer.assignment.queried->cnt == 0;
+            rk->rk_consumer.assignment.queried->cnt == 0 &&
+            !rd_kafka_timer_is_started(&rk->rk_timers,
+                                       &rk->rk_consumer.assignment.query_tmr);
         int i;
 
         if (can_query_offsets)

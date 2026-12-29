@@ -259,13 +259,14 @@ static void check_offsetfetch_moved(rd_kafka_mock_cluster_t *mcluster) {
 
 /**
  * @brief Wait until consumer \p c, that just started, uses its coordinator and
- *        sent its two startup coordinator queries: the first one finds the
- *        coordinator and setting it triggers a second one.
+ *        is done with its startup coordinator queries.
  *
- * More queries are sent, one per second, until the coordinator's connection is
- * up. Fetching the committed offset of \p topic waits for that. The next query
- * is then only sent after coordinator.query.interval.ms, so only an error
- * makes the consumer look for a new coordinator.
+ * The first query finds the coordinator and setting it triggers a second one,
+ * which isn't sent if no broker is up at that time. More queries are sent, one
+ * per second, until the coordinator's connection is up. Fetching the committed
+ * offset of \p topic waits for that. The next query is then only sent after
+ * coordinator.query.interval.ms, so only an error makes the consumer look for
+ * a new coordinator.
  *
  * Clears the tracked requests.
  */
@@ -274,12 +275,18 @@ static void wait_startup_coord_queries(rd_kafka_mock_cluster_t *mcluster,
                                        const char *topic) {
         rd_kafka_topic_partition_list_t *parts =
             rd_kafka_topic_partition_list_new(1);
+        int i;
 
         rd_kafka_topic_partition_list_add(parts, topic, 0);
         TEST_CALL_ERR__(rd_kafka_committed(c, parts, tmout_multip(10000)));
         rd_kafka_topic_partition_list_destroy(parts);
 
-        wait_requests(mcluster, RD_KAFKAP_FindCoordinator, 2);
+        /* A second query that was sent is about to reach the cluster. */
+        for (i = 0; i < tmout_multip(500) / 10 &&
+                    get_requests(mcluster, RD_KAFKAP_FindCoordinator, NULL,
+                                 NULL, 0) < 2;
+             i++)
+                rd_usleep(10 * 1000, 0);
         rd_kafka_mock_clear_requests(mcluster);
 }
 
@@ -386,7 +393,7 @@ static void do_test_assignment_changed(rd_kafka_resp_err_t err) {
                  * meanwhile. */
                 rd_kafka_mock_broker_push_request_error_rtts(
                     mcluster, 1, RD_KAFKAP_OffsetFetch, 1, err,
-                    tmout_multip(1000));
+                    tmout_multip(2000));
 
         rd_kafka_mock_start_request_tracking(mcluster);
 
@@ -439,8 +446,8 @@ static void do_test_assignment_replaced(void) {
         /* The first request fails while the second one is in flight. */
         rd_kafka_mock_broker_push_request_error_rtts(
             mcluster, 1, RD_KAFKAP_OffsetFetch, 2,
-            RD_KAFKA_RESP_ERR_NOT_COORDINATOR, tmout_multip(500),
-            RD_KAFKA_RESP_ERR_NO_ERROR, tmout_multip(1500));
+            RD_KAFKA_RESP_ERR_NOT_COORDINATOR, tmout_multip(2000),
+            RD_KAFKA_RESP_ERR_NO_ERROR, tmout_multip(3000));
 
         rd_kafka_mock_start_request_tracking(mcluster);
 
@@ -545,7 +552,7 @@ static void do_test_coord_moves_older_version(void) {
         /* Delay the reply until the coordinator moved. */
         rd_kafka_mock_broker_push_request_error_rtts(
             mcluster, 1, RD_KAFKAP_OffsetFetch, 1,
-            RD_KAFKA_RESP_ERR_NOT_COORDINATOR, tmout_multip(500));
+            RD_KAFKA_RESP_ERR_NOT_COORDINATOR, tmout_multip(2000));
 
         test_consumer_assign_partition("assign", c, topic, 0,
                                        RD_KAFKA_OFFSET_STORED);
@@ -787,7 +794,7 @@ static void do_test_subscribe_coord_moves(const char *assignor) {
         mcluster = create_cluster(topic, 2, 2, 2, &bootstraps);
         rd_kafka_mock_broker_push_request_error_rtts(
             mcluster, 1, RD_KAFKAP_OffsetFetch, 1,
-            RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 500);
+            RD_KAFKA_RESP_ERR_NOT_COORDINATOR, tmout_multip(2000));
         rd_kafka_mock_start_request_tracking(mcluster);
 
         c = create_consumer_v(bootstraps, topic,
@@ -1221,7 +1228,8 @@ static void do_test_no_committed_offset(rd_bool_t change_assignment) {
         mcluster = create_cluster(topic, 1, 2, 1, &bootstraps);
         rd_kafka_mock_broker_push_request_error_rtts(
             mcluster, 1, RD_KAFKAP_OffsetFetch, 2,
-            RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 500,
+            RD_KAFKA_RESP_ERR_NOT_COORDINATOR,
+            change_assignment ? tmout_multip(2000) : 0,
             RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 0);
         rd_kafka_mock_start_request_tracking(mcluster);
 
@@ -1632,6 +1640,103 @@ static void do_test_permanent_error(rd_kafka_resp_err_t err) {
 }
 
 
+/**
+ * @brief While OffsetFetch fails with an error that may be permanent, the
+ *        application keeps committing. A finished commit serves the
+ *        assignment: this must not send the next OffsetFetch request, and
+ *        raise the next error, before the backoff has passed.
+ */
+static void do_test_permanent_error_commits(void) {
+        const char *topic;
+        const char *bootstraps;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_t *c;
+        rd_kafka_topic_partition_list_t *offsets;
+        int64_t ts[16];
+        size_t req_cnt, i;
+        int commit_cnt     = 0;
+        rd_bool_t consumed = rd_false;
+        test_timing_t t_commits, t_consume;
+
+        SUB_TEST();
+
+        topic    = test_mk_topic_name(__FUNCTION__, 1);
+        mcluster = create_cluster(topic, 1, 2, 2, &bootstraps);
+        push_offsetfetch_errors(
+            mcluster, RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED, 1000);
+        rd_kafka_mock_start_request_tracking(mcluster);
+
+        c = create_consumer_v(bootstraps, topic, "retry.backoff.max.ms", "500",
+                              NULL);
+        incremental_assign(c, topic, 0, rd_false);
+
+        offsets = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(offsets, topic, 1)->offset =
+            COMMITTED_OFFSET;
+
+        TIMING_START(&t_commits, "COMMITS");
+        while (TIMING_DURATION(&t_commits) < 2000 * 1000) {
+                rd_kafka_message_t *rkm;
+
+                TEST_CALL_ERR__(rd_kafka_commit(c, offsets, 0 /*sync*/));
+                commit_cnt++;
+
+                rkm = rd_kafka_consumer_poll(c, 10);
+                if (!rkm)
+                        continue;
+                TEST_ASSERT(rkm->err ==
+                                RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED,
+                            "Unexpected message or error: %s",
+                            rd_kafka_message_errstr(rkm));
+                rd_kafka_message_destroy(rkm);
+        }
+        TIMING_STOP(&t_commits);
+        rd_kafka_topic_partition_list_destroy(offsets);
+
+        req_cnt = get_requests(mcluster, RD_KAFKAP_OffsetFetch, ts, NULL,
+                               RD_ARRAYSIZE(ts));
+        TEST_SAY("%" PRIusz " OffsetFetch requests during %d commits\n",
+                 req_cnt, commit_cnt);
+        TEST_ASSERT(req_cnt >= 2 && req_cnt <= RD_ARRAYSIZE(ts),
+                    "Unexpected number of OffsetFetch requests: %" PRIusz,
+                    req_cnt);
+        for (i = 1; i < req_cnt; i++)
+                TEST_ASSERT((ts[i] - ts[i - 1]) / 1000 >= 400,
+                            "OffsetFetch #%" PRIusz " was sent %" PRId64
+                            "ms after the previous one, expected 500ms",
+                            i, (ts[i] - ts[i - 1]) / 1000);
+
+        /* The cause is fixed: past the errors already raised, if any, the
+         * partition is consumed. */
+        rd_kafka_mock_clear_request_errors(mcluster, RD_KAFKAP_OffsetFetch);
+        TIMING_START(&t_consume, "CONSUME");
+        while (!consumed) {
+                rd_kafka_message_t *rkm = rd_kafka_consumer_poll(c, 100);
+
+                TEST_ASSERT(TIMING_DURATION(&t_consume) <
+                                (int64_t)tmout_multip(10000) * 1000,
+                            "The partition isn't consumed");
+                if (!rkm)
+                        continue;
+                if (!rkm->err) {
+                        TEST_ASSERT(rkm->offset == COMMITTED_OFFSET,
+                                    "Expected offset %d, got %" PRId64,
+                                    COMMITTED_OFFSET, rkm->offset);
+                        consumed = rd_true;
+                }
+                rd_kafka_message_destroy(rkm);
+        }
+        TIMING_STOP(&t_consume);
+
+        rd_kafka_mock_stop_request_tracking(mcluster);
+        test_consumer_close(c);
+        rd_kafka_destroy(c);
+        test_mock_cluster_destroy(mcluster);
+
+        SUB_TEST_PASS();
+}
+
+
 /** If set hostnames can't be resolved. */
 static rd_atomic32_t resolve_fails;
 
@@ -1745,7 +1850,7 @@ static void do_test_superseded_reply(void) {
 
         rd_kafka_mock_broker_push_request_error_rtts(
             mcluster, 1, RD_KAFKAP_OffsetFetch, 2, RD_KAFKA_RESP_ERR_NO_ERROR,
-            tmout_multip(1500), RD_KAFKA_RESP_ERR_NO_ERROR, tmout_multip(1500));
+            tmout_multip(3000), RD_KAFKA_RESP_ERR_NO_ERROR, tmout_multip(3000));
         incremental_assign(c, topic, 0, rd_false);
         wait_requests(mcluster, RD_KAFKAP_OffsetFetch, 1);
         incremental_assign(c, topic, 0, rd_true);
@@ -1886,7 +1991,7 @@ static void do_test_committed_older_version(void) {
         /* Delay the reply until the coordinator moved. */
         rd_kafka_mock_broker_push_request_error_rtts(
             mcluster, 1, RD_KAFKAP_OffsetFetch, 1,
-            RD_KAFKA_RESP_ERR_NOT_COORDINATOR, tmout_multip(500));
+            RD_KAFKA_RESP_ERR_NOT_COORDINATOR, tmout_multip(2000));
         TEST_ASSERT(thrd_create(&thrd, committed_thread_main, &call) ==
                         thrd_success,
                     "thrd_create() failed");
@@ -1973,6 +2078,8 @@ int main_0200_offsetfetch_not_coord_mock(int argc, char **argv) {
         do_test_assignment_changed(RD_KAFKA_RESP_ERR_UNSTABLE_OFFSET_COMMIT);
         do_test_permanent_error(RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED);
         do_test_permanent_error(RD_KAFKA_RESP_ERR_UNKNOWN);
+
+        do_test_permanent_error_commits();
         do_test_coord_resolve_failure();
         do_test_superseded_reply();
         do_test_committed_closed(RD_KAFKA_RESP_ERR_NOT_COORDINATOR);

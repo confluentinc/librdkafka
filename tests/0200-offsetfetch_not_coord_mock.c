@@ -305,7 +305,7 @@ static void do_test_coord_err_retried(rd_kafka_resp_err_t err, int err_cnt) {
         size_t req_cnt, i;
         int j;
 
-        SUB_TEST("%s x %d", rd_kafka_err2name(err), err_cnt);
+        SUB_TEST_QUICK("%s x %d", rd_kafka_err2name(err), err_cnt);
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = test_mock_cluster_new(1, &bootstraps);
@@ -371,7 +371,7 @@ static void do_test_assignment_changed(rd_kafka_resp_err_t err) {
         rd_kafka_t *c;
         rd_bool_t timed_out = err == RD_KAFKA_RESP_ERR__TIMED_OUT;
 
-        SUB_TEST("%s", rd_kafka_err2name(err));
+        SUB_TEST_QUICK("%s", rd_kafka_err2name(err));
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = test_mock_cluster_new(1, &bootstraps);
@@ -432,7 +432,7 @@ static void do_test_assignment_replaced(void) {
         rd_kafka_t *c;
         size_t req_cnt;
 
-        SUB_TEST();
+        SUB_TEST_QUICK();
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = test_mock_cluster_new(1, &bootstraps);
@@ -486,7 +486,7 @@ static void do_test_coord_moves(void) {
         rd_kafka_mock_cluster_t *mcluster;
         rd_kafka_t *c;
 
-        SUB_TEST();
+        SUB_TEST_QUICK();
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = test_mock_cluster_new(2, &bootstraps);
@@ -530,7 +530,7 @@ static void do_test_coord_moves_older_version(void) {
         rd_kafka_mock_cluster_t *mcluster;
         rd_kafka_t *c;
 
-        SUB_TEST();
+        SUB_TEST_QUICK();
 
         /* The old coordinator closes the connection if a retry reaches it
          * after the version change. */
@@ -592,7 +592,7 @@ static void do_test_committed(rd_kafka_resp_err_t err) {
         rd_kafka_resp_err_t ret;
         int j;
 
-        SUB_TEST("%s", rd_kafka_err2name(err));
+        SUB_TEST_QUICK("%s", rd_kafka_err2name(err));
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = test_mock_cluster_new(1, &bootstraps);
@@ -754,7 +754,8 @@ do_test_subscribe(rd_kafka_resp_err_t err, int err_cnt, const char *assignor) {
         rd_kafka_mock_cluster_t *mcluster;
         rd_kafka_t *c;
 
-        SUB_TEST("%s x %d, %s", rd_kafka_err2name(err), err_cnt, assignor);
+        SUB_TEST_QUICK("%s x %d, %s", rd_kafka_err2name(err), err_cnt,
+                       assignor);
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 2, 2, &bootstraps);
@@ -788,7 +789,7 @@ static void do_test_subscribe_coord_moves(const char *assignor) {
         int cnt                = 0;
         test_timing_t t_wait;
 
-        SUB_TEST("%s", assignor);
+        SUB_TEST_QUICK("%s", assignor);
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 2, 2, 2, &bootstraps);
@@ -856,8 +857,8 @@ static void do_test_two_members(rd_kafka_resp_err_t err,
         test_timing_t t_wait;
         int i;
 
-        SUB_TEST("%s, %s, errors %s", rd_kafka_err2name(err), assignor,
-                 until_balanced ? "until balanced" : "for 5s");
+        SUB_TEST_QUICK("%s, %s, errors %s", rd_kafka_err2name(err), assignor,
+                       until_balanced ? "until balanced" : "for 5s");
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 2, 2, &bootstraps);
@@ -969,8 +970,8 @@ static void do_test_action_during_errors(action_t action, rd_bool_t in_flight) {
         test_timing_t t_action;
         size_t req_cnt;
 
-        SUB_TEST("%s, request %s", action_names[action],
-                 in_flight ? "in flight" : "waiting to be retried");
+        SUB_TEST_QUICK("%s, request %s", action_names[action],
+                       in_flight ? "in flight" : "waiting to be retried");
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 1, 1, &bootstraps);
@@ -1077,7 +1078,7 @@ static void do_test_long_outage(rd_kafka_resp_err_t err, int err_cnt) {
         int64_t *ts;
         size_t req_cnt, i;
 
-        SUB_TEST("%s x %d", rd_kafka_err2name(err), err_cnt);
+        SUB_TEST_QUICK("%s x %d", rd_kafka_err2name(err), err_cnt);
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 1, 1, &bootstraps);
@@ -1123,8 +1124,8 @@ static void do_test_coord_down(rd_bool_t coord_moves) {
         rd_kafka_mock_cluster_t *mcluster;
         rd_kafka_t *c;
 
-        SUB_TEST("%s", coord_moves ? "coordinator moves"
-                                   : "same coordinator comes back");
+        SUB_TEST_QUICK("%s", coord_moves ? "coordinator moves"
+                                         : "same coordinator comes back");
 
         /* Disconnects are expected. */
         test_curr->is_fatal_cb = test_error_is_not_fatal_cb;
@@ -1174,7 +1175,7 @@ static void do_test_assignment_replaced_timed_out(void) {
         rd_kafka_mock_cluster_t *mcluster;
         rd_kafka_t *c;
 
-        SUB_TEST();
+        SUB_TEST_QUICK();
 
         test_curr->is_fatal_cb = test_error_is_not_fatal_cb;
 
@@ -1222,7 +1223,7 @@ static void do_test_no_committed_offset(rd_bool_t change_assignment) {
         int cnt                = 0;
         test_timing_t t_consume;
 
-        SUB_TEST("%s", change_assignment ? "queried again" : "retried");
+        SUB_TEST_QUICK("%s", change_assignment ? "queried again" : "retried");
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 2, 1, &bootstraps);
@@ -1277,7 +1278,7 @@ static void do_test_explicit_offset_not_blocked(void) {
         int64_t next_offset[2] = {2, COMMITTED_OFFSET};
         test_timing_t t_consume;
 
-        SUB_TEST();
+        SUB_TEST_QUICK();
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 2, 2, &bootstraps);
@@ -1335,7 +1336,7 @@ static void do_test_commit_outstanding(void) {
         int64_t next_offset[2] = {COMMITTED_OFFSET, COMMITTED_OFFSET};
         test_timing_t t_consume;
 
-        SUB_TEST();
+        SUB_TEST_QUICK();
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 2, 2, &bootstraps);
@@ -1405,7 +1406,7 @@ static void do_test_legacy_consumer(rd_kafka_resp_err_t err) {
         size_t req_cnt;
         test_timing_t t_consume;
 
-        SUB_TEST("%s", rd_kafka_err2name(err));
+        SUB_TEST_QUICK("%s", rd_kafka_err2name(err));
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 1, 1, &bootstraps);
@@ -1486,7 +1487,7 @@ static void do_test_offsetfetch_unsupported(void) {
         int err_cnt = 0;
         test_timing_t t_poll;
 
-        SUB_TEST();
+        SUB_TEST_QUICK();
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 1, 1, &bootstraps);
@@ -1533,7 +1534,7 @@ static void do_test_unstable_and_coord_errors(void) {
         rd_kafka_t *c;
         size_t req_cnt;
 
-        SUB_TEST();
+        SUB_TEST_QUICK();
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 2, 2, &bootstraps);
@@ -1583,7 +1584,7 @@ static void do_test_permanent_error(rd_kafka_resp_err_t err) {
         size_t req_cnt, i;
         test_timing_t t_errors;
 
-        SUB_TEST("%s", rd_kafka_err2name(err));
+        SUB_TEST_QUICK("%s", rd_kafka_err2name(err));
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 2, 2, &bootstraps);
@@ -1658,7 +1659,7 @@ static void do_test_permanent_error_commits(void) {
         rd_bool_t consumed = rd_false;
         test_timing_t t_commits, t_consume;
 
-        SUB_TEST();
+        SUB_TEST_QUICK();
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 2, 2, &bootstraps);
@@ -1771,7 +1772,7 @@ static void do_test_coord_resolve_failure(void) {
         rd_kafka_t *c;
         size_t req_cnt;
 
-        SUB_TEST();
+        SUB_TEST_QUICK();
 
         /* Disconnects are expected. */
         test_curr->is_fatal_cb = test_error_is_not_fatal_cb;
@@ -1839,7 +1840,7 @@ static void do_test_superseded_reply(void) {
         int64_t next_offset[1] = {COMMITTED_OFFSET + 3};
         test_timing_t t_consume;
 
-        SUB_TEST();
+        SUB_TEST_QUICK();
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 1, 1, &bootstraps);
@@ -1932,7 +1933,7 @@ static void do_test_committed_closed(rd_kafka_resp_err_t err) {
         struct committed_call call = {NULL};
         thrd_t thrd;
 
-        SUB_TEST("%s", rd_kafka_err2name(err));
+        SUB_TEST_QUICK("%s", rd_kafka_err2name(err));
 
         topic    = test_mk_topic_name(__FUNCTION__, 1);
         mcluster = create_cluster(topic, 1, 1, 1, &bootstraps);
@@ -1974,7 +1975,7 @@ static void do_test_committed_older_version(void) {
         struct committed_call call = {NULL};
         thrd_t thrd;
 
-        SUB_TEST();
+        SUB_TEST_QUICK();
 
         test_curr->is_fatal_cb = test_error_is_not_fatal_cb;
 
@@ -2022,38 +2023,28 @@ int main_0200_offsetfetch_not_coord_mock(int argc, char **argv) {
 
         TEST_SKIP_MOCK_CLUSTER(0);
 
-        do_test_coord_err_retried(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 1);
         do_test_coord_err_retried(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 3);
-        do_test_coord_err_retried(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE,
-                                  3);
-        do_test_coord_err_retried(
-            RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS, 3);
 
         do_test_assignment_changed(RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
-        do_test_assignment_changed(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE);
-        do_test_assignment_changed(
-            RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS);
         do_test_assignment_changed(RD_KAFKA_RESP_ERR__TIMED_OUT);
+        do_test_assignment_changed(RD_KAFKA_RESP_ERR_UNSTABLE_OFFSET_COMMIT);
         do_test_assignment_replaced();
+        do_test_assignment_replaced_timed_out();
+        do_test_superseded_reply();
 
         do_test_coord_moves();
         do_test_coord_moves_older_version();
+        do_test_coord_down(rd_false);
+        do_test_coord_down(rd_true);
+        do_test_coord_resolve_failure();
 
         do_test_committed(RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
-        do_test_committed(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE);
-        do_test_committed(RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS);
+        do_test_committed_closed(RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
+        do_test_committed_older_version();
 
-        do_test_subscribe(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 3, "range");
         do_test_subscribe(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 3,
                           "cooperative-sticky");
-        do_test_subscribe(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE, 3,
-                          "cooperative-sticky");
-        do_test_subscribe(RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS, 3,
-                          "cooperative-sticky");
-        do_test_subscribe_coord_moves("range");
         do_test_subscribe_coord_moves("cooperative-sticky");
-        do_test_two_members(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, "range",
-                            rd_false);
         do_test_two_members(RD_KAFKA_RESP_ERR_NOT_COORDINATOR,
                             "cooperative-sticky", rd_false);
 
@@ -2062,30 +2053,44 @@ int main_0200_offsetfetch_not_coord_mock(int argc, char **argv) {
                 do_test_action_during_errors(action, rd_false);
         }
 
-        do_test_long_outage(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 50);
-        do_test_coord_down(rd_false);
-        do_test_coord_down(rd_true);
-        do_test_assignment_replaced_timed_out();
         do_test_no_committed_offset(rd_false);
         do_test_no_committed_offset(rd_true);
         do_test_explicit_offset_not_blocked();
         do_test_commit_outstanding();
-        do_test_legacy_consumer(RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
-        do_test_legacy_consumer(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE);
         do_test_offsetfetch_unsupported();
         do_test_unstable_and_coord_errors();
-
-        do_test_assignment_changed(RD_KAFKA_RESP_ERR_UNSTABLE_OFFSET_COMMIT);
         do_test_permanent_error(RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED);
-        do_test_permanent_error(RD_KAFKA_RESP_ERR_UNKNOWN);
-
         do_test_permanent_error_commits();
-        do_test_coord_resolve_failure();
-        do_test_superseded_reply();
-        do_test_committed_closed(RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
+        do_test_legacy_consumer(RD_KAFKA_RESP_ERR_NOT_COORDINATOR);
+
+        /* Quick mode runs each scenario once: skip the other errors and
+         * assignors. */
+        if (test_quick)
+                return 0;
+
+        do_test_coord_err_retried(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 1);
+        do_test_coord_err_retried(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE,
+                                  3);
+        do_test_coord_err_retried(
+            RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS, 3);
+        do_test_assignment_changed(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE);
+        do_test_assignment_changed(
+            RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS);
+        do_test_committed(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE);
+        do_test_committed(RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS);
         do_test_committed_closed(
             RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS);
-        do_test_committed_older_version();
+        do_test_subscribe(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 3, "range");
+        do_test_subscribe(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE, 3,
+                          "cooperative-sticky");
+        do_test_subscribe(RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS, 3,
+                          "cooperative-sticky");
+        do_test_subscribe_coord_moves("range");
+        do_test_two_members(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, "range",
+                            rd_false);
+        do_test_long_outage(RD_KAFKA_RESP_ERR_NOT_COORDINATOR, 50);
+        do_test_legacy_consumer(RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE);
+        do_test_permanent_error(RD_KAFKA_RESP_ERR_UNKNOWN);
 
         return 0;
 }

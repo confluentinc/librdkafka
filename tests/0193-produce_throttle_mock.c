@@ -808,10 +808,13 @@ static void do_test_reconnect_while_throttled(rd_bool_t queued) {
         struct msgres first, held, after;
         int thr_cnt, thr_ms, thr_broker, added;
         int64_t window_end;
-        size_t cnt = 0;
+        size_t cnt;
+        int attempt = 1;
 
         SUB_TEST_QUICK("%s", queued ? "message held back" : "no message");
 
+retry:
+        cnt = 0;
         events_reset();
         mcluster = test_mock_cluster_new(2, &bootstraps);
         TEST_CALL_ERR__(rd_kafka_mock_topic_create(mcluster, topic, 1, 1));
@@ -889,6 +892,19 @@ static void do_test_reconnect_while_throttled(rd_bool_t queued) {
                 mtx_lock(&events_lock);
                 added = events.broker_added_cnt[broker_id];
                 mtx_unlock(&events_lock);
+
+                if (added != 1 && attempt++ < 3) {
+                        /* The client happened to request the metadata while the
+                         * broker was down, so this is not the case to test. */
+                        TEST_SAY("Broker %" PRId32
+                                 " was added %d times, trying again\n",
+                                 broker_id, added);
+                        rd_kafka_destroy(rk);
+                        rd_free(interceptor);
+                        test_mock_cluster_destroy(mcluster);
+                        goto retry;
+                }
+
                 TEST_ASSERT(added == 1,
                             "Expected broker %" PRId32
                             " to be added to the client once, it was %d "

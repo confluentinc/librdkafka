@@ -442,12 +442,19 @@ test_destroy_with_cached_acks_and_delayed_broker(int destroy_flags) {
 
         SUB_TEST_QUICK("destroy_flags=0x%x", destroy_flags);
 
-        mcluster = test_mock_cluster_new(1, &bootstraps);
+        /* A mock broker drops its share sessions when any connection to it is
+         * closed, and the consumer closes its bootstrap connection shortly
+         * after connecting. So bootstrap from broker 2 only, to not lose the
+         * session with the leader, broker 1. */
+        mcluster   = test_mock_cluster_new(2, &bootstraps);
+        bootstraps = strchr(bootstraps, ',') + 1;
         rd_kafka_mock_sharegroup_set_auto_offset_reset(mcluster, 1);
 
         TEST_ASSERT(rd_kafka_mock_topic_create(mcluster, topic, 1, 1) ==
                         RD_KAFKA_RESP_ERR_NO_ERROR,
                     "Failed to create mock topic");
+        TEST_CALL_ERR__(
+            rd_kafka_mock_partition_set_leader(mcluster, topic, 0, 1));
 
         TEST_SAY("Producing %d messages to topic %s\n", TEST_MSGS, topic);
         test_produce_msgs_easy_v(topic, 0, 0, 0, TEST_MSGS, 16,

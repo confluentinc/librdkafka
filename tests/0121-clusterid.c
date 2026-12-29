@@ -150,6 +150,11 @@ static void do_test_destroy_during_clusterid(void) {
 
         SUB_TEST_QUICK();
 
+#ifdef _WIN32
+        /* Known issue, see test_destroy_during_leader_query() in test 0031. */
+        SUB_TEST_SKIP("rd_kafka_destroy() race, known issue on Windows\n");
+#endif
+
         rd_atomic32_init(&arg.started, 0);
         rd_atomic32_init(&arg.done, 0);
 

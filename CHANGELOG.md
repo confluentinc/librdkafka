@@ -90,13 +90,6 @@ and vcpkg-based packages (#5712).
   name again (`broker.address.ttl`) only once it tried all of them.
   Happening since 2.16.0 (#5730).
 
-* Fix a crash or hang in `rd_kafka_destroy()`. The internal main thread could
-  destroy the metadata cache while it was still used by the thread calling
-  `rd_kafka_destroy()`, or by an `rd_kafka_clusterid()`,
-  `rd_kafka_query_watermark_offsets()` or `rd_kafka_offsets_for_times()` call
-  waiting for metadata in another thread.
-  Happening since 2.16.0 (#5775).
-
 * Fix building the self-contained static library with GNU ar when the
   source directory path contains a character that ar's script parser
   rejects, such as the `@` in an npm scoped package path (@maschwenk, #5657).

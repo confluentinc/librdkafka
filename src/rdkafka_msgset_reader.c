@@ -125,10 +125,15 @@ typedef struct rd_kafka_msgset_reader_s {
 
         int msetr_relative_offsets; /**< Bool: using relative offsets */
 
+        int msetr_inner; /**< Bool: inner MessageSet of a compressed
+                          *   Message, which must not hold compressed
+                          *   Messages itself. */
+
         /**< Outer/wrapper Message fields. */
         struct {
-                int64_t offset; /**< Relative_offsets: outer message's
-                                 *   Offset (last offset) */
+                int64_t offset; /**< Outer message's Offset (last offset):
+                                 *   relative offsets are converted
+                                 *   from it. */
                 rd_kafka_timestamp_type_t tstype; /**< Compressed
                                                    *   MessageSet's
                                                    *   timestamp type. */
@@ -200,6 +205,10 @@ typedef struct rd_kafka_msgset_reader_s {
 
         int msetr_aborted_cnt; /**< Number of aborted MessageSets
                                 *   encountered. */
+
+        size_t msetr_decompressed_size; /**< Bytes the compressed
+                                         *   MessageSets read so far
+                                         *   decompressed to. */
 
         const char *msetr_srcname; /**< Optional message source string,
                                     *   used in debug logging to
@@ -278,29 +287,61 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
         int codec = Attributes & RD_KAFKA_MSG_ATTR_COMPRESSION_MASK;
         rd_kafka_resp_err_t err = RD_KAFKA_RESP_ERR_NO_ERROR;
         rd_kafka_buf_t *rkbufz;
+        /* Decompressed data is bounded like a protocol response. */
+        size_t max_size =
+            (size_t)msetr->msetr_rkb->rkb_rk->rk_conf.recv_max_msg_size;
+        char reason[128];
+        /* Share consumer: another consumer may decompress what this one
+         * could not, unless the data itself is at fault. */
+        rd_kafka_share_internal_acknowledgement_type ack_type =
+            RD_KAFKA_SHARE_INTERNAL_ACK_RELEASE;
 
         msetr->msetr_compression = codec;
+
+        /* A compressed MessageSet inside another one is refused before
+         * it is read: rd_kafka_msgset_reader_inner_check() */
+        rd_dassert(!msetr->msetr_inner);
+
+        /* A partition's compressed MessageSets in one response are bounded
+         * in all, not only each one: once those read so far decompressed
+         * to receive.message.max.bytes, this one and the rest are left to
+         * the next Fetch request, as at the end of a partial response.
+         * The first one is always read, so the partition makes progress.
+         * Not for share consumers, which would acknowledge the records
+         * left unread as gaps. */
+        if (unlikely(msetr->msetr_decompressed_size >= max_size) &&
+            !RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk)) {
+                rd_rkb_dbg(msetr->msetr_rkb, MSG | RD_KAFKA_DBG_FETCH, "CODEC",
+                           "%s [%" PRId32
+                           "]: compressed MessageSet at offset "
+                           "%" PRId64
+                           " and the rest left to the next fetch: those "
+                           "before it decompressed to %" PRIusz
+                           " bytes (receive.message.max.bytes %" PRIusz ")",
+                           rktp->rktp_rkt->rkt_topic->str, rktp->rktp_partition,
+                           Offset, msetr->msetr_decompressed_size, max_size);
+                return RD_KAFKA_RESP_ERR__PARTIAL;
+        }
 
         switch (codec) {
 #if WITH_ZLIB
         case RD_KAFKA_COMPRESSION_GZIP: {
-                uint64_t outlenx = 0;
-
                 /* Decompress Message payload */
-                iov.iov_base = rd_gz_decompress(compressed,
-                                                (int)compressed_size, &outlenx);
+                iov.iov_base = rd_gz_decompress(compressed, compressed_size,
+                                                max_size, &iov.iov_len);
                 if (unlikely(!iov.iov_base)) {
                         rd_rkb_dbg(msetr->msetr_rkb, MSG, "GZIP",
                                    "Failed to decompress Gzip "
                                    "message at offset %" PRId64 " of %" PRIusz
-                                   " bytes: "
-                                   "ignoring message",
-                                   Offset, compressed_size);
-                        err = RD_KAFKA_RESP_ERR__BAD_COMPRESSION;
+                                   " bytes (corrupt, truncated or larger "
+                                   "than receive.message.max.bytes %" PRIusz
+                                   "): ignoring message",
+                                   Offset, compressed_size, max_size);
+                        err = iov.iov_len > max_size
+                                  ? RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE
+                                  : RD_KAFKA_RESP_ERR__BAD_COMPRESSION;
                         goto err;
                 }
-
-                iov.iov_len = (size_t)outlenx;
         } break;
 #endif
 
@@ -328,7 +369,8 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
                         inbuf = inbuf + snappy_java_hdrlen;
                         inlen -= snappy_java_hdrlen;
                         iov.iov_base = rd_kafka_snappy_java_uncompress(
-                            inbuf, inlen, &iov.iov_len, errstr, sizeof(errstr));
+                            inbuf, inlen, max_size, &iov.iov_len, errstr,
+                            sizeof(errstr));
 
                         if (unlikely(!iov.iov_base)) {
                                 rd_rkb_dbg(msetr->msetr_rkb, MSG, "SNAPPY",
@@ -341,7 +383,9 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
                                            rktp->rktp_rkt->rkt_topic->str,
                                            rktp->rktp_partition, Offset,
                                            errstr);
-                                err = RD_KAFKA_RESP_ERR__BAD_COMPRESSION;
+                                err = iov.iov_len > max_size
+                                          ? RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE
+                                          : RD_KAFKA_RESP_ERR__BAD_COMPRESSION;
                                 goto err;
                         }
 
@@ -364,8 +408,26 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
                                 goto err;
                         }
 
-                        /* Allocate output buffer for uncompressed data */
-                        iov.iov_base = rd_malloc(iov.iov_len);
+                        if (unlikely(iov.iov_len > max_size)) {
+                                rd_rkb_dbg(msetr->msetr_rkb, MSG, "SNAPPY",
+                                           "Snappy compressed payload "
+                                           "for message at offset %" PRId64
+                                           " (%" PRIusz
+                                           " bytes) would uncompress to "
+                                           "%" PRIusz
+                                           " bytes, more than "
+                                           "receive.message.max.bytes "
+                                           "%" PRIusz ": ignoring message",
+                                           Offset, inlen, iov.iov_len,
+                                           max_size);
+                                err = RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE;
+                                goto err;
+                        }
+
+                        /* Allocate output buffer for uncompressed data,
+                         * at least one byte as malloc(0) may return NULL:
+                         * an empty payload is refused below. */
+                        iov.iov_base = rd_malloc(RD_MAX(iov.iov_len, 1));
                         if (unlikely(!iov.iov_base)) {
                                 rd_rkb_dbg(msetr->msetr_rkb, MSG, "SNAPPY",
                                            "Failed to allocate Snappy "
@@ -438,6 +500,23 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
 
         rd_assert(iov.iov_base);
 
+        if (unlikely(iov.iov_len == 0)) {
+                /* Kafka never writes a compressed MessageSet that
+                 * decompresses to nothing, and no buffer can be read
+                 * from an empty one. */
+                rd_rkb_dbg(msetr->msetr_rkb, MSG, "CODEC",
+                           "%s [%" PRId32 "]: Message at offset %" PRId64
+                           " decompressed to 0 bytes: ignoring message",
+                           rktp->rktp_rkt->rkt_topic->str, rktp->rktp_partition,
+                           Offset);
+                rd_free(iov.iov_base);
+                err      = RD_KAFKA_RESP_ERR__BAD_MSG;
+                ack_type = RD_KAFKA_SHARE_INTERNAL_ACK_REJECT;
+                goto err;
+        }
+
+        msetr->msetr_decompressed_size += iov.iov_len;
+
         /*
          * Decompression successful
          */
@@ -466,13 +545,14 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
                      * support for MsgVersion < 2 */
                     NULL, &msetr->msetr_rkq);
 
-                inner_msetr.msetr_srcname = "compressed ";
+                inner_msetr.msetr_srcname      = "compressed ";
+                inner_msetr.msetr_inner        = 1;
+                inner_msetr.msetr_outer.offset = Offset;
 
                 if (MsgVersion == 1) {
                         /* postproc() will convert relative to
                          * absolute offsets */
                         inner_msetr.msetr_relative_offsets = 1;
-                        inner_msetr.msetr_outer.offset     = Offset;
 
                         /* Apply single LogAppendTime timestamp for
                          * all messages. */
@@ -515,6 +595,17 @@ rd_kafka_msgset_reader_decompress(rd_kafka_msgset_reader_t *msetr,
         return err;
 
 err:
+        if (err == RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE)
+                /* As for a message too large to fetch */
+                rd_snprintf(reason, sizeof(reason),
+                            "decompressed size exceeds "
+                            "receive.message.max.bytes (%" PRIusz
+                            "), try increasing receive.message.max.bytes",
+                            max_size);
+        else
+                rd_snprintf(reason, sizeof(reason), "%s",
+                            rd_kafka_err2str(err));
+
         /* Enqueue error messsage:
          * Create op and push on temporary queue. */
         if (!RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk)) {
@@ -524,7 +615,7 @@ err:
                     msetr->msetr_tver->version, NULL, rktp, Offset,
                     "Decompression (codec 0x%x) of message at %" PRIu64
                     " of %" PRIusz " bytes failed: %s",
-                    codec, Offset, compressed_size, rd_kafka_err2str(err));
+                    codec, Offset, compressed_size, reason);
                 return err;
         } else {
                 /**
@@ -538,13 +629,13 @@ err:
                             msetr->msetr_tver->version, NULL, rktp, Offset,
                             "Decompression (codec 0x%x) of message at %" PRIu64
                             " of %" PRIusz " bytes failed: %s",
-                            codec, Offset, compressed_size,
-                            rd_kafka_err2str(err));
+                            codec, Offset, compressed_size, reason);
                 } else {
                         /* Share consumer with MessageSet v2: report error for
                          * the entire batch with RELEASE acknowledgement —
                          * decompression capability varies by consumer, so
-                         * another consumer might succeed on the same batch. */
+                         * another consumer might succeed on the same batch —
+                         * or REJECT if no consumer can (ack_type). */
                         int64_t LastOffset =
                             msetr->msetr_v2_hdr->BaseOffset +
                             msetr->msetr_v2_hdr->LastOffsetDelta;
@@ -559,13 +650,13 @@ err:
                             &msetr->msetr_rkq, msetr->msetr_broker_id, err,
                             msetr->msetr_tver->version, rktp,
                             msetr->msetr_v2_hdr->BaseOffset, LastOffset,
-                            RD_KAFKA_SHARE_INTERNAL_ACK_RELEASE,
+                            ack_type,
                             "Decompression (codec 0x%x) of MessageSet at "
                             "offsets "
                             "%" PRId64 "-%" PRId64 " of %" PRIusz
                             " bytes failed: %s",
                             codec, msetr->msetr_v2_hdr->BaseOffset, LastOffset,
-                            compressed_size, rd_kafka_err2str(err));
+                            compressed_size, reason);
                 }
         }
 
@@ -1465,6 +1556,77 @@ err_parse:
 
 
 /**
+ * @brief Refuse a compressed Message(Set) of MsgVersion \p MagicByte at the
+ *        read position of the inner MessageSet of a compressed Message.
+ *
+ * Compressed MessageSets do not nest: Kafka never writes one inside
+ * another, and the Java client refuses it too. Each level would recurse
+ * and could multiply the decompressed size once more.
+ *
+ * This runs before the Message(Set) is read, so that no offset filter
+ * skips it, and refuses the whole outer Message: the inner Messages read
+ * before it are dropped, so that none of them is delivered at a wrong
+ * offset or moves the fetch position past the outer Message.
+ *
+ * @returns RD_KAFKA_RESP_ERR__BAD_MSG if refused, else
+ *          RD_KAFKA_RESP_ERR_NO_ERROR (a partial Message(Set) is left to
+ *          its reader).
+ */
+static rd_kafka_resp_err_t
+rd_kafka_msgset_reader_inner_check(rd_kafka_msgset_reader_t *msetr,
+                                   int8_t MagicByte) {
+        rd_kafka_toppar_t *rktp = msetr->msetr_rktp;
+        size_t read_offset = rd_slice_offset(&msetr->msetr_rkbuf->rkbuf_reader);
+        int16_t Attributes;
+
+        /* Attributes follow the MagicByte in MsgVersion v0..1 (int8), and
+         * the Crc after the MagicByte in v2 (int16). */
+        if (MagicByte == 2) {
+                int16_t v;
+                if (!rd_slice_peek(&msetr->msetr_rkbuf->rkbuf_reader,
+                                   read_offset + 8 + 4 + 4 + 1 + 4, &v,
+                                   sizeof(v)))
+                        return RD_KAFKA_RESP_ERR_NO_ERROR;
+                Attributes = (int16_t)be16toh(v);
+        } else {
+                int8_t v;
+                if (!rd_slice_peek(&msetr->msetr_rkbuf->rkbuf_reader,
+                                   read_offset + 8 + 4 + 4 + 1, &v, sizeof(v)))
+                        return RD_KAFKA_RESP_ERR_NO_ERROR;
+                Attributes = v;
+        }
+
+        if (likely(!(Attributes & RD_KAFKA_MSG_ATTR_COMPRESSION_MASK)))
+                return RD_KAFKA_RESP_ERR_NO_ERROR;
+
+        rd_rkb_dbg(msetr->msetr_rkb, MSG, "CODEC",
+                   "%s [%" PRId32 "]: Compressed message at offset %" PRId64
+                   " holds a compressed MessageSet: ignoring message",
+                   rktp->rktp_rkt->rkt_topic->str, rktp->rktp_partition,
+                   msetr->msetr_outer.offset);
+
+        rd_kafka_q_purge(&msetr->msetr_rkq);
+        msetr->msetr_msgcnt       = 0;
+        msetr->msetr_msg_bytes    = 0;
+        msetr->msetr_next_offset  = 0;
+        msetr->msetr_leader_epoch = -1;
+        msetr->msetr_ctrl_cnt     = 0;
+        msetr->msetr_aborted_cnt  = 0;
+
+        rd_kafka_consumer_err(&msetr->msetr_rkq, msetr->msetr_broker_id,
+                              RD_KAFKA_RESP_ERR__BAD_MSG,
+                              msetr->msetr_tver->version, NULL, rktp,
+                              msetr->msetr_outer.offset,
+                              "Compressed message at offset %" PRId64
+                              " holds a compressed MessageSet: nested "
+                              "compression is not supported",
+                              msetr->msetr_outer.offset);
+
+        return RD_KAFKA_RESP_ERR__BAD_MSG;
+}
+
+
+/**
  * @brief Parse and read messages from msgset reader buffer.
  */
 static rd_kafka_resp_err_t
@@ -1507,6 +1669,17 @@ rd_kafka_msgset_reader(rd_kafka_msgset_reader_t *msetr) {
                         }
                         continue;
                 }
+
+                if (unlikely(msetr->msetr_inner) &&
+                    (err =
+                         rd_kafka_msgset_reader_inner_check(msetr, MagicByte)))
+                        /* For share consumer: the error op is queued, so
+                         * stop the inner reader without error to let the
+                         * rest of the ShareFetch response proceed. */
+                        return RD_KAFKA_IS_SHARE_CONSUMER(
+                                   msetr->msetr_rkb->rkb_rk)
+                                   ? RD_KAFKA_RESP_ERR_NO_ERROR
+                                   : err;
 
                 /* Use MsgVersion-specific reader */
                 err = reader[(int)MagicByte](msetr);
@@ -1570,10 +1743,19 @@ static rd_kafka_resp_err_t
 rd_kafka_msgset_reader_run(rd_kafka_msgset_reader_t *msetr) {
         rd_kafka_toppar_t *rktp = msetr->msetr_rktp;
         rd_kafka_resp_err_t err;
-        int64_t last_offset = -1;
+        int64_t last_offset          = -1;
+        rd_bool_t left_to_next_fetch = rd_false;
 
         /* Parse MessageSets and messages */
         err = rd_kafka_msgset_reader(msetr);
+
+        if (err == RD_KAFKA_RESP_ERR__PARTIAL) {
+                /* The rest was left to the next Fetch request
+                 * (rd_kafka_msgset_reader_decompress()): not an error,
+                 * nor a sign that the fetch size is too small. */
+                left_to_next_fetch = rd_true;
+                err                = RD_KAFKA_RESP_ERR_NO_ERROR;
+        }
 
         if (unlikely(rd_kafka_q_len(&msetr->msetr_rkq) == 0)) {
                 /* The message set didn't contain at least one full message
@@ -1589,7 +1771,7 @@ rd_kafka_msgset_reader_run(rd_kafka_msgset_reader_t *msetr) {
                  * backoffs, since we'll want to continue fetching the
                  * remaining truncated messages as soon as possible.
                  */
-                if (msetr->msetr_ctrl_cnt > 0) {
+                if (msetr->msetr_ctrl_cnt > 0 || left_to_next_fetch) {
                         /* Noop */
                         if (err == RD_KAFKA_RESP_ERR__UNDERFLOW)
                                 err = RD_KAFKA_RESP_ERR_NO_ERROR;

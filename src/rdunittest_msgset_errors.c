@@ -48,10 +48,24 @@
 #include "rdkafka_share_acknowledgement.h"
 #include "rdkafka_buf.h"
 #include "rdkafka_msgset.h"
+#include "rdcrc32.h"
+#include "rdvarint.h"
 #include "crc32c.h"
 
+#if WITH_LZ4_EXT
+#include <lz4frame.h>
+#else
+#include "lz4frame.h"
+#endif
+#if WITH_ZLIB
+#include <zlib.h>
+#endif
+#if WITH_SNAPPY
+#include "snappy.h"
+#endif
 #if WITH_ZSTD
 #include "rdkafka_zstd.h"
+#include <zstd.h>
 #endif
 
 
@@ -1519,3 +1533,1098 @@ int rd_kafka_unittest_msgset_errors(void) {
 
         return fails;
 }
+
+
+/**
+ * @name Unit tests for decompressing MessageSets
+ * @{
+ */
+
+/** receive.message.max.bytes of the decompression unit tests */
+#define UT_DECOMPRESS_MAX_SIZE 100000
+
+typedef enum {
+        UT_GZIP,
+        UT_SNAPPY,      /**< Unframed */
+        UT_SNAPPY_JAVA, /**< Snappy-java framing */
+        UT_LZ4,         /**< Uncompressed size not in the frame */
+        UT_LZ4_SIZED,   /**< Uncompressed size in the frame */
+        UT_ZSTD,
+} ut_codec_t;
+
+static const char *ut_codec_names[] = {"gzip", "snappy",      "snappy-java",
+                                       "lz4",  "lz4 (sized)", "zstd"};
+
+static const int ut_codec_attrs[] = {
+    RD_KAFKA_COMPRESSION_GZIP,   RD_KAFKA_COMPRESSION_SNAPPY,
+    RD_KAFKA_COMPRESSION_SNAPPY, RD_KAFKA_COMPRESSION_LZ4,
+    RD_KAFKA_COMPRESSION_LZ4,    RD_KAFKA_COMPRESSION_ZSTD};
+
+/** @brief Write \p v to \p buf as a \p size bytes big-endian integer. */
+static void ut_write_be(char *buf, int64_t v, int size) {
+        uint64_t u = (uint64_t)v;
+        int i;
+
+        for (i = size - 1; i >= 0; i--, u >>= 8)
+                buf[i] = (char)(u & 0xff);
+}
+
+/**
+ * @brief Write a MsgVersion 1 Message with a null Key to \p buf.
+ *
+ * @returns the number of bytes written: 34 + \p value_len.
+ */
+static size_t ut_msg_v1_write(char *buf,
+                              int64_t Offset,
+                              int8_t Attributes,
+                              const char *value,
+                              size_t value_len) {
+        size_t MessageSize = 4 + 1 + 1 + 8 + 4 + 4 + value_len;
+
+        ut_write_be(buf, Offset, 8);
+        ut_write_be(buf + 8, (int64_t)MessageSize, 4);
+        buf[16] = 1; /* MagicByte */
+        buf[17] = (char)Attributes;
+        ut_write_be(buf + 18, 0, 8);  /* Timestamp */
+        ut_write_be(buf + 26, -1, 4); /* Key */
+        ut_write_be(buf + 30, (int64_t)value_len, 4);
+        memcpy(buf + 34, value, value_len);
+        /* The Crc covers the Message from its MagicByte */
+        ut_write_be(buf + 12, rd_crc32(buf + 16, MessageSize - 4), 4);
+
+        return 12 + MessageSize;
+}
+
+/**
+ * @brief Write a MsgVersion 2 Record with a null Key and no Headers to
+ *        \p buf, which must have room for 43 + \p value_len bytes.
+ *
+ * @returns the number of bytes written.
+ */
+static size_t ut_record_v2_write(char *buf,
+                                 int32_t OffsetDelta,
+                                 const char *value,
+                                 size_t value_len) {
+        char hdr[32];
+        size_t hdrlen = 0;
+        size_t of;
+
+        hdr[hdrlen++] = 0;                                 /* Attributes */
+        hdrlen += rd_uvarint_enc_i64(hdr + hdrlen, 10, 0); /* Timestamp */
+        hdrlen += rd_uvarint_enc_i32(hdr + hdrlen, 10, OffsetDelta);
+        hdr[hdrlen++] = 1; /* Key: null (zigzag -1) */
+        hdrlen += rd_uvarint_enc_i64(hdr + hdrlen, 10, (int64_t)value_len);
+
+        /* Length, then the Record, ending with a Headers count of 0 */
+        of = rd_uvarint_enc_i64(buf, 10, (int64_t)(hdrlen + value_len + 1));
+        memcpy(buf + of, hdr, hdrlen);
+        of += hdrlen;
+        memcpy(buf + of, value, value_len);
+        of += value_len;
+        buf[of++] = 0;
+
+        return of;
+}
+
+/**
+ * @returns what a compressed MessageSet of \p MsgVersion decompresses to:
+ *          \p msgcnt uncompressed Messages (v1, at relative offsets 0..)
+ *          or Records (v2), with Values of \p value_len bytes; and its
+ *          size in \p sizep.
+ */
+static char *
+ut_payload_new(int MsgVersion, int msgcnt, size_t value_len, size_t *sizep) {
+        char *value = rd_malloc(value_len);
+        char *buf   = rd_malloc((size_t)msgcnt * (43 + value_len));
+        size_t of   = 0;
+        int i;
+
+        for (i = 0; i < msgcnt; i++) {
+                memset(value, 'a' + (i % 26), value_len);
+                if (MsgVersion == 1)
+                        of += ut_msg_v1_write(buf + of, i, 0, value, value_len);
+                else
+                        of += ut_record_v2_write(buf + of, i, value, value_len);
+        }
+
+        rd_free(value);
+        *sizep = of;
+        return buf;
+}
+
+/**
+ * @returns \p len bytes of \p in compressed as a producer would with
+ *          \p codec, and the compressed size in \p sizep; or NULL if
+ *          compression failed.
+ */
+static char *
+ut_compress(ut_codec_t codec, const char *in, size_t len, size_t *sizep) {
+        char *out = NULL;
+
+        switch (codec) {
+#if WITH_ZLIB
+        case UT_GZIP: {
+                z_stream strm = RD_ZERO_INIT;
+                size_t outsize;
+                int r;
+
+                if (deflateInit2(&strm, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
+                                 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+                        return NULL;
+                outsize        = deflateBound(&strm, (uLong)len);
+                out            = rd_malloc(outsize);
+                strm.next_in   = (unsigned char *)in;
+                strm.avail_in  = (uInt)len;
+                strm.next_out  = (unsigned char *)out;
+                strm.avail_out = (uInt)outsize;
+                r              = deflate(&strm, Z_FINISH);
+                *sizep         = strm.total_out;
+                deflateEnd(&strm);
+                if (r != Z_STREAM_END) {
+                        rd_free(out);
+                        return NULL;
+                }
+        } break;
+#endif
+
+#if WITH_SNAPPY
+        case UT_SNAPPY:
+        case UT_SNAPPY_JAVA: {
+                /* snappy-java: magic, version, compatible version, then
+                 * chunks of at most 32 KiB, each its length and its
+                 * Snappy data. */
+                static const char snappy_java_hdr[16] = {
+                    (char)0x82, 'S', 'N', 'A', 'P', 'P', 'Y', 0,
+                    0,          0,   0,   1,   0,   0,   0,   1};
+                rd_bool_t java = codec == UT_SNAPPY_JAVA;
+                size_t chunk   = java ? 32 * 1024 : len;
+                size_t of      = java ? 16 : 0;
+                size_t in_of   = 0;
+                struct snappy_env senv;
+
+                out = rd_malloc(
+                    of +
+                    (len / (32 * 1024) + 1) *
+                        (4 + rd_kafka_snappy_max_compressed_length(chunk)));
+                if (java)
+                        memcpy(out, snappy_java_hdr, 16);
+
+                rd_kafka_snappy_init_env_sg(&senv, 1 /*iov enable*/);
+                do {
+                        size_t n            = RD_MIN(chunk, len - in_of);
+                        struct iovec iov_in = {.iov_base = (void *)(in + in_of),
+                                               .iov_len  = n};
+                        struct iovec iov_out = {
+                            .iov_base = out + of + (java ? 4 : 0),
+                            .iov_len =
+                                rd_kafka_snappy_max_compressed_length(n)};
+
+                        if (rd_kafka_snappy_compress_iov(&senv, &iov_in, 1, n,
+                                                         &iov_out)) {
+                                rd_kafka_snappy_free_env(&senv);
+                                rd_free(out);
+                                return NULL;
+                        }
+                        if (java) {
+                                ut_write_be(out + of, (int64_t)iov_out.iov_len,
+                                            4);
+                                of += 4;
+                        }
+                        of += iov_out.iov_len;
+                        in_of += n;
+                } while (in_of < len);
+                rd_kafka_snappy_free_env(&senv);
+                *sizep = of;
+        } break;
+#endif
+
+        case UT_LZ4:
+        case UT_LZ4_SIZED: {
+                LZ4F_preferences_t prefs = {
+                    .frameInfo = {.blockMode = LZ4F_blockIndependent}};
+                size_t outsize;
+
+                if (codec == UT_LZ4_SIZED)
+                        prefs.frameInfo.contentSize = len;
+                outsize = LZ4F_compressFrameBound(len, &prefs);
+                out     = rd_malloc(outsize);
+                *sizep  = LZ4F_compressFrame(out, outsize, in, len, &prefs);
+                if (LZ4F_isError(*sizep)) {
+                        rd_free(out);
+                        return NULL;
+                }
+        } break;
+
+#if WITH_ZSTD
+        case UT_ZSTD:
+                out = rd_malloc(ZSTD_compressBound(len));
+                *sizep =
+                    ZSTD_compress(out, ZSTD_compressBound(len), in, len, 1);
+                if (ZSTD_isError(*sizep)) {
+                        rd_free(out);
+                        return NULL;
+                }
+                break;
+#endif
+
+        default:
+                RD_NOTREACHED();
+        }
+
+        return out;
+}
+
+/**
+ * @returns a compressed MessageSet of \p MsgVersion: a v1 Message or a v2
+ *          RecordBatch with \p Attributes, \p msgcnt messages and
+ *          \p z as its compressed Value or Records; its size in \p sizep.
+ */
+static char *ut_msgset_new(int MsgVersion,
+                           int8_t Attributes,
+                           int msgcnt,
+                           const char *z,
+                           size_t zsize,
+                           size_t *sizep) {
+        char *buf = rd_malloc(61 + zsize);
+
+        if (MsgVersion == 1) {
+                /* The Offset of the last inner Message */
+                *sizep = ut_msg_v1_write(buf, msgcnt - 1, Attributes, z, zsize);
+                return buf;
+        }
+
+        ut_write_be(buf, 0, 8);                         /* BaseOffset */
+        ut_write_be(buf + 8, (int64_t)(49 + zsize), 4); /* Length */
+        ut_write_be(buf + 12, 0, 4); /* PartitionLeaderEpoch */
+        buf[16] = 2;                 /* MagicByte */
+        ut_write_be(buf + 21, Attributes, 2);
+        ut_write_be(buf + 23, msgcnt - 1, 4); /* LastOffsetDelta */
+        ut_write_be(buf + 27, 0, 8);          /* BaseTimestamp */
+        ut_write_be(buf + 35, 0, 8);          /* MaxTimestamp */
+        ut_write_be(buf + 43, -1, 8);         /* ProducerId */
+        ut_write_be(buf + 51, -1, 2);         /* ProducerEpoch */
+        ut_write_be(buf + 53, -1, 4);         /* BaseSequence */
+        ut_write_be(buf + 57, msgcnt, 4);     /* RecordCount */
+        memcpy(buf + 61, z, zsize);
+        /* The Crc (CRC-32C) covers the batch from its Attributes */
+        ut_write_be(buf + 17, rd_crc32c(0, buf + 21, 40 + zsize), 4);
+
+        *sizep = 61 + zsize;
+        return buf;
+}
+
+/**
+ * @brief Parse the MessageSet \p buf of \p size bytes (freed here) at the
+ *        fetch position \p *fetch_offsetp, which returns the fetch
+ *        position after it (NULL: no fetch position).
+ *
+ * @returns the number of messages on the partition's fetch queue, and the
+ *          first error there in \p errp and its offset in \p err_offsetp
+ *          (if not NULL).
+ */
+static int ut_msgset_parse0(rd_kafka_t *rk,
+                            char *buf,
+                            size_t size,
+                            int64_t *fetch_offsetp,
+                            rd_kafka_resp_err_t *errp,
+                            int64_t *err_offsetp) {
+        rd_kafka_topic_t *rkt   = rd_kafka_topic_new(rk, "ut_decompress", NULL);
+        rd_kafka_toppar_t *rktp = rd_kafka_toppar_new(rkt, 0);
+        struct rd_kafka_toppar_ver tver = {.rktp = rktp, .version = 1};
+        rd_kafka_buf_t *rkbuf = rd_kafka_buf_new_shadow(buf, size, rd_free);
+        rd_kafka_op_t *rko;
+        int msgcnt = 0;
+
+        if (fetch_offsetp)
+                rktp->rktp_offsets.fetch_pos.offset = *fetch_offsetp;
+
+        rkbuf->rkbuf_rkb = rd_kafka_broker_internal(rk);
+        rd_kafka_msgset_parse(rkbuf, NULL, rktp, NULL, &tver);
+        rd_kafka_buf_destroy(rkbuf);
+
+        if (fetch_offsetp)
+                *fetch_offsetp = rktp->rktp_offsets.fetch_pos.offset;
+
+        *errp = RD_KAFKA_RESP_ERR_NO_ERROR;
+        while ((rko = rd_kafka_q_pop(rktp->rktp_fetchq, RD_POLL_NOWAIT, 0))) {
+                if (rko->rko_type == RD_KAFKA_OP_FETCH)
+                        msgcnt++;
+                else if (rko->rko_type == RD_KAFKA_OP_CONSUMER_ERR && !*errp) {
+                        *errp = rko->rko_err;
+                        if (err_offsetp)
+                                *err_offsetp = rko->rko_u.err.offset;
+                }
+                rd_kafka_op_destroy(rko);
+        }
+
+        rd_kafka_toppar_destroy(rktp);
+        rd_kafka_topic_destroy(rkt);
+
+        return msgcnt;
+}
+
+/**
+ * @brief Parse the MessageSet \p buf of \p size bytes (freed here).
+ *
+ * @returns the number of messages on the partition's fetch queue, and the
+ *          first error there in \p errp.
+ */
+static int ut_msgset_parse(rd_kafka_t *rk,
+                           char *buf,
+                           size_t size,
+                           rd_kafka_resp_err_t *errp) {
+        return ut_msgset_parse0(rk, buf, size, NULL, errp, NULL);
+}
+
+/**
+ * @returns the bytes that one Message, or Record, of \p MsgVersion adds to
+ *          its Value of about UT_DECOMPRESS_MAX_SIZE bytes in a decompressed
+ *          MessageSet (v1: 34; v2: fewer, its lengths being varints).
+ */
+static size_t ut_payload_overhead(int MsgVersion) {
+        size_t value_len = UT_DECOMPRESS_MAX_SIZE - 100;
+        size_t size;
+
+        rd_free(ut_payload_new(MsgVersion, 1, value_len, &size));
+        return size - value_len;
+}
+
+/**
+ * @brief A compressed MessageSet is read when it decompresses to at most
+ *        receive.message.max.bytes, and refused when it decompresses to
+ *        more, as a message too large to fetch is (MSG_SIZE_TOO_LARGE).
+ */
+static int ut_decompress_max_size(rd_kafka_t *rk, ut_codec_t codec) {
+        int MsgVersion;
+        int i;
+
+        RD_UT_BEGIN();
+
+        for (MsgVersion = 1; MsgVersion <= 2; MsgVersion++) {
+                /* Within the limit, at it and one byte beyond it, and far
+                 * beyond it. */
+                size_t at_limit =
+                    UT_DECOMPRESS_MAX_SIZE - ut_payload_overhead(MsgVersion);
+                struct {
+                        int msgcnt;
+                        size_t value_len;
+                } cases[4] = {{10, 1000}, {1, 0}, {1, 0}, {200, 1000}};
+
+                cases[1].value_len = at_limit;
+                cases[2].value_len = at_limit + 1;
+
+                for (i = 0; i < (int)RD_ARRAYSIZE(cases); i++) {
+                        int msgcnt = cases[i].msgcnt;
+                        rd_kafka_resp_err_t err;
+                        size_t size, zsize, msgset_size;
+                        char *payload, *z, *msgset;
+                        int got;
+
+                        payload = ut_payload_new(MsgVersion, msgcnt,
+                                                 cases[i].value_len, &size);
+                        RD_UT_ASSERT(cases[i].value_len != at_limit ||
+                                         size == UT_DECOMPRESS_MAX_SIZE,
+                                     "v%d: %" PRIusz
+                                     " bytes, expected the limit",
+                                     MsgVersion, size);
+                        RD_UT_ASSERT(cases[i].value_len != at_limit + 1 ||
+                                         size == UT_DECOMPRESS_MAX_SIZE + 1,
+                                     "v%d: %" PRIusz
+                                     " bytes, expected one byte beyond the "
+                                     "limit",
+                                     MsgVersion, size);
+                        z = ut_compress(codec, payload, size, &zsize);
+                        RD_UT_ASSERT(z, "%s: compression failed",
+                                     ut_codec_names[codec]);
+                        RD_UT_ASSERT(zsize < UT_DECOMPRESS_MAX_SIZE / 4,
+                                     "%s: %" PRIusz " compressed bytes",
+                                     ut_codec_names[codec], zsize);
+
+                        msgset =
+                            ut_msgset_new(MsgVersion, ut_codec_attrs[codec],
+                                          msgcnt, z, zsize, &msgset_size);
+                        got = ut_msgset_parse(rk, msgset, msgset_size, &err);
+
+                        if (size <= UT_DECOMPRESS_MAX_SIZE)
+                                RD_UT_ASSERT(got == msgcnt && !err,
+                                             "%s v%d: %" PRIusz
+                                             " bytes: expected %d messages, "
+                                             "got %d and error %s",
+                                             ut_codec_names[codec], MsgVersion,
+                                             size, msgcnt, got,
+                                             rd_kafka_err2name(err));
+                        else
+                                RD_UT_ASSERT(
+                                    got == 0 &&
+                                        err ==
+                                            RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE,
+                                    "%s v%d: %" PRIusz
+                                    " bytes: expected MSG_SIZE_TOO_LARGE, "
+                                    "got %d messages and error %s",
+                                    ut_codec_names[codec], MsgVersion, size,
+                                    got, rd_kafka_err2name(err));
+
+                        rd_free(z);
+                        rd_free(payload);
+                }
+        }
+
+        RD_UT_PASS();
+}
+
+#if WITH_ZLIB
+/**
+ * @brief A gzip stream that ends early is refused.
+ */
+static int ut_decompress_gzip_truncated(rd_kafka_t *rk) {
+        size_t size, zsize, msgset_size;
+        char *payload, *z, *msgset;
+        rd_kafka_resp_err_t err;
+        int got;
+
+        RD_UT_BEGIN();
+
+        payload = ut_payload_new(1, 10, 1000, &size);
+        z       = ut_compress(UT_GZIP, payload, size, &zsize);
+        RD_UT_ASSERT(z, "compression failed");
+
+        msgset = ut_msgset_new(1, RD_KAFKA_COMPRESSION_GZIP, 10, z, zsize / 2,
+                               &msgset_size);
+        got    = ut_msgset_parse(rk, msgset, msgset_size, &err);
+        RD_UT_ASSERT(got == 0 && err == RD_KAFKA_RESP_ERR__BAD_COMPRESSION,
+                     "expected _BAD_COMPRESSION, got %d messages and error %s",
+                     got, rd_kafka_err2name(err));
+
+        rd_free(z);
+        rd_free(payload);
+
+        RD_UT_PASS();
+}
+#endif
+
+/**
+ * @brief A compressed MessageSet that decompresses to nothing is refused.
+ */
+static int ut_decompress_empty(rd_kafka_t *rk, ut_codec_t codec) {
+        size_t zsize, msgset_size;
+        char *z, *msgset;
+        rd_kafka_resp_err_t err;
+        int got;
+
+        RD_UT_BEGIN();
+
+        z = ut_compress(codec, "", 0, &zsize);
+        RD_UT_ASSERT(z, "%s: compression failed", ut_codec_names[codec]);
+
+        msgset =
+            ut_msgset_new(1, ut_codec_attrs[codec], 1, z, zsize, &msgset_size);
+        got = ut_msgset_parse(rk, msgset, msgset_size, &err);
+        RD_UT_ASSERT(got == 0 && err == RD_KAFKA_RESP_ERR__BAD_MSG,
+                     "%s: expected _BAD_MSG, got %d messages and error %s",
+                     ut_codec_names[codec], got, rd_kafka_err2name(err));
+
+        rd_free(z);
+
+        RD_UT_PASS();
+}
+
+/**
+ * @brief An LZ4 frame that decompresses to receive.message.max.bytes is
+ *        read also when the block that fills the output is followed by one
+ *        that decompresses to nothing.
+ */
+static int ut_decompress_lz4_empty_block(rd_kafka_t *rk) {
+        /* A compressed block of one byte (a token with no literals and no
+         * match), then the EndMark */
+        static const char tail[] = {1, 0, 0, 0, 0, 0, 0, 0, 0};
+        ut_codec_t codec;
+
+        RD_UT_BEGIN();
+
+        for (codec = UT_LZ4; codec <= UT_LZ4_SIZED; codec++) {
+                size_t size, zsize, msgset_size;
+                char *payload, *z, *msgset;
+                rd_kafka_resp_err_t err;
+                int got;
+
+                payload =
+                    ut_payload_new(1, 1, UT_DECOMPRESS_MAX_SIZE - 34, &size);
+                z = ut_compress(codec, payload, size, &zsize);
+                RD_UT_ASSERT(z, "%s: compression failed",
+                             ut_codec_names[codec]);
+
+                /* Replace the EndMark (no content checksum) */
+                z = rd_realloc(z, zsize - 4 + sizeof(tail));
+                memcpy(z + zsize - 4, tail, sizeof(tail));
+                zsize += sizeof(tail) - 4;
+
+                msgset = ut_msgset_new(1, ut_codec_attrs[codec], 1, z, zsize,
+                                       &msgset_size);
+                got    = ut_msgset_parse(rk, msgset, msgset_size, &err);
+                RD_UT_ASSERT(got == 1 && !err,
+                             "%s: expected 1 message, got %d and error %s",
+                             ut_codec_names[codec], got,
+                             rd_kafka_err2name(err));
+
+                rd_free(z);
+                rd_free(payload);
+        }
+
+        RD_UT_PASS();
+}
+
+/**
+ * @returns the offset in the LZ4 frame \p z (no block or content
+ *          checksums) where its first block ends.
+ */
+static size_t ut_lz4_first_block_end(const char *z) {
+        const unsigned char *u = (const unsigned char *)z;
+        /* Magic, FLG, BD, the content size if FLG has it, and HC */
+        size_t of = 4 + 2 + ((u[4] & 0x08) ? 8 : 0) + 1;
+        /* The block size, little-endian, without its uncompressed flag */
+        size_t block_size =
+            ((size_t)u[of] | (size_t)u[of + 1] << 8 | (size_t)u[of + 2] << 16 |
+             (size_t)(u[of + 3] & 0x7f) << 24);
+
+        return of + 4 + block_size;
+}
+
+/**
+ * @brief An LZ4 frame that ends early is refused, wherever it ends: after
+ *        its first block, in the middle, or right before its EndMark.
+ */
+static int ut_decompress_lz4_truncated(rd_kafka_t *rk) {
+        ut_codec_t codec;
+        int MsgVersion;
+        int cut;
+
+        RD_UT_BEGIN();
+
+        for (codec = UT_LZ4; codec <= UT_LZ4_SIZED; codec++) {
+                for (MsgVersion = 1; MsgVersion <= 2; MsgVersion++) {
+                        for (cut = 0; cut < 3; cut++) {
+                                size_t size, zsize, cut_size, msgset_size;
+                                char *payload, *z, *msgset;
+                                rd_kafka_resp_err_t err;
+                                int got;
+
+                                /* 80 Messages of 1000 bytes: two blocks of
+                                 * at most 64 KiB */
+                                payload =
+                                    ut_payload_new(MsgVersion, 80, 1000, &size);
+                                z = ut_compress(codec, payload, size, &zsize);
+                                RD_UT_ASSERT(z, "%s: compression failed",
+                                             ut_codec_names[codec]);
+                                RD_UT_ASSERT(ut_lz4_first_block_end(z) <
+                                                 zsize - 4,
+                                             "%s: expected two blocks",
+                                             ut_codec_names[codec]);
+
+                                if (cut == 0)
+                                        cut_size = ut_lz4_first_block_end(z);
+                                else if (cut == 1)
+                                        cut_size = zsize / 2;
+                                else
+                                        cut_size = zsize - 4;
+
+                                msgset = ut_msgset_new(
+                                    MsgVersion, ut_codec_attrs[codec], 80, z,
+                                    cut_size, &msgset_size);
+                                got = ut_msgset_parse(rk, msgset, msgset_size,
+                                                      &err);
+                                RD_UT_ASSERT(
+                                    got == 0 &&
+                                        err ==
+                                            RD_KAFKA_RESP_ERR__BAD_COMPRESSION,
+                                    "%s v%d: %" PRIusz " of %" PRIusz
+                                    " bytes: expected _BAD_COMPRESSION, got "
+                                    "%d messages and error %s",
+                                    ut_codec_names[codec], MsgVersion, cut_size,
+                                    zsize, got, rd_kafka_err2name(err));
+
+                                rd_free(z);
+                                rd_free(payload);
+                        }
+                }
+        }
+
+        RD_UT_PASS();
+}
+
+#if WITH_ZSTD
+/**
+ * @brief A ZSTD frame without a declared content size whose output fits
+ *        within receive.message.max.bytes, but whose buffer-growth guesses
+ *        overshoot the limit, must not report MSG_SIZE_TOO_LARGE (it is
+ *        read once the buffer growth stops at the limit: #5261, #5596).
+ */
+static int ut_decompress_zstd_unknown_size(rd_kafka_t *rk) {
+        size_t value_len = 80000;
+        char *value      = rd_malloc(value_len);
+        char *payload    = rd_malloc(43 + value_len);
+        size_t payload_size;
+        ZSTD_CStream *cctx;
+        size_t zcap, zsize, msgset_size;
+        char *z, *msgset;
+        ZSTD_inBuffer zin;
+        ZSTD_outBuffer zout;
+        size_t r;
+        rd_kafka_resp_err_t err;
+        uint32_t state = 0x12345678u;
+        size_t i;
+        int got;
+
+        RD_UT_BEGIN();
+
+        /* ~1,000 incompressible bytes + 79,000 compressible bytes: total
+         * decompressed size is ~80 KB (within UT_DECOMPRESS_MAX_SIZE), while
+         * compressed size is ~1,000 bytes so zstd's 3x buffer growth jumps
+         * from ~54 KB past 100 KB without proving the limit was exceeded. */
+        for (i = 0; i < 1000; i++) {
+                state    = state * 1664525u + 1013904223u;
+                value[i] = (char)(state >> 24);
+        }
+        memset(value + 1000, 'a', value_len - 1000);
+        payload_size = ut_record_v2_write(payload, 0, value, value_len);
+        rd_free(value);
+
+        cctx = ZSTD_createCStream();
+        RD_UT_ASSERT(cctx, "ZSTD_createCStream failed");
+        r = ZSTD_initCStream(cctx, 1);
+        RD_UT_ASSERT(!ZSTD_isError(r), "ZSTD_initCStream failed: %s",
+                     ZSTD_getErrorName(r));
+
+        zcap      = ZSTD_compressBound(payload_size);
+        z         = rd_malloc(zcap);
+        zin.src   = payload;
+        zin.size  = payload_size;
+        zin.pos   = 0;
+        zout.dst  = z;
+        zout.size = zcap;
+        zout.pos  = 0;
+        while (zin.pos < zin.size) {
+                r = ZSTD_compressStream(cctx, &zout, &zin);
+                RD_UT_ASSERT(!ZSTD_isError(r), "ZSTD_compressStream: %s",
+                             ZSTD_getErrorName(r));
+        }
+        r = ZSTD_endStream(cctx, &zout);
+        RD_UT_ASSERT(!ZSTD_isError(r) && r == 0, "ZSTD_endStream: %s",
+                     ZSTD_getErrorName(r));
+        zsize = zout.pos;
+        ZSTD_freeCStream(cctx);
+        rd_free(payload);
+
+        RD_UT_ASSERT(ZSTD_getFrameContentSize(z, zsize) ==
+                         ZSTD_CONTENTSIZE_UNKNOWN,
+                     "expected ZSTD frame with unknown content size");
+        RD_UT_ASSERT(zsize >= 700 && zsize <= 1200,
+                     "expected ~1,000 compressed bytes, got %" PRIusz, zsize);
+
+        msgset = ut_msgset_new(2, RD_KAFKA_COMPRESSION_ZSTD, 1, z, zsize,
+                               &msgset_size);
+        got    = ut_msgset_parse(rk, msgset, msgset_size, &err);
+        RD_UT_ASSERT(err != RD_KAFKA_RESP_ERR_MSG_SIZE_TOO_LARGE,
+                     "unknown-size zstd within limit: expected no "
+                     "MSG_SIZE_TOO_LARGE, got %d messages and error %s",
+                     got, rd_kafka_err2name(err));
+
+        rd_free(z);
+
+        RD_UT_PASS();
+}
+#endif
+
+/**
+ * @brief A partition's compressed MessageSets in one response are read until
+ *        they have decompressed to receive.message.max.bytes in all: the rest
+ *        are left to the next Fetch request, which starts at the first of
+ *        them, without an error.
+ */
+static int ut_decompress_response_max_size(rd_kafka_t *rk, ut_codec_t codec) {
+        int MsgVersion;
+
+        RD_UT_BEGIN();
+
+        for (MsgVersion = 1; MsgVersion <= 2; MsgVersion++) {
+                /* Four MessageSets of 10 Messages at offsets 0.., 10.., 20..
+                 * and 30.., each decompressing to 60% of the limit: the
+                 * first two are read from the first response, the other two
+                 * from the second (a refetch, at the next offset). */
+                static const int64_t fetch_offsets[] = {0, 20, 40};
+                char *buf                            = NULL;
+                size_t buf_size                      = 0;
+                int i;
+
+                for (i = 0; i < 4; i++) {
+                        size_t size, zsize, msgset_size;
+                        char *payload, *z, *msgset;
+
+                        payload = ut_payload_new(MsgVersion, 10, 5900, &size);
+                        RD_UT_ASSERT(size > UT_DECOMPRESS_MAX_SIZE / 2 &&
+                                         size < UT_DECOMPRESS_MAX_SIZE,
+                                     "v%d: %" PRIusz " bytes", MsgVersion,
+                                     size);
+                        z = ut_compress(codec, payload, size, &zsize);
+                        RD_UT_ASSERT(z, "%s: compression failed",
+                                     ut_codec_names[codec]);
+                        msgset =
+                            ut_msgset_new(MsgVersion, ut_codec_attrs[codec], 10,
+                                          z, zsize, &msgset_size);
+                        /* v1: the Offset of the last inner Message,
+                         * v2: the BaseOffset */
+                        ut_write_be(msgset, i * 10 + (MsgVersion == 1 ? 9 : 0),
+                                    8);
+
+                        buf = rd_realloc(buf, buf_size + msgset_size);
+                        memcpy(buf + buf_size, msgset, msgset_size);
+                        buf_size += msgset_size;
+
+                        rd_free(msgset);
+                        rd_free(z);
+                        rd_free(payload);
+                }
+
+                for (i = 0; i < 2; i++) {
+                        int64_t fetch_offset = fetch_offsets[i];
+                        rd_kafka_resp_err_t err;
+                        char *response = rd_malloc(buf_size);
+                        int got;
+
+                        memcpy(response, buf, buf_size);
+                        got = ut_msgset_parse0(rk, response, buf_size,
+                                               &fetch_offset, &err, NULL);
+                        RD_UT_ASSERT(got == 20 && !err &&
+                                         fetch_offset == fetch_offsets[i + 1],
+                                     "%s v%d: fetch offset %" PRId64
+                                     ": expected 20 messages, no error and "
+                                     "fetch offset %" PRId64
+                                     ", got %d messages, error %s and fetch "
+                                     "offset %" PRId64,
+                                     ut_codec_names[codec], MsgVersion,
+                                     fetch_offsets[i], fetch_offsets[i + 1],
+                                     got, rd_kafka_err2name(err), fetch_offset);
+                }
+
+                rd_free(buf);
+        }
+
+        RD_UT_PASS();
+}
+
+/**
+ * @brief For a share consumer, a compressed RecordBatch that decompresses to
+ *        nothing is rejected, not released for another consumer to retry:
+ *        no consumer can read it.
+ */
+static int ut_decompress_empty_share(void) {
+        rd_kafka_share_t *rkshare = ut_create_test_share_consumer();
+        rd_kafka_topic_t *rkt;
+        rd_kafka_toppar_t *rktp;
+        struct rd_kafka_toppar_ver tver = {.version = 0};
+        rd_kafka_q_t *response_q;
+        rd_kafka_buf_t *rkbuf;
+        rd_kafka_op_t *rko;
+        size_t zsize, msgset_size;
+        char *z, *msgset;
+        int64_t offset;
+
+        RD_UT_BEGIN();
+
+        RD_UT_ASSERT(rkshare, "Failed to create share consumer");
+        rkt  = rd_kafka_topic_new(rkshare->rkshare_rk, "ut_decompress_share",
+                                  NULL);
+        rktp = rd_kafka_toppar_new(rkt, 0);
+        tver.rktp  = rktp;
+        response_q = rd_kafka_q_new(rkshare->rkshare_rk);
+
+        /* A RecordBatch at offsets 0..2 whose LZ4 frame holds no Records */
+        z = ut_compress(UT_LZ4_SIZED, "", 0, &zsize);
+        RD_UT_ASSERT(z, "compression failed");
+        msgset = ut_msgset_new(2, RD_KAFKA_COMPRESSION_LZ4, 3, z, zsize,
+                               &msgset_size);
+        rkbuf  = rd_kafka_buf_new_shadow(msgset, msgset_size, rd_free);
+        rkbuf->rkbuf_rkb = rd_kafka_broker_internal(rkshare->rkshare_rk);
+
+        rd_kafka_share_msgset_parse(rkbuf, rktp, NULL, &tver, response_q);
+
+        for (offset = 0; offset <= 2; offset++) {
+                rko = rd_kafka_q_pop(response_q, RD_POLL_NOWAIT, 0);
+                RD_UT_ASSERT(
+                    rko && rko->rko_type == RD_KAFKA_OP_CONSUMER_ERR &&
+                        rko->rko_err == RD_KAFKA_RESP_ERR__BAD_MSG &&
+                        rko->rko_u.err.offset == offset &&
+                        rko->rko_u.err.rkm.rkm_u.consumer.ack_type ==
+                            RD_KAFKA_SHARE_INTERNAL_ACK_REJECT,
+                    "expected a _BAD_MSG error op with REJECT at offset "
+                    "%" PRId64,
+                    offset);
+                rd_kafka_op_destroy(rko);
+        }
+
+        rko = rd_kafka_q_pop(response_q, RD_POLL_NOWAIT, 0);
+        RD_UT_ASSERT(!rko, "unexpected extra op on share response queue");
+
+        rd_free(z);
+        rd_kafka_buf_destroy(rkbuf);
+        rd_kafka_q_destroy_owner(response_q);
+        rd_kafka_toppar_destroy(rktp);
+        rd_kafka_topic_destroy(rkt);
+        ut_destroy_share_consumer(rkshare);
+
+        RD_UT_PASS();
+}
+
+/**
+ * @brief A compressed Message or RecordBatch inside a compressed MessageSet
+ *        refuses the whole outer Message, at any fetch position: an
+ *        uncompressed Message or RecordBatch read before it is not delivered,
+ *        the error is at the outer Message's offset, and the fetch position
+ *        does not move.
+ */
+static int ut_decompress_nested(rd_kafka_t *rk) {
+        static const int64_t fetch_offsets[] = {0, 100};
+        int LeadingVersion;
+        int NestedVersion;
+        int i;
+
+        RD_UT_BEGIN();
+
+        for (LeadingVersion = 1; LeadingVersion <= 2; LeadingVersion++) {
+                for (NestedVersion = 1; NestedVersion <= 2; NestedVersion++) {
+                        for (i = 0; i < (int)RD_ARRAYSIZE(fetch_offsets); i++) {
+                                size_t size, zsize, nested_size, lead_size,
+                                    inner_size, zinner_size, msgset_size;
+                                char *payload, *z, *nested, *lead, *inner,
+                                    *zinner, *msgset;
+                                int64_t fetch_offset = fetch_offsets[i];
+                                int64_t err_offset   = -1;
+                                rd_kafka_resp_err_t err;
+                                int got;
+
+                                /* An LZ4 compressed Message (v1) or RecordBatch
+                                 * (v2) of 10 messages, at relative offset 1 ...
+                                 */
+                                payload = ut_payload_new(NestedVersion, 10, 100,
+                                                         &size);
+                                z = ut_compress(UT_LZ4, payload, size, &zsize);
+                                RD_UT_ASSERT(z, "compression failed");
+                                nested = ut_msgset_new(
+                                    NestedVersion, RD_KAFKA_COMPRESSION_LZ4, 10,
+                                    z, zsize, &nested_size);
+                                ut_write_be(nested, 1,
+                                            8); /* Offset, BaseOffset */
+
+                                /* ... after an uncompressed Message (v1,
+                                 * relative offset 0) or RecordBatch (v2,
+                                 * BaseOffset 200), in the inner MessageSet of
+                                 * an LZ4 compressed Message at offset 101. */
+                                if (LeadingVersion == 1) {
+                                        lead = rd_malloc(35);
+                                        lead_size =
+                                            ut_msg_v1_write(lead, 0, 0, "a", 1);
+                                } else {
+                                        size_t rec_size;
+                                        char *rec =
+                                            ut_payload_new(2, 1, 1, &rec_size);
+                                        lead = ut_msgset_new(
+                                            2, 0, 1, rec, rec_size, &lead_size);
+                                        ut_write_be(lead, 200,
+                                                    8); /* BaseOffset */
+                                        rd_free(rec);
+                                }
+
+                                inner = rd_malloc(lead_size + nested_size);
+                                memcpy(inner, lead, lead_size);
+                                memcpy(inner + lead_size, nested, nested_size);
+                                inner_size = lead_size + nested_size;
+                                zinner = ut_compress(UT_LZ4, inner, inner_size,
+                                                     &zinner_size);
+                                RD_UT_ASSERT(zinner, "compression failed");
+                                msgset      = rd_malloc(34 + zinner_size);
+                                msgset_size = ut_msg_v1_write(
+                                    msgset, 101, RD_KAFKA_COMPRESSION_LZ4,
+                                    zinner, zinner_size);
+
+                                got = ut_msgset_parse0(rk, msgset, msgset_size,
+                                                       &fetch_offset, &err,
+                                                       &err_offset);
+                                RD_UT_ASSERT(
+                                    got == 0 &&
+                                        err == RD_KAFKA_RESP_ERR__BAD_MSG &&
+                                        err_offset == 101 &&
+                                        fetch_offset == fetch_offsets[i],
+                                    "lead v%d + nested v%d at fetch offset "
+                                    "%" PRId64
+                                    ": expected _BAD_MSG at offset 101, no "
+                                    "messages and the same fetch offset, got "
+                                    "%d messages, error %s at offset %" PRId64
+                                    " and fetch offset %" PRId64,
+                                    LeadingVersion, NestedVersion,
+                                    fetch_offsets[i], got,
+                                    rd_kafka_err2name(err), err_offset,
+                                    fetch_offset);
+
+                                rd_free(zinner);
+                                rd_free(inner);
+                                rd_free(lead);
+                                rd_free(nested);
+                                rd_free(z);
+                                rd_free(payload);
+                        }
+                }
+        }
+
+        RD_UT_PASS();
+}
+
+/**
+ * @brief For a share consumer, a nested compressed MessageSet in a legacy
+ *        wrapper queues the error and stops the inner reader, while returning
+ *        no error so the remaining MessageSets and ShareFetch response still
+ *        proceed.
+ */
+static int ut_decompress_nested_share(void) {
+        rd_kafka_share_t *rkshare = ut_create_test_share_consumer();
+        rd_kafka_topic_t *rkt;
+        rd_kafka_toppar_t *rktp;
+        struct rd_kafka_toppar_ver tver = {.version = 0};
+        rd_kafka_q_t *response_q;
+        rd_kafka_buf_t *rkbuf;
+        rd_kafka_resp_err_t parse_err;
+        rd_kafka_op_t *rko;
+        size_t size, zsize, nested_size, inner_size, zinner_size, first_size,
+            second_size, msgset_size;
+        char *payload, *z, *nested, *inner, *zinner, *msgset;
+
+        RD_UT_BEGIN();
+
+        RD_UT_ASSERT(rkshare, "Failed to create share consumer");
+
+        rkt  = rd_kafka_topic_new(rkshare->rkshare_rk, "ut_decompress_share",
+                                  NULL);
+        rktp = rd_kafka_toppar_new(rkt, 0);
+        tver.rktp  = rktp;
+        response_q = rd_kafka_q_new(rkshare->rkshare_rk);
+
+        /* An outer compressed v1 Message (offset 101) containing an
+         * uncompressed inner Message followed by a nested compressed one,
+         * followed by a valid uncompressed Message at offset 102. */
+        payload = ut_payload_new(1, 2, 16, &size);
+        z       = ut_compress(UT_LZ4, payload, size, &zsize);
+        RD_UT_ASSERT(z, "compression failed");
+        nested = ut_msgset_new(1, RD_KAFKA_COMPRESSION_LZ4, 2, z, zsize,
+                               &nested_size);
+        ut_write_be(nested, 1, 8);
+
+        inner      = rd_malloc(35 + nested_size);
+        inner_size = ut_msg_v1_write(inner, 0, 0, "a", 1);
+        memcpy(inner + inner_size, nested, nested_size);
+        inner_size += nested_size;
+        zinner = ut_compress(UT_LZ4, inner, inner_size, &zinner_size);
+        RD_UT_ASSERT(zinner, "compression failed");
+
+        first_size  = 34 + zinner_size;
+        second_size = 34 + 2;
+        msgset_size = first_size + second_size;
+        msgset      = rd_malloc(msgset_size);
+        ut_msg_v1_write(msgset, 101, RD_KAFKA_COMPRESSION_LZ4, zinner,
+                        zinner_size);
+        ut_msg_v1_write(msgset + first_size, 102, 0, "ok", 2);
+
+        rkbuf = rd_kafka_buf_new_shadow(msgset, msgset_size, rd_free);
+        rkbuf->rkbuf_rkb = rd_kafka_broker_internal(rkshare->rkshare_rk);
+
+        parse_err =
+            rd_kafka_share_msgset_parse(rkbuf, rktp, NULL, &tver, response_q);
+        RD_UT_ASSERT(parse_err == RD_KAFKA_RESP_ERR_NO_ERROR,
+                     "expected NO_ERROR from share msgset parse, got %s",
+                     rd_kafka_err2name(parse_err));
+
+        rko = rd_kafka_q_pop(response_q, RD_POLL_NOWAIT, 0);
+        RD_UT_ASSERT(rko && rko->rko_type == RD_KAFKA_OP_CONSUMER_ERR &&
+                         rko->rko_err == RD_KAFKA_RESP_ERR__BAD_MSG &&
+                         rko->rko_u.err.offset == 101,
+                     "expected _BAD_MSG error op at offset 101");
+        rd_kafka_op_destroy(rko);
+
+        rko = rd_kafka_q_pop(response_q, RD_POLL_NOWAIT, 0);
+        RD_UT_ASSERT(rko && rko->rko_type == RD_KAFKA_OP_FETCH &&
+                         rko->rko_u.fetch.rkm.rkm_offset == 102,
+                     "expected following message at offset 102");
+        rd_kafka_op_destroy(rko);
+
+        rko = rd_kafka_q_pop(response_q, RD_POLL_NOWAIT, 0);
+        RD_UT_ASSERT(!rko, "unexpected extra op on share response queue");
+
+        rd_free(zinner);
+        rd_free(inner);
+        rd_free(nested);
+        rd_free(z);
+        rd_free(payload);
+
+        rd_kafka_buf_destroy(rkbuf);
+        rd_kafka_q_destroy_owner(response_q);
+        rd_kafka_toppar_destroy(rktp);
+        rd_kafka_topic_destroy(rkt);
+        ut_destroy_share_consumer(rkshare);
+
+        RD_UT_PASS();
+}
+
+/**
+ * @brief Unit tests for decompressing MessageSets.
+ */
+int rd_kafka_unittest_msgset_decompress(void) {
+        rd_kafka_conf_t *conf = rd_kafka_conf_new();
+        char max_size[16];
+        char errstr[256];
+        rd_kafka_t *rk;
+        int fails = 0;
+
+        /* The smallest message.max.bytes and fetch.max.bytes let
+         * receive.message.max.bytes be small. */
+        rd_snprintf(max_size, sizeof(max_size), "%d", UT_DECOMPRESS_MAX_SIZE);
+        if (rd_kafka_conf_set(conf, "message.max.bytes", "1000", errstr,
+                              sizeof(errstr)) ||
+            rd_kafka_conf_set(conf, "fetch.max.bytes", "1000", errstr,
+                              sizeof(errstr)) ||
+            rd_kafka_conf_set(conf, "receive.message.max.bytes", max_size,
+                              errstr, sizeof(errstr)))
+                RD_UT_FAIL("%s", errstr);
+        rk = rd_kafka_new(RD_KAFKA_CONSUMER, conf, errstr, sizeof(errstr));
+        RD_UT_ASSERT(rk, "%s", errstr);
+
+#if WITH_ZLIB
+        fails += ut_decompress_max_size(rk, UT_GZIP);
+        fails += ut_decompress_response_max_size(rk, UT_GZIP);
+        fails += ut_decompress_gzip_truncated(rk);
+        fails += ut_decompress_empty(rk, UT_GZIP);
+#endif
+#if WITH_SNAPPY
+        fails += ut_decompress_max_size(rk, UT_SNAPPY);
+        fails += ut_decompress_max_size(rk, UT_SNAPPY_JAVA);
+        fails += ut_decompress_response_max_size(rk, UT_SNAPPY);
+        fails += ut_decompress_empty(rk, UT_SNAPPY);
+#endif
+        fails += ut_decompress_max_size(rk, UT_LZ4);
+        fails += ut_decompress_max_size(rk, UT_LZ4_SIZED);
+        fails += ut_decompress_response_max_size(rk, UT_LZ4);
+        fails += ut_decompress_empty(rk, UT_LZ4_SIZED);
+        fails += ut_decompress_lz4_empty_block(rk);
+        fails += ut_decompress_lz4_truncated(rk);
+#if WITH_ZSTD
+        fails += ut_decompress_max_size(rk, UT_ZSTD);
+        fails += ut_decompress_response_max_size(rk, UT_ZSTD);
+        fails += ut_decompress_empty(rk, UT_ZSTD);
+        fails += ut_decompress_zstd_unknown_size(rk);
+#endif
+        fails += ut_decompress_empty_share();
+        fails += ut_decompress_nested(rk);
+        fails += ut_decompress_nested_share();
+
+        rd_kafka_destroy(rk);
+
+        return fails;
+}
+
+/**@}*/

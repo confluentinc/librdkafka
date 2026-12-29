@@ -490,18 +490,35 @@ rd_kafka_sasl_scram_handle_server_first_message(rd_kafka_transport_t *rktrans,
                 return -1;
         }
 
-        /* Iteration count (as int) */
+        /* Iteration count (as int). The broker chooses this value
+         * before it is authenticated, so bound it on both sides:
+         * the existing ceiling stops a rogue broker from making the
+         * client burn CPU, and the floor stops it from downgrading
+         * the password KDF to a single HMAC iteration, which would
+         * make the client proof cheap to crack offline. 4096 is
+         * the minimum in RFC 7677 section 4 and in Apache Kafka
+         * (ScramMechanism.minIterations()), and the Java client
+         * rejects lower values. Parse as unsigned long and range
+         * check before narrowing so values such as "-1" or
+         * 2^32+1 cannot wrap into the accepted range. */
         errno = 0;
-        itcnt = (int)strtoul(itcntstr, (char **)&endptr, 10);
-        if (itcntstr == endptr || *endptr != '\0' || errno != 0 ||
-            itcnt > 1000000) {
-                rd_snprintf(errstr, errstr_size,
-                            "Invalid value (not integer or too large) "
-                            "for Iteration count in server-first-message");
-                rd_free(server_nonce);
-                rd_free(salt.ptr);
-                rd_free(itcntstr);
-                return -1;
+        {
+                unsigned long itcnt_ul =
+                    strtoul(itcntstr, (char **)&endptr, 10);
+
+                if (itcntstr == endptr || *endptr != '\0' || errno != 0 ||
+                    itcnt_ul < 4096 || itcnt_ul > 1000000) {
+                        rd_snprintf(
+                            errstr, errstr_size,
+                            "Invalid value (not integer or out of "
+                            "range 4096..1000000) for Iteration count "
+                            "in server-first-message");
+                        rd_free(server_nonce);
+                        rd_free(salt.ptr);
+                        rd_free(itcntstr);
+                        return -1;
+                }
+                itcnt = (int)itcnt_ul;
         }
         rd_free(itcntstr);
 

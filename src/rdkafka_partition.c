@@ -1463,6 +1463,8 @@ void rd_kafka_toppar_offset_fetch(rd_kafka_toppar_t *rktp,
         rko             = rd_kafka_op_new(RD_KAFKA_OP_OFFSET_FETCH);
         rko->rko_rktp   = rd_kafka_toppar_keep(rktp);
         rko->rko_replyq = replyq;
+        /* Don't retry the request once the partition is stopped or seeked. */
+        rko->rko_version = replyq.version;
 
         rko->rko_u.offset_fetch.partitions = part;
         rko->rko_u.offset_fetch.require_stable_offsets =
@@ -2089,15 +2091,29 @@ static void rd_kafka_toppar_pause_resume(rd_kafka_toppar_t *rktp,
                          * Typical case is when a partition is paused
                          * before anything has been consumed by app
                          * yet thus having rktp_app_offset=INVALID. */
-                        if (!RD_KAFKA_TOPPAR_IS_PAUSED(rktp) &&
-                            (rktp->rktp_fetch_state ==
-                                 RD_KAFKA_TOPPAR_FETCH_ACTIVE ||
-                             rktp->rktp_fetch_state ==
-                                 RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT) &&
-                            rktp->rktp_next_fetch_start.offset ==
-                                RD_KAFKA_OFFSET_INVALID)
+                        if (RD_KAFKA_TOPPAR_IS_PAUSED(rktp)) {
+                                /* Still paused by the other flag */
+
+                        } else if (rktp->rktp_fetch_state ==
+                                       RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT &&
+                                   rktp->rktp_query_pos.offset ==
+                                       RD_KAFKA_OFFSET_STORED) {
+                                /* The committed offset is being fetched: the
+                                 * version bump above made that request
+                                 * outdated, so it won't be retried and its
+                                 * reply is dropped. Fetch it again. */
+                                rd_kafka_toppar_next_offset_handle(
+                                    rktp, rktp->rktp_query_pos);
+
+                        } else if ((rktp->rktp_fetch_state ==
+                                        RD_KAFKA_TOPPAR_FETCH_ACTIVE ||
+                                    rktp->rktp_fetch_state ==
+                                        RD_KAFKA_TOPPAR_FETCH_OFFSET_WAIT) &&
+                                   rktp->rktp_next_fetch_start.offset ==
+                                       RD_KAFKA_OFFSET_INVALID) {
                                 rd_kafka_toppar_next_offset_handle(
                                     rktp, rktp->rktp_next_fetch_start);
+                        }
 
                 } else
                         rd_kafka_dbg(

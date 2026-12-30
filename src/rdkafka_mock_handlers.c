@@ -903,6 +903,7 @@ static int rd_kafka_mock_handle_OffsetFetch(rd_kafka_mock_connection_t *mconn,
         rd_kafka_buf_t *resp = rd_kafka_mock_buf_new_response(rkbuf);
         rd_kafka_mock_broker_t *mrkb;
         rd_kafka_resp_err_t all_err;
+        rd_bool_t is_partition_err;
         int32_t TopicsCnt;
         rd_kafkap_str_t GroupId;
 
@@ -918,12 +919,48 @@ static int rd_kafka_mock_handle_OffsetFetch(rd_kafka_mock_connection_t *mconn,
 
         mrkb = rd_kafka_mock_cluster_get_coord(mcluster, RD_KAFKA_COORD_GROUP,
                                                &GroupId);
-        if (!mrkb && !all_err)
-                all_err = RD_KAFKA_RESP_ERR_NOT_COORDINATOR;  // FIXME? check if
-                                                              // its this mrkb?
+        if (mrkb != mconn->broker && !all_err)
+                all_err = RD_KAFKA_RESP_ERR_NOT_COORDINATOR;
 
+        /* A broker only returns these errors for each partition. */
+        is_partition_err =
+            all_err == RD_KAFKA_RESP_ERR_UNSTABLE_OFFSET_COMMIT ||
+            all_err == RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED ||
+            all_err == RD_KAFKA_RESP_ERR_UNKNOWN_TOPIC_OR_PART;
 
         rd_kafka_buf_read_arraycnt(rkbuf, &TopicsCnt, 100000);
+
+        if (rkbuf->rkbuf_reqhdr.ApiVersion >= 2 && all_err &&
+            !is_partition_err) {
+                /* Any other error is about the group: since v2 a real broker
+                 * replies with a top-level error and an EMPTY topics array
+                 * (#5586). */
+                int32_t ti;
+
+                /* Response: #Topics = 0 */
+                rd_kafka_buf_write_arraycnt(resp, 0);
+
+                /* Drain the request body so the wire parser stays in sync. */
+                for (ti = 0; ti < TopicsCnt; ti++) {
+                        rd_kafkap_str_t Topic;
+                        int32_t PartitionCnt;
+
+                        rd_kafka_buf_read_str(rkbuf, &Topic);
+                        rd_kafka_buf_read_arraycnt(rkbuf, &PartitionCnt,
+                                                   100000);
+                        while (PartitionCnt-- > 0) {
+                                int32_t Partition;
+                                rd_kafka_buf_read_i32(rkbuf, &Partition);
+                        }
+                        rd_kafka_buf_skip_tags(rkbuf);
+                }
+
+                /* Response: Outer ErrorCode */
+                rd_kafka_buf_write_i16(resp, all_err);
+
+                rd_kafka_mock_connection_send_response(mconn, resp);
+                return 0;
+        }
 
         /* Response: #Topics */
         rd_kafka_buf_write_arraycnt(resp, TopicsCnt);
@@ -1013,7 +1050,7 @@ static int rd_kafka_mock_handle_OffsetFetch(rd_kafka_mock_connection_t *mconn,
 
         if (rkbuf->rkbuf_reqhdr.ApiVersion >= 2) {
                 /* Response: Outer ErrorCode */
-                rd_kafka_buf_write_i16(resp, all_err);
+                rd_kafka_buf_write_i16(resp, RD_KAFKA_RESP_ERR_NO_ERROR);
         }
 
 

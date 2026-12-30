@@ -5469,22 +5469,48 @@ rd_kafka_committed(rd_kafka_t *rk,
                         break;
                 }
 
-                rko =
-                    rd_kafka_q_pop(rkq, rd_timeout_remains_us(abs_timeout), 0);
+                /* Wait in slices to return soon after another thread closed
+                 * the consumer. */
+                while (!(rko = rd_kafka_q_pop(
+                             rkq,
+                             rd_timeout_us(
+                                 rd_timeout_remains_limit(abs_timeout, 100)),
+                             0)) &&
+                       !rd_timeout_expired(rd_timeout_remains(abs_timeout)) &&
+                       !rd_atomic32_get(&rkcg->rkcg_terminated))
+                        ;
+
                 if (rko) {
                         if (!(err = rko->rko_err))
                                 rd_kafka_topic_partition_list_update(
                                     partitions,
                                     rko->rko_u.offset_fetch.partitions);
-                        else if ((err == RD_KAFKA_RESP_ERR__WAIT_COORD ||
-                                  err == RD_KAFKA_RESP_ERR__TRANSPORT) &&
-                                 !rd_kafka_brokers_wait_state_change(
-                                     rk, state_version,
-                                     rd_timeout_remains(abs_timeout)))
-                                err = RD_KAFKA_RESP_ERR__TIMED_OUT;
+                        else if (err == RD_KAFKA_RESP_ERR__WAIT_COORD ||
+                                 err == RD_KAFKA_RESP_ERR__TRANSPORT) {
+                                while (!rd_kafka_brokers_wait_state_change(
+                                    rk, state_version,
+                                    rd_timeout_remains_limit(abs_timeout,
+                                                             100))) {
+                                        if (rd_atomic32_get(
+                                                &rkcg->rkcg_terminated)) {
+                                                err =
+                                                    RD_KAFKA_RESP_ERR__DESTROY;
+                                                break;
+                                        }
+                                        if (rd_timeout_expired(
+                                                rd_timeout_remains(
+                                                    abs_timeout))) {
+                                                err =
+                                                    RD_KAFKA_RESP_ERR__TIMED_OUT;
+                                                break;
+                                        }
+                                }
+                        }
 
                         rd_kafka_op_destroy(rko);
-                } else
+                } else if (rd_atomic32_get(&rkcg->rkcg_terminated))
+                        err = RD_KAFKA_RESP_ERR__DESTROY;
+                else
                         err = RD_KAFKA_RESP_ERR__TIMED_OUT;
         } while (err == RD_KAFKA_RESP_ERR__TRANSPORT ||
                  err == RD_KAFKA_RESP_ERR__WAIT_COORD);

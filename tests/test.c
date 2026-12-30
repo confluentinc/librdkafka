@@ -340,6 +340,7 @@ _TEST_DECL(0195_fetch_throttle_mock);
 _TEST_DECL(0196_fetch_throttle);
 _TEST_DECL(0197_cgrp_close_leave_group_mock);
 _TEST_DECL(0198_metadata_max_age_mock);
+_TEST_DECL(0200_offsetfetch_not_coord_mock);
 
 /* Manual tests */
 _TEST_DECL(8000_idle);
@@ -648,6 +649,7 @@ struct test tests[] = {
     _TEST(0196_fetch_throttle, 0, TEST_BRKVER(3, 0, 0, 0)),
     _TEST(0197_cgrp_close_leave_group_mock, TEST_F_LOCAL),
     _TEST(0198_metadata_max_age_mock, TEST_F_LOCAL),
+    _TEST(0200_offsetfetch_not_coord_mock, TEST_F_LOCAL),
 
     /* Manual tests */
     _TEST_CPP(8000_idle, TEST_F_MANUAL),
@@ -1225,7 +1227,10 @@ void test_conf_init(rd_kafka_conf_t **conf,
                 if (test_on_ci)
                         test_conf_set(*conf, "request.timeout.ms", "10000");
 
-#ifdef SIGIO
+#if defined(SIGIO) && !defined(__APPLE__)
+                /* Not on macOS: a thread that gets a signal while waiting for
+                 * a contended pthread_rwlock_t may never be woken up there,
+                 * and rd_kafka_destroy() would sometimes hang. */
                 {
                         char buf[64];
 

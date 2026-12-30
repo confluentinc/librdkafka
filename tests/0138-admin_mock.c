@@ -381,6 +381,65 @@ static void do_test_ListConsumerGroupOffsets_errors(rd_kafka_type_t type,
         SUB_TEST_PASS();
 }
 
+/**
+ * @brief FindCoordinator must recover after exhausting request retries
+ *        and propagate permanent errors to the Admin caller.
+ */
+static void do_test_FindCoordinator_errors(rd_kafka_resp_err_t err,
+                                           int count,
+                                           rd_kafka_resp_err_t expected) {
+        rd_kafka_conf_t *conf;
+        rd_kafka_t *rk;
+        rd_kafka_mock_cluster_t *mcluster;
+        const rd_kafka_metadata_t *md;
+        rd_kafka_queue_t *q;
+        rd_kafka_AdminOptions_t *options;
+        rd_kafka_ListConsumerGroupOffsets_t *request;
+        rd_kafka_event_t *event;
+        rd_kafka_resp_err_t result;
+        char errstr[256];
+        int i;
+
+        SUB_TEST_QUICK("%s", rd_kafka_err2name(err));
+
+        test_conf_init(&conf, NULL, 30);
+        test_conf_set(conf, "test.mock.num.brokers", "1");
+        test_conf_set(conf, "retry.backoff.ms", "20");
+        test_conf_set(conf, "retry.backoff.max.ms", "100");
+        rk       = test_create_handle(RD_KAFKA_PRODUCER, conf);
+        mcluster = rd_kafka_handle_mock_cluster(rk);
+
+        /* Connect first so broker state changes can't restart discovery. */
+        TEST_CALL_ERR__(
+            rd_kafka_metadata(rk, 0, NULL, &md, tmout_multip(5000)));
+        rd_kafka_metadata_destroy(md);
+        for (i = 0; i < count; i++)
+                rd_kafka_mock_push_request_errors(
+                    mcluster, RD_KAFKAP_FindCoordinator, 1, err);
+
+        q       = rd_kafka_queue_new(rk);
+        options = rd_kafka_AdminOptions_new(
+            rk, RD_KAFKA_ADMIN_OP_LISTCONSUMERGROUPOFFSETS);
+        TEST_CALL_ERR__(rd_kafka_AdminOptions_set_request_timeout(
+            options, tmout_multip(5000), errstr, sizeof(errstr)));
+        request = rd_kafka_ListConsumerGroupOffsets_new("group", NULL);
+        rd_kafka_ListConsumerGroupOffsets(rk, &request, 1, options, q);
+        event = test_wait_admin_result(
+            q, RD_KAFKA_EVENT_LISTCONSUMERGROUPOFFSETS_RESULT,
+            tmout_multip(10000));
+        result = rd_kafka_event_error(event);
+
+        rd_kafka_event_destroy(event);
+        rd_kafka_ListConsumerGroupOffsets_destroy(request);
+        rd_kafka_AdminOptions_destroy(options);
+        rd_kafka_queue_destroy(q);
+        rd_kafka_destroy(rk);
+
+        TEST_ASSERT(result == expected, "Expected %s, got %s",
+                    rd_kafka_err2name(expected), rd_kafka_err2name(result));
+        SUB_TEST_PASS();
+}
+
 int main_0138_admin_mock(int argc, char **argv) {
 
         TEST_SKIP_MOCK_CLUSTER(0);
@@ -393,6 +452,13 @@ int main_0138_admin_mock(int argc, char **argv) {
         do_test_ListConsumerGroupOffsets_errors(RD_KAFKA_PRODUCER, rd_false);
         do_test_ListConsumerGroupOffsets_errors(RD_KAFKA_CONSUMER, rd_false);
         do_test_ListConsumerGroupOffsets_errors(RD_KAFKA_CONSUMER, rd_true);
+
+        do_test_FindCoordinator_errors(
+            RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE, 4,
+            RD_KAFKA_RESP_ERR_NO_ERROR);
+        do_test_FindCoordinator_errors(
+            RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED, 1,
+            RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED);
 
         return 0;
 }

@@ -1292,6 +1292,64 @@ static void wait_mock_requests(rd_kafka_mock_cluster_t *mcluster,
 
 
 /**
+ * @brief Sending offsets must resume after the group coordinator lookup
+ *        exhausts its request retries.
+ */
+static void do_test_txn_send_offsets_find_coordinator_retry(void) {
+        rd_kafka_t *rk;
+        rd_kafka_mock_cluster_t *mcluster;
+        rd_kafka_topic_partition_list_t *offsets;
+        rd_kafka_consumer_group_metadata_t *cgmetadata;
+        size_t before_cnt, find_cnt;
+        int i;
+
+        SUB_TEST_QUICK();
+
+        rk = create_txn_producer(&mcluster, "txnid", 1, "retry.backoff.ms",
+                                 "20", "retry.backoff.max.ms", "100", NULL);
+
+        rd_kafka_mock_start_request_tracking(mcluster);
+        TEST_CALL_ERROR__(rd_kafka_init_transactions(rk, tmout_multip(5000)));
+        TEST_CALL_ERROR__(rd_kafka_begin_transaction(rk));
+
+        /* Let any scheduled 500ms transaction coordinator refresh finish
+         * before injecting group coordinator errors. */
+        for (i = 0; i < 70 && count_mock_requests(
+                                  mcluster, RD_KAFKAP_FindCoordinator) < 2;
+             i++)
+                rd_usleep(10 * 1000, 0);
+
+        before_cnt = count_mock_requests(mcluster, RD_KAFKAP_FindCoordinator);
+        TEST_CALL_ERR__(
+            rd_kafka_mock_coordinator_set(mcluster, "group", "group", 1));
+        rd_kafka_mock_push_request_errors(
+            mcluster, RD_KAFKAP_FindCoordinator, 4,
+            RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE,
+            RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE,
+            RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE,
+            RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE);
+
+        offsets = rd_kafka_topic_partition_list_new(1);
+        rd_kafka_topic_partition_list_add(offsets, "srctopic4", 0)->offset = 12;
+        cgmetadata = rd_kafka_consumer_group_metadata_new("group");
+        TEST_CALL_ERROR__(rd_kafka_send_offsets_to_transaction(
+            rk, offsets, cgmetadata, tmout_multip(5000)));
+        find_cnt = count_mock_requests(mcluster, RD_KAFKAP_FindCoordinator) -
+                   before_cnt;
+        TEST_ASSERT(
+            find_cnt >= 5,
+            "Expected at least 5 FindCoordinator requests, got %" PRIusz,
+            find_cnt);
+        TEST_CALL_ERROR__(rd_kafka_commit_transaction(rk, tmout_multip(5000)));
+
+        rd_kafka_consumer_group_metadata_destroy(cgmetadata);
+        rd_kafka_topic_partition_list_destroy(offsets);
+        rd_kafka_destroy(rk);
+        SUB_TEST_PASS();
+}
+
+
+/**
  * @brief Run a transaction that produces one message to \p topic
  *        partition 0 and commits it, to check that after an abort the
  *        next transaction can register its partition and commit.
@@ -5087,6 +5145,8 @@ int main_0105_transactions_mock(int argc, char **argv) {
         do_test_txn_fenced_reinit(RD_KAFKA_RESP_ERR_PRODUCER_FENCED);
 
         do_test_txn_req_cnt();
+
+        do_test_txn_send_offsets_find_coordinator_retry();
 
         do_test_txn_abort_endtxn_controls();
 

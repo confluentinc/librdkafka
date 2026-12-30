@@ -404,6 +404,7 @@ static void rd_kafka_coord_req_handle_FindCoordinator(rd_kafka_t *rk,
                                  creq->creq_coordkey, coord);
         rd_kafka_broker_destroy(coord); /* refcnt from broker_update() */
 
+        rd_kafka_timer_stop(&rk->rk_timers, &creq->creq_tmr, RD_DO_LOCK);
         rd_kafka_coord_req_fsm(rk, creq);
 
         /* Drop refcount from req_fsm() */
@@ -434,14 +435,23 @@ err:
 
         if (actions & RD_KAFKA_ERR_ACTION_PERMANENT) {
                 rd_kafka_coord_req_fail(rk, creq, err);
-                return;
-
         } else if (actions & RD_KAFKA_ERR_ACTION_RETRY) {
-                rd_kafka_buf_retry(rkb, request);
-                return; /* Keep refcnt from req_fsm() and retry */
-        }
+                if (rd_kafka_buf_retry(rkb, request))
+                        return; /* Keep refcnt from req_fsm() for retry */
 
-        /* Rely on state broadcast to trigger retry */
+                /* Retry with a new request even if no broker changes state. */
+                if (!rd_kafka_terminating(rk)) {
+                        rd_ts_t backoff = rd_kafka_retry_backoff_us(
+                            request->rkbuf_retries + 1,
+                            rk->rk_conf.retry_backoff_ms,
+                            rk->rk_conf.retry_backoff_max_ms,
+                            rd_jitter(100 - RD_KAFKA_RETRY_JITTER_PERCENT,
+                                      100 + RD_KAFKA_RETRY_JITTER_PERCENT));
+                        rd_kafka_timer_start_oneshot(
+                            &rk->rk_timers, &creq->creq_tmr, rd_false, backoff,
+                            rd_kafka_coord_req_tmr_cb, creq);
+                }
+        }
 
         /* Drop refcount from req_fsm() */
         rd_kafka_coord_req_destroy(rk, creq, rd_false /*!done*/);

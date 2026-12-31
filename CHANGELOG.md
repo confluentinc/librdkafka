@@ -1,3 +1,20 @@
+# librdkafka v2.x.x (Unreleased)
+
+## Upgrade considerations
+
+* With the bundled lz4, lz4 `compression.level` 2 now selects lz4's new
+  middle level, which compresses better but more slowly than levels 0 and 1.
+  Before, levels 0 to 2 compressed the same way. Builds that use an external
+  lz4 1.10.0 or later already behave this way.
+
+## Enhancements
+
+* Update the bundled lz4 (used with `./configure --disable-lz4-ext`, as the
+  release packages are built, and on Windows) from 1.9.4 to
+  [1.10.0](https://github.com/lz4/lz4/releases/tag/v1.10.0), which contains
+  bug fixes and compresses small batches faster.
+
+
 # librdkafka v2.17.0
 
 ## Security considerations

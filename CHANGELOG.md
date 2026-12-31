@@ -64,6 +64,11 @@ and vcpkg-based packages (#5712).
   `-DWITH_CXX=OFF`, which skips the C++ library (`rdkafka++`), the C++
   examples and the C++ tests. The C tests are still built. With mklove, use
   `./configure --disable-cxx` (#4364).
+* LZ4 compression of batches of up to 64 KB of uncompressed data no longer
+  allocates a compression context and a zeroed 64 KB buffer for each batch, and
+  the output buffer is sized for the batch. This lowers the memory allocated and
+  the CPU time spent for each small batch; the compressed data is unchanged
+  (#5757).
 
 ## Fixes
 

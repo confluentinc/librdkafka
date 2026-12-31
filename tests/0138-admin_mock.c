@@ -288,8 +288,11 @@ static void do_test_ListConsumerGroupOffsets_errors(rd_kafka_type_t type,
         char errstr[512];
         size_t i;
         const rd_kafka_resp_err_t errors[] = {
-            RD_KAFKA_RESP_ERR_NOT_COORDINATOR, RD_KAFKA_RESP_ERR_NO_ERROR,
+            RD_KAFKA_RESP_ERR_NOT_COORDINATOR,
+            RD_KAFKA_RESP_ERR_NO_ERROR,
             RD_KAFKA_RESP_ERR_COORDINATOR_NOT_AVAILABLE,
+            RD_KAFKA_RESP_ERR_NO_ERROR,
+            RD_KAFKA_RESP_ERR_COORDINATOR_LOAD_IN_PROGRESS,
             RD_KAFKA_RESP_ERR_NO_ERROR};
 
         SUB_TEST_QUICK("%s, group.id %s",

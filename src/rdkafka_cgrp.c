@@ -7447,8 +7447,10 @@ static rd_kafka_op_res_t rd_kafka_cgrp_op_serve(rd_kafka_t *rk,
         rd_kafka_resp_err_t err;
         const int silent_op = rko->rko_type == RD_KAFKA_OP_RECV_BUF;
         if (unlikely(rd_atomic32_get(&rkcg->rkcg_terminated) == rd_true)) {
+                /* Reply, if there's a reply queue: the caller may be waiting
+                 * without a timeout, as in rd_kafka_committed(). */
                 if (rko)
-                        rd_kafka_op_destroy(rko);
+                        rd_kafka_op_reply(rko, RD_KAFKA_RESP_ERR__DESTROY);
                 return RD_KAFKA_OP_RES_HANDLED;
         }
 

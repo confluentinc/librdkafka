@@ -268,6 +268,7 @@ _TEST_DECL(0115_producer_auth);
 _TEST_DECL(0116_kafkaconsumer_close);
 _TEST_DECL(0117_mock_errors);
 _TEST_DECL(0118_commit_rebalance);
+_TEST_DECL(0118_commit_rebalance_mock);
 _TEST_DECL(0119_consumer_auth);
 _TEST_DECL(0120_asymmetric_subscription);
 _TEST_DECL(0121_clusterid);
@@ -574,6 +575,7 @@ struct test tests[] = {
     _TEST_CPP(0116_kafkaconsumer_close, TEST_F_LOCAL),
     _TEST(0117_mock_errors, TEST_F_LOCAL),
     _TEST(0118_commit_rebalance, 0),
+    _TEST(0118_commit_rebalance_mock, TEST_F_LOCAL),
     _TEST_CPP(0119_consumer_auth, 0, TEST_BRKVER(2, 1, 0, 0)),
     _TEST(0120_asymmetric_subscription, TEST_F_LOCAL),
     _TEST(0121_clusterid, TEST_F_LOCAL),

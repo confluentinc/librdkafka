@@ -155,6 +155,8 @@ and vcpkg-based packages (#5712).
 
 ### Consumer fixes
 
+* Fix an uninitialized argument list that could abort a Windows process with runtime checks enabled during a KIP-848 rejoin (@XiiTang).
+
 * Fix an integer overflow in the exponential backoff between heartbeat
   retries of the KIP-848 `consumer` group protocol and of share consumers:
   from the 32nd consecutive heartbeat without a successful response the

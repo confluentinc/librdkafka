@@ -4593,6 +4593,8 @@ void rd_kafka_rebootstrap_tmr_start_maybe(rd_kafka_t *rk) {
 /**
  * Stops rebootstrap timer, for example after a successful metadata response.
  *
+ * The timer is left alone while a re-bootstrap is in progress, see below.
+ *
  * @return 1 if the timer was started (before being stopped), else 0.
  *
  * @locks none
@@ -4600,12 +4602,33 @@ void rd_kafka_rebootstrap_tmr_start_maybe(rd_kafka_t *rk) {
  * @locality any
  */
 int rd_kafka_rebootstrap_tmr_stop(rd_kafka_t *rk) {
+        int stopped;
+
         if (rk->rk_conf.metadata_recovery_strategy ==
             RD_KAFKA_METADATA_RECOVERY_STRATEGY_NONE)
                 return 0;
 
-        return rd_kafka_timer_stop(&rk->rk_timers, &rk->rebootstrap_tmr,
-                                   rd_true /* lock */);
+        /* rd_kafka_rebootstrap() sets rk_rebootstrap_in_progress and
+         * schedules the immediate re-bootstrap on this same timer, and only
+         * the timer callback clears the flag again. Stopping the timer while
+         * such a re-bootstrap is still pending leaves the flag set forever,
+         * turning every later rd_kafka_rebootstrap() into a no-op.
+         * A Metadata response that decommissions all brokers does exactly
+         * that: the resulting ALL_BROKERS_DOWN schedules the re-bootstrap,
+         * then the handler of that same response calls this function, and
+         * the client is left without a broker for good.
+         * The flag is read under the timers lock because the re-bootstrap is
+         * scheduled under that lock after the flag is set, so a timer
+         * scheduled by it is never seen without the flag. */
+        mtx_lock(&rk->rk_timers.rkts_lock);
+        if (rd_atomic32_get(&rk->rk_rebootstrap_in_progress))
+                stopped = 0;
+        else
+                stopped = rd_kafka_timer_stop(
+                    &rk->rk_timers, &rk->rebootstrap_tmr, rd_false /* lock */);
+        mtx_unlock(&rk->rk_timers.rkts_lock);
+
+        return stopped;
 }
 
 /**

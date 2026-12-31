@@ -72,6 +72,16 @@ and vcpkg-based packages (#5712).
 * Fix the bundled zlib being built without optimisation, which slowed down
   gzip compression in self-contained builds. Happening since 1.4.0 (#5673).
 
+* Issues: #5301.
+  A successful Metadata response cancelled the re-bootstrap that the same
+  response had just scheduled, when it decommissioned every broker, for
+  example a KRaft broker that lists no brokers while it's fenced by its
+  controller. `rk_rebootstrap_in_progress` was left set, so no later
+  re-bootstrap could be scheduled and the client stayed without a broker
+  until it was recreated. The re-bootstrap timer is no longer stopped while
+  a re-bootstrap is pending.
+  Happening since 2.12.0 (@vhuty, #5715).
+
 * Issues: #5665.
   While no broker could be reached, the client could reconnect at a flat rate
   instead of backing off up to `reconnect.backoff.max.ms`: a needed connection

@@ -70,7 +70,9 @@ cleanup() {
     if [ -f ${KAFKA_DIR}/logs/server.log ]; then
         cp ${KAFKA_DIR}/logs/server.log ${LOG_DIR}/kafka-server.log
     fi
-    ${KAFKA_DIR}/bin/kafka-server-stop.sh 2>/dev/null
+    # Not kafka-server-stop.sh: it signals every Kafka broker on the host,
+    # those of other test clusters included. Stop only the one started here.
+    pkill -f "kafka\.Kafka ${KAFKA_DIR}/config/server\.properties" 2>/dev/null
     docker stop otel-collector 2>/dev/null
     docker rm otel-collector 2>/dev/null
     if [ -f "${TEST_CONF_BAK}" ]; then

@@ -187,6 +187,15 @@ and vcpkg-based packages (#5712).
   `consumer` group protocol consumer never got any partition.
   Happening since 0.9.4 (@shimonturjeman, #5740).
 
+* Fix a crash when a Fetch response reports a leader change (KIP-951)
+  without a valid leader for some of a topic's partitions, and skip
+  negative partition ids in leader change updates (#5280).
+
+* Fix `rd_kafka_query_watermark_offsets()`, `rd_kafka_offsets_for_times()`,
+  `ListOffsets` and `DeleteRecords` using the leader epoch of another
+  partition, or reading past the cached partitions, when a topic's
+  partition ids in the metadata are not contiguous.
+
 
 # librdkafka v2.16.0
 

@@ -159,7 +159,8 @@ struct rd_kafka_property {
 #define _UNSUPPORTED_SSL_ENGINE .unsupported = NULL
 #else
 #define _UNSUPPORTED_SSL_ENGINE                                                \
-        .unsupported = "OpenSSL >= 1.1.x not available at build time"
+        .unsupported =                                                         \
+            "OpenSSL >= 1.1.x with ENGINE support not available at build time"
 #endif
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000 && defined(WITH_SSL)

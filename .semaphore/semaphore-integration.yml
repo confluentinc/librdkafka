@@ -162,6 +162,10 @@ blocks:
             - name: ARTIFACT_KEY
               value: p-librdkafka__plat-windows__dist-mingw__arch-x64__lnk-std
           commands:
+            # Build (or restore from cache) OpenSSL with DLLs, of the version
+            # pinned in mklove/modules/configure.libssl, instead of using the
+            # rolling MSYS2 one.
+            - "& .\\win32\\setup-mingw-openssl.ps1 -Shared"
             - C:\msys64\usr\bin\bash -lc './packaging/mingw-w64/semaphoreci-build.sh ./artifacts/librdkafka.tgz'
 
         - name: 'Build: MinGW-w64 Static'
@@ -169,6 +173,10 @@ blocks:
             - name: ARTIFACT_KEY
               value: p-librdkafka__plat-windows__dist-mingw__arch-x64__lnk-static
           commands:
+            # Build (or restore from cache) the static OpenSSL, of the version
+            # pinned in mklove/modules/configure.libssl, instead of using the
+            # rolling MSYS2 one.
+            - "& .\\win32\\setup-mingw-openssl.ps1"
             - C:\msys64\usr\bin\bash -lc './packaging/mingw-w64/semaphoreci-build.sh --static ./artifacts/librdkafka.tgz'
 
   - name: 'Windows x64: Windows SDK 10.0 / MSVC v142 / VS 2019'

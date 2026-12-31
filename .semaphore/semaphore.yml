@@ -143,6 +143,23 @@ blocks:
             - ./packaging/tools/build-configurations-checks.sh cmake test-runner-alpine-amd64-${CACHE_TAG}
             - ./packaging/tools/build-configurations-checks.sh cmake-oos test-runner-amd64-${CACHE_TAG}-cmake-oos
 
+  - name: 'Linux Ubuntu amd64: AWS-LC FIPS build'
+    dependencies: []
+    skip:
+      # Skip for release tags, we don't want dependency downloads
+      # to fail the release build.
+      when: "tag =~ '^v[0-9]\\.'"
+    task:
+      agent:
+        machine:
+          type: s1-prod-ubuntu24-04-amd64-1
+      jobs:
+        - name: 'Build with AWS-LC FIPS'
+          commands:
+            - sudo apt-get update
+            - sudo apt-get install -y cmake golang-go perl
+            - packaging/tools/build-aws-lc-fips.sh
+
   - name: 'Linux x64: release artifact docker builds'
     dependencies: []
     run:

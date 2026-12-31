@@ -69,6 +69,24 @@ and vcpkg-based packages (#5712).
 
 ### General fixes
 
+* Issues: #5749.
+  Fix integer overflows with large, but accepted, time values. Most
+  happened above 2147483 ms (about 35.8 minutes), where a conversion to
+  microseconds no longer fits in 32 bits. Signed overflow is undefined
+  behavior, so whether there was a visible effect depended on the compiler.
+  Where the result wrapped: `session.timeout.ms`, `heartbeat.interval.ms`
+  and the broker provided heartbeat interval caused rejoins or request loops,
+  `coordinator.query.interval.ms` and the broker provided telemetry push
+  interval caused request loops, and `topic.metadata.propagation.max.ms`,
+  `broker.address.ttl`, `metadata.max.age.ms` (coordinator cache),
+  a `socket.timeout.ms` derived from `transaction.timeout.ms`,
+  `rd_kafka_wait_destroyed()` and the unsecured OAUTHBEARER `lifeSeconds`
+  expired too early. Also fix undefined behavior in the poll idle ratio
+  telemetry metric, varint encoding and idempotent sequence numbers, and a
+  valid `socket.timeout.ms` being rejected with a
+  `transaction.timeout.ms` close to `INT_MAX`
+  (@shimonturjeman, #5749).
+
 * Fix the bundled zlib being built without optimisation, which slowed down
   gzip compression in self-contained builds. Happening since 1.4.0 (#5673).
 

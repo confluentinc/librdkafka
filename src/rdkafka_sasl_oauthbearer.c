@@ -956,7 +956,8 @@ static int rd_kafka_oauthbearer_unsecured_token0(
                         }
                         token->token_value = jws;
                         token->md_lifetime_ms =
-                            now_wallclock_ms + parsed.life_seconds * 1000;
+                            now_wallclock_ms +
+                            (rd_ts_t)parsed.life_seconds * 1000;
                         token->md_principal_name = rd_strdup(parsed.principal);
                         token->extensions        = extensionv;
                         token->extension_size    = 2 * extension_pair_count;
@@ -1517,6 +1518,31 @@ static int do_unittest_config_explicit_scope_and_life(void) {
 
 /**
  * @brief `sasl.oauthbearer.config` test:
+ * lifeSeconds values whose milliseconds don't fit in an int.
+ */
+static int do_unittest_config_large_life(void) {
+        rd_ts_t now_wallclock_ms = 1000;
+        char errstr[512];
+        struct rd_kafka_sasl_oauthbearer_token token;
+        int r;
+
+        r = rd_kafka_oauthbearer_unsecured_token0(
+            &token, "principal=fubar lifeSeconds=2147484", now_wallclock_ms,
+            errstr, sizeof(errstr));
+        if (r == -1)
+                RD_UT_FAIL("Failed to create a token: %s", errstr);
+
+        RD_UT_ASSERT(token.md_lifetime_ms ==
+                         now_wallclock_ms + (rd_ts_t)2147484 * 1000,
+                     "Invalid md_lifetime_ms %" PRId64, token.md_lifetime_ms);
+
+        rd_kafka_sasl_oauthbearer_token_free(&token);
+
+        RD_UT_PASS();
+}
+
+/**
+ * @brief `sasl.oauthbearer.config` test:
  * should generate correct token when all values are provided explicitly.
  */
 static int do_unittest_config_all_explicit_values(void) {
@@ -1824,6 +1850,7 @@ int unittest_sasl_oauthbearer(void) {
         fails += do_unittest_config_unrecognized_should_fail();
         fails += do_unittest_config_defaults();
         fails += do_unittest_config_explicit_scope_and_life();
+        fails += do_unittest_config_large_life();
         fails += do_unittest_config_all_explicit_values();
         fails += do_unittest_config_extensions();
         fails += do_unittest_illegal_extension_keys_should_fail();

@@ -509,9 +509,10 @@ static void rd_kafka_mcgrp_rebalance_timer_cb(rd_kafka_timers_t *rkts,
 static void rd_kafka_mock_cgrp_classic_rebalance_timer_restart(
     rd_kafka_mock_cgrp_classic_t *mcgrp,
     int timeout_ms) {
-        rd_kafka_timer_start_oneshot(
-            &mcgrp->cluster->timers, &mcgrp->rebalance_tmr, rd_true,
-            timeout_ms * 1000, rd_kafka_mcgrp_rebalance_timer_cb, mcgrp);
+        rd_kafka_timer_start_oneshot(&mcgrp->cluster->timers,
+                                     &mcgrp->rebalance_tmr, rd_true,
+                                     (rd_ts_t)timeout_ms * 1000,
+                                     rd_kafka_mcgrp_rebalance_timer_cb, mcgrp);
 }
 
 
@@ -634,7 +635,7 @@ static void rd_kafka_mock_cgrp_classic_session_tmr_cb(rd_kafka_timers_t *rkts,
 
         TAILQ_FOREACH_SAFE(member, &mcgrp->members, link, tmp) {
                 if (member->ts_last_activity +
-                        (mcgrp->session_timeout_ms * 1000) >
+                        ((rd_ts_t)mcgrp->session_timeout_ms * 1000) >
                     now)
                         continue;
 
@@ -1741,7 +1742,7 @@ static void rd_kafka_mock_cgrp_consumer_session_tmr_cb(rd_kafka_timers_t *rkts,
         mtx_unlock(&mcluster->lock);
         TAILQ_FOREACH_SAFE(member, &mcgrp->members, link, tmp) {
                 if (member->ts_last_activity +
-                        (mcgrp->session_timeout_ms * 1000) >
+                        ((rd_ts_t)mcgrp->session_timeout_ms * 1000) >
                     now)
                         continue;
 

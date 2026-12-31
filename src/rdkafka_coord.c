@@ -180,7 +180,7 @@ void rd_kafka_coord_cache_init(rd_kafka_coord_cache_t *cc,
                                int expire_thres_ms) {
         TAILQ_INIT(&cc->cc_entries);
         cc->cc_cnt          = 0;
-        cc->cc_expire_thres = expire_thres_ms * 1000;
+        cc->cc_expire_thres = (rd_ts_t)expire_thres_ms * 1000;
 }
 
 /**@}*/

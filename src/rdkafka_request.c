@@ -4976,7 +4976,7 @@ static void rd_kafka_msgbatch_handle_Produce_result(
                                          rd_kafka_msgq_len(&batch->msgq));
 
         /* Next expected sequence (and handle wrap) */
-        next_seq = rd_kafka_seq_wrap(batch->first_seq +
+        next_seq = rd_kafka_seq_wrap((int64_t)batch->first_seq +
                                      rd_kafka_msgq_len(&batch->msgq));
 
         if (likely(!err)) {
@@ -5002,8 +5002,9 @@ static void rd_kafka_msgbatch_handle_Produce_result(
                     .status          = status,
                     .update_next_ack = rd_false,
                     .update_next_err = rd_true,
-                    .last_seq        = (batch->first_seq +
-                                 rd_kafka_msgq_len(&batch->msgq) - 1)};
+                    .last_seq =
+                        rd_kafka_seq_wrap((int64_t)batch->first_seq +
+                                          rd_kafka_msgq_len(&batch->msgq) - 1)};
 
                 rd_kafka_handle_Produce_error(rkb, request, batch, &perr);
 

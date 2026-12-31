@@ -60,6 +60,26 @@ static RD_INLINE RD_UNUSED rd_bool_t rd_kafka_txn_may_send_msg(rd_kafka_t *rk) {
         return ret;
 }
 
+/**
+ * @returns true if abort_transaction() has begun and Produce retries
+ *          must not be re-queued.
+ *
+ * @locality any
+ * @locks none
+ */
+static RD_INLINE RD_UNUSED rd_bool_t rd_kafka_txn_is_aborting(rd_kafka_t *rk) {
+        rd_bool_t ret;
+
+        if (!rd_kafka_is_transactional(rk))
+                return rd_false;
+
+        rd_kafka_rdlock(rk);
+        ret = rk->rk_eos.txn_state == RD_KAFKA_TXN_STATE_BEGIN_ABORT;
+        rd_kafka_rdunlock(rk);
+
+        return ret;
+}
+
 
 /**
  * @returns true if transaction and partition state allows sending queued

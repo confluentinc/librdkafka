@@ -69,6 +69,18 @@ and vcpkg-based packages (#5712).
 
 ### General fixes
 
+* Issues: #4830.
+  On Linux, refreshing the Kerberos ticket no longer sends SIGCHLD to the
+  application. The `sasl.kerberos.kinit.cmd` command was run with `system()`,
+  and when it ended the kernel sent SIGCHLD to the application's process,
+  so an application's SIGCHLD handler was called at every refresh, and a
+  handler that reaps every child with `waitpid(-1, ...)` could take the
+  command's exit status away from librdkafka. The command is now run by a
+  short-lived intermediate process started with `clone()` and no exit
+  signal, which sends back the command's exit status, so failures are
+  reported as before. Other systems still use `system()`.
+  Happening since 0.9.0, when the ticket refresh was added.
+
 * Fix the bundled zlib being built without optimisation, which slowed down
   gzip compression in self-contained builds. Happening since 1.4.0 (#5673).
 

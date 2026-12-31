@@ -421,6 +421,9 @@ extern int unittest_mock_cluster(void);
 #if WITH_SASL_SCRAM
 extern int unittest_scram(void);
 #endif
+#if WITH_SASL_CYRUS
+extern int unittest_sasl_cyrus(void);
+#endif
 extern int unittest_assignors(void);
 extern int unittest_map(void);
 extern int unittest_fetcher_share_filter_forward(void);
@@ -474,6 +477,9 @@ int rd_unittest(void) {
             {"cgrp", unittest_cgrp},
 #if WITH_SASL_SCRAM
             {"scram", unittest_scram},
+#endif
+#if WITH_SASL_CYRUS
+            {"sasl_cyrus", unittest_sasl_cyrus},
 #endif
             {"assignors", unittest_assignors},
 #if WITH_CURL

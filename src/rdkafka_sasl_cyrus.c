@@ -33,6 +33,7 @@
 #include "rdkafka_sasl.h"
 #include "rdkafka_sasl_int.h"
 #include "rdstring.h"
+#include "rdunittest.h"
 
 #if defined(__FreeBSD__) || defined(__OpenBSD__)
 #include <sys/wait.h> /* For WIF.. */
@@ -45,6 +46,14 @@
 #endif
 
 #include <sasl/sasl.h>
+
+#ifdef __linux__
+#include <sched.h>    /* For clone() */
+#include <sys/wait.h> /* For waitpid() and __WALL */
+#include <fcntl.h>    /* For O_CLOEXEC */
+#include <unistd.h>   /* For execve(), _exit(), pipe2() and environ */
+#include <signal.h>   /* For signal masks, and the unit test's handler */
+#endif
 
 /**
  * @brief Process-global lock to avoid simultaneous invocation of
@@ -193,6 +202,207 @@ render_callback(const char *key, char *buf, size_t size, void *opaque) {
 }
 
 
+#ifdef __linux__
+/**
+ * @brief Size of each of the two stacks used to start the processes that
+ *        run the kinit command. Neither process does more than a few
+ *        system calls before it calls execve() or _exit(), so a small stack
+ *        is plenty.
+ */
+#define RD_KAFKA_SASL_CYRUS_KINIT_STACK_SIZE (64 * 1024)
+
+/**
+ * @brief What the intermediate process sends back through the pipe: the
+ *        shell's wait status, or the errno of the call that failed.
+ */
+typedef struct rd_kafka_sasl_cyrus_kinit_result_s {
+        int status; /**< The shell's wait status, if err is 0. */
+        int err;    /**< errno of a failed clone() or waitpid(), else 0. */
+} rd_kafka_sasl_cyrus_kinit_result_t;
+
+/**
+ * @brief Everything the two new processes need, prepared before either is
+ *        started. Each process works on its own copy of this.
+ */
+typedef struct rd_kafka_sasl_cyrus_kinit_job_s {
+        char *argv[4];       /**< "sh", "-c", the command, and NULL. */
+        char *shell_stack;   /**< The stack the shell's process starts on. */
+        int result_fd;       /**< The write end of the pipe. */
+        sigset_t shell_mask; /**< The signal mask the shell starts with:
+                              *   that of the thread refreshing the ticket,
+                              *   as under system(). */
+} rd_kafka_sasl_cyrus_kinit_job_t;
+
+/**
+ * @brief Runs in the shell's process, the grandchild: puts back the
+ *        signal mask of the thread that is refreshing the ticket and
+ *        replaces this process with "/bin/sh -c <command>".
+ *
+ * The process is a copy of a process that had other threads, so until
+ * execve() it may only call functions that are safe to call in a signal
+ * handler. Everything it needs was prepared beforehand.
+ */
+static int rd_kafka_sasl_cyrus_kinit_shell(void *arg) {
+        rd_kafka_sasl_cyrus_kinit_job_t *job = arg;
+
+        sigprocmask(SIG_SETMASK, &job->shell_mask, NULL);
+        execve("/bin/sh", job->argv, environ);
+
+        /* The exit code system() gives when the shell cannot be run. */
+        _exit(127);
+}
+
+/**
+ * @brief Runs in the intermediate process, the child: starts the shell's
+ *        process, waits for it, and sends its wait status back through the
+ *        pipe.
+ *
+ * This process never calls execve(), so it keeps the exit signal of 0 it
+ * was started with, and its exit sends no signal to the application. The
+ * shell's process is its child, not the application's, so the SIGCHLD the
+ * shell's exit sends comes here. Every signal is blocked here, so that
+ * SIGCHLD, like any other signal, is never handled: no copy of an
+ * application's signal handler can run in this process.
+ */
+static int rd_kafka_sasl_cyrus_kinit_intermediate(void *arg) {
+        rd_kafka_sasl_cyrus_kinit_job_t *job = arg;
+        rd_kafka_sasl_cyrus_kinit_result_t result;
+        sigset_t all_signals;
+        pid_t shell;
+
+        sigfillset(&all_signals);
+        sigprocmask(SIG_SETMASK, &all_signals, NULL);
+
+        result.status = 0;
+        result.err    = 0;
+
+        /* Started as fork() would start it: its own copy of memory, and
+         * SIGCHLD to this process when it exits. */
+        shell = clone(rd_kafka_sasl_cyrus_kinit_shell,
+                      job->shell_stack + RD_KAFKA_SASL_CYRUS_KINIT_STACK_SIZE,
+                      SIGCHLD, job);
+        if (shell == -1)
+                result.err = errno;
+        else if (waitpid(shell, &result.status, 0) == -1)
+                result.err = errno;
+
+        if (write(job->result_fd, &result, sizeof(result)) !=
+            (ssize_t)sizeof(result))
+                _exit(1);
+        _exit(0);
+}
+
+/**
+ * @brief Runs \p cmd with "/bin/sh -c" and waits for it, as system() does,
+ *        but without sending SIGCHLD to the application.
+ *
+ * When a process started by system() exits, the kernel sends SIGCHLD to its
+ * parent, the application's process. librdkafka's own threads block
+ * SIGCHLD, but the application's threads usually do not, so an
+ * application's SIGCHLD handler was called each time the ticket was
+ * refreshed (#4830). An application whose handler reaps every child with
+ * waitpid(-1, ...) could also reap system()'s child first, and system() then
+ * failed with ECHILD.
+ *
+ * clone() lets the caller choose the signal a child sends when it exits,
+ * and 0 means none. But that holds only until the child calls execve():
+ * the kernel then sets the exit signal back to SIGCHLD (de_thread() in
+ * fs/exec.c, "tsk->exit_signal = SIGCHLD"), which the clone(2) manual page
+ * does not mention. So the process that becomes the shell must not be the
+ * application's child. There are three generations instead:
+ *
+ *   - this process, the application's, starts an intermediate process with
+ *     clone() and an exit signal of 0;
+ *   - the intermediate process never calls execve(), so its exit sends no
+ *     signal. It starts the shell's process as its own child, in the way
+ *     fork() would, and waits for it;
+ *   - the shell's process calls execve() to become "/bin/sh -c <command>".
+ *     Its exit sends SIGCHLD to the intermediate process, which blocks it.
+ *
+ * The intermediate process sends the shell's wait status back through a
+ * pipe, and this process then waits for the intermediate process with
+ * __WALL. waitpid() without __WALL does not see a child whose exit signal
+ * is not SIGCHLD, so an application's own reaping of its children cannot
+ * take the intermediate process either.
+ *
+ * Neither new process shares memory with this one (no CLONE_VM): each has
+ * its own copy, as after fork(), so nothing either does can affect this
+ * process. Both exist only while the command runs.
+ *
+ * @returns the shell's wait status, with the same meaning as system()'s
+ *          return value, or -1 with errno set.
+ */
+static int rd_kafka_sasl_cyrus_kinit_run(char *cmd) {
+        rd_kafka_sasl_cyrus_kinit_job_t job;
+        rd_kafka_sasl_cyrus_kinit_result_t result;
+        char *stacks;
+        int pipe_fds[2];
+        pid_t intermediate;
+        ssize_t r;
+        int ignored_status;
+        int clone_errno;
+
+        job.argv[0] = (char *)"sh";
+        job.argv[1] = (char *)"-c";
+        job.argv[2] = cmd;
+        job.argv[3] = NULL;
+        pthread_sigmask(SIG_SETMASK, NULL, &job.shell_mask);
+
+        /* Closed on execve(), so the shell and kinit do not inherit it. */
+        if (pipe2(pipe_fds, O_CLOEXEC) == -1)
+                return -1;
+        job.result_fd = pipe_fds[1];
+
+        /* One allocation for both stacks: the intermediate process starts
+         * on the first, the shell's process on the second. */
+        stacks          = rd_malloc(2 * RD_KAFKA_SASL_CYRUS_KINIT_STACK_SIZE);
+        job.shell_stack = stacks + RD_KAFKA_SASL_CYRUS_KINIT_STACK_SIZE;
+
+        /* A new process is given the top of its stack, because the stack
+         * grows down on every processor librdkafka is built for. The flags
+         * are 0: no CLONE_ options and, in the lowest byte, no exit
+         * signal. */
+        intermediate =
+            clone(rd_kafka_sasl_cyrus_kinit_intermediate,
+                  stacks + RD_KAFKA_SASL_CYRUS_KINIT_STACK_SIZE, 0, &job);
+        clone_errno = errno;
+
+        /* The intermediate process has its own copy of both stacks, so this
+         * process's copy is no longer needed whether or not clone()
+         * succeeded. Closing the write end here means the read below ends
+         * if the intermediate process exits without writing. */
+        rd_free(stacks);
+        close(pipe_fds[1]);
+
+        if (intermediate == -1) {
+                close(pipe_fds[0]);
+                errno = clone_errno;
+                return -1;
+        }
+
+        do
+                r = read(pipe_fds[0], &result, sizeof(result));
+        while (r == -1 && errno == EINTR);
+        close(pipe_fds[0]);
+
+        while (waitpid(intermediate, &ignored_status, __WALL) == -1 &&
+               errno == EINTR)
+                ;
+
+        if (r != (ssize_t)sizeof(result)) {
+                /* The intermediate process ended without reporting. */
+                errno = EIO;
+                return -1;
+        }
+        if (result.err) {
+                errno = result.err;
+                return -1;
+        }
+        return result.status;
+}
+#endif
+
+
 /**
  * @brief Execute kinit to refresh ticket.
  *
@@ -228,7 +438,25 @@ static int rd_kafka_sasl_cyrus_kinit_refresh(rd_kafka_t *rk) {
         /* Prevent multiple simultaneous refreshes by the same process to
          * avoid Kerberos credential cache corruption. */
         mtx_lock(&rd_kafka_sasl_cyrus_kinit_lock);
+#ifdef __linux__
+        r = rd_kafka_sasl_cyrus_kinit_run(cmd);
+#else
+        /* Elsewhere the command is still run with system(), so the
+         * application is sent SIGCHLD each time the ticket is refreshed.
+         *
+         * FreeBSD and NetBSD could avoid it as Linux does. FreeBSD's
+         * pdfork(2) says "Processes created via pdfork() will not cause
+         * SIGCHLD on termination", and the child can still be waited for
+         * with waitpid() if PD_NOWAITPID is not given. NetBSD's clone(2)
+         * takes the exit signal in the lower 8 bits of its flags, and its
+         * waitpid(2) has __WALL. Neither is done here: librdkafka's CI
+         * builds on neither system, so the code could not be tested, and how
+         * much librdkafka is used with Kerberos on them is not known (#4830).
+         *
+         * OpenBSD and macOS have no way to start a child that sends no
+         * SIGCHLD when it exits. */
         r = system(cmd);
+#endif
         mtx_unlock(&rd_kafka_sasl_cyrus_kinit_lock);
 
         duration = (int)((rd_clock() - ts_start) / 1000);
@@ -720,3 +948,118 @@ const struct rd_kafka_sasl_provider rd_kafka_sasl_cyrus_provider = {
     .close         = rd_kafka_sasl_cyrus_close,
     .ready         = rd_kafka_sasl_cyrus_ready,
     .conf_validate = rd_kafka_sasl_cyrus_conf_validate};
+
+
+
+/**
+ * @name Unit tests
+ */
+
+#ifdef __linux__
+/** Number of times SIGCHLD reached this process during the unit test. */
+static volatile sig_atomic_t ut_sigchld_cnt;
+
+static void ut_sigchld_handler(int sig) {
+        ut_sigchld_cnt++;
+}
+
+/**
+ * @brief Runs commands with rd_kafka_sasl_cyrus_kinit_run() and checks that
+ *        each gives the wait status system() would give, and that none of
+ *        them sends SIGCHLD to this process.
+ */
+static int ut_kinit_run_sends_no_sigchld(void) {
+        char exit_0[]    = "exit 0";
+        char exit_3[]    = "exit 3";
+        char killed[]    = "kill -TERM $$";
+        char not_a_cmd[] = "/nonexistent/kinit-for-unittest 2>/dev/null";
+        int status;
+
+        RD_UT_BEGIN();
+
+        status = rd_kafka_sasl_cyrus_kinit_run(exit_0);
+        RD_UT_ASSERT(status != -1 && WIFEXITED(status) &&
+                         WEXITSTATUS(status) == 0,
+                     "\"%s\": expected exit code 0, got status %d (%s)", exit_0,
+                     status, rd_strerror(errno));
+
+        status = rd_kafka_sasl_cyrus_kinit_run(exit_3);
+        RD_UT_ASSERT(
+            status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 3,
+            "\"%s\": expected exit code 3, got status %d", exit_3, status);
+
+        status = rd_kafka_sasl_cyrus_kinit_run(killed);
+        RD_UT_ASSERT(status != -1 && WIFSIGNALED(status) &&
+                         WTERMSIG(status) == SIGTERM,
+                     "\"%s\": expected to be ended by signal %d, "
+                     "got status %d",
+                     killed, SIGTERM, status);
+
+        status = rd_kafka_sasl_cyrus_kinit_run(not_a_cmd);
+        RD_UT_ASSERT(
+            status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 127,
+            "\"%s\": expected exit code 127, got status %d", not_a_cmd, status);
+
+        /* A SIGCHLD sent when a child exited has been delivered by now:
+         * this thread does not block it, and the kernel delivers a pending
+         * signal no later than this thread's next return from a system
+         * call. A short sleep gives any other thread the same chance. */
+        rd_usleep(100 * 1000, NULL);
+
+        RD_UT_ASSERT(ut_sigchld_cnt == 0,
+                     "the four commands sent SIGCHLD to this process %d "
+                     "time(s); expected none",
+                     (int)ut_sigchld_cnt);
+
+        RD_UT_PASS();
+}
+#endif
+
+/**
+ * @brief Unit tests for running the kinit command.
+ */
+int unittest_sasl_cyrus(void) {
+#ifdef __linux__
+        struct sigaction sa;
+        struct sigaction old_sa;
+        sigset_t sigchld_set;
+        sigset_t old_mask;
+        int fails;
+
+        /* The test counts SIGCHLD with a handler that adds one to
+         * ut_sigchld_cnt each time it runs.
+         *
+         * Each thread has a signal mask: the signals it has blocked. A
+         * signal sent to the process is given to a thread that has not
+         * blocked it. If every thread has blocked it, the signal is not
+         * lost but waits, pending, and no handler runs until some thread
+         * unblocks it. librdkafka's own threads block every signal, and the
+         * thread running this test might too. If so, a SIGCHLD from a faulty
+         * kinit_run() would stay pending, the count would stay at 0, and the
+         * test would pass although the fault was there.
+         *
+         * So this thread unblocks SIGCHLD for the length of the test: any
+         * SIGCHLD the process receives can then be given to this thread,
+         * and the handler runs and counts it. The handler and the mask are
+         * put back as they were afterwards. */
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = ut_sigchld_handler;
+        sigemptyset(&sa.sa_mask);
+        ut_sigchld_cnt = 0;
+        sigaction(SIGCHLD, &sa, &old_sa);
+
+        sigemptyset(&sigchld_set);
+        sigaddset(&sigchld_set, SIGCHLD);
+        pthread_sigmask(SIG_UNBLOCK, &sigchld_set, &old_mask);
+
+        fails = ut_kinit_run_sends_no_sigchld();
+
+        pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
+        sigaction(SIGCHLD, &old_sa, NULL);
+
+        return fails;
+#else
+        RD_UT_SKIP(
+            "the kinit command is started without SIGCHLD only on Linux");
+#endif
+}

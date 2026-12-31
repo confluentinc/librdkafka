@@ -98,11 +98,18 @@ struct events {
         int throttle_broker[EVENTS_MAX]; /**< and the id of the broker */
         int throttle_cnt;
         int reqtmout_cnt; /**< Requests that timed out */
+
+        /** The throttles reported to the throttle callback */
+        int64_t cb_throttle_ts[EVENTS_MAX]; /**< When it was called */
+        int cb_throttle_ms[EVENTS_MAX];     /**< the throttle time */
+        int cb_throttle_broker[EVENTS_MAX]; /**< and the id of the broker */
+        int cb_throttle_cnt;
 };
 
 /**
  * The log callback is called by the thread that logs, the broker threads and
- * the main thread, so events is only accessed with events_lock held.
+ * the main thread, and the throttle callback by the thread that polls, so
+ * events is only accessed with events_lock held.
  */
 static mtx_t events_lock;
 static struct events events;
@@ -179,27 +186,60 @@ static struct events *events_copy(void) {
 }
 
 /**
- * @brief Find a ProduceResponse that throttled the producer for at least
- *        \p min_ms.
+ * @brief Records a throttle reported to the application.
+ *
+ * The throttle callback is served from the application queue before the
+ * delivery reports of the response that throttled. The debug log of the
+ * throttle comes later: the broker thread writes it when it applies the
+ * throttle, after it has enqueued those delivery reports. So once
+ * test_flush() returns, the throttles of the flushed messages have been
+ * reported here, but not necessarily logged.
+ */
+static void throttle_cb(rd_kafka_t *rk,
+                        const char *broker_name,
+                        int32_t broker_id,
+                        int throttle_time_ms,
+                        void *opaque) {
+        mtx_lock(&events_lock);
+        if (events.cb_throttle_cnt < EVENTS_MAX) {
+                int i = events.cb_throttle_cnt++;
+
+                events.cb_throttle_ts[i]     = test_clock();
+                events.cb_throttle_ms[i]     = throttle_time_ms;
+                events.cb_throttle_broker[i] = broker_id;
+        }
+        mtx_unlock(&events_lock);
+}
+
+static int events_cb_throttle_cnt(void) {
+        int cnt;
+        mtx_lock(&events_lock);
+        cnt = events.cb_throttle_cnt;
+        mtx_unlock(&events_lock);
+        return cnt;
+}
+
+/**
+ * @brief Find the last throttle of at least \p min_ms among the throttles
+ *        reported to the throttle callback from the \p first one on.
  *
  * @returns rd_true if there is one, and sets \p ts to the time at which it
- *          was received, \p ms to the throttle time and \p broker to the id
+ *          was reported, \p ms to the throttle time and \p broker to the id
  *          of the broker.
  */
 static rd_bool_t
-events_find_throttle(int min_ms, int64_t *ts, int *ms, int *broker) {
+events_find_throttle(int first, int min_ms, int64_t *ts, int *ms, int *broker) {
         rd_bool_t found = rd_false;
         int i;
 
         mtx_lock(&events_lock);
-        for (i = 0; i < events.throttle_cnt; i++) {
-                if (events.throttle_ms[i] < min_ms)
+        for (i = first; i < events.cb_throttle_cnt; i++) {
+                if (events.cb_throttle_ms[i] < min_ms)
                         continue;
-                *ts     = events.throttle_ts[i];
-                *ms     = events.throttle_ms[i];
-                *broker = events.throttle_broker[i];
+                *ts     = events.cb_throttle_ts[i];
+                *ms     = events.cb_throttle_ms[i];
+                *broker = events.cb_throttle_broker[i];
                 found   = rd_true;
-                break;
         }
         mtx_unlock(&events_lock);
 
@@ -242,6 +282,7 @@ static rd_kafka_t *producer_new(test_conf_log_interceptor_t **interceptorp,
         test_conf_set(conf, "client.id", QUOTA_CLIENT_ID);
         test_conf_set(conf, "linger.ms", "0");
         rd_kafka_conf_set_dr_msg_cb(conf, dr_cb);
+        rd_kafka_conf_set_throttle_cb(conf, throttle_cb);
 
         va_start(ap, interceptorp);
         while ((name = va_arg(ap, const char *)))
@@ -283,7 +324,7 @@ static void produce_msg(rd_kafka_t *rk, const char *topic, struct msgres *res) {
  *
  * @param cntp The number of messages produced so far, with the results in
  *             \p res, is updated.
- * @param t0 is set to the time at which the throttle was received, \p ms to
+ * @param t0 is set to the time at which the throttle was reported, \p ms to
  *           the throttle time and \p broker to the id of the broker.
  */
 static void produce_until_throttled(rd_kafka_t *rk,
@@ -297,6 +338,7 @@ static void produce_until_throttled(rd_kafka_t *rk,
         int64_t until = test_clock() + 120 * 1000 * 1000;
 
         while (test_clock() < until) {
+                int first = events_cb_throttle_cnt();
                 int i;
 
                 TEST_ASSERT(*cntp + BURST_MSGS <= MSGS_MAX,
@@ -306,7 +348,9 @@ static void produce_until_throttled(rd_kafka_t *rk,
                         produce_msg(rk, topic, &res[(*cntp)++]);
                 test_flush(rk, 120 * 1000);
 
-                if (events_find_throttle(min_ms, t0, ms, broker)) {
+                /* Only a throttle of this burst is still in effect: the
+                 * client held the burst back until the earlier ones ended. */
+                if (events_find_throttle(first, min_ms, t0, ms, broker)) {
                         TEST_SAY("Broker %d throttled the producer for %dms\n",
                                  *broker, *ms);
                         return;

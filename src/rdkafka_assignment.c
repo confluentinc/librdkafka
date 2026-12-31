@@ -1268,6 +1268,7 @@ static int unittest_assignment_stop_pending(void) {
         rd_kafka_toppar_t *rktp;
         int32_t version;
         char errstr[512];
+        int i;
 
         conf = rd_kafka_conf_new();
         rd_kafka_conf_set(conf, "enable.auto.commit", "false", NULL, 0);
@@ -1421,6 +1422,29 @@ static int unittest_assignment_stop_pending(void) {
                              "final helper completion should clear the second "
                              "toppar");
                 rd_kafka_toppar_destroy(rktp1);
+        }
+
+        /* The main thread served the three FETCH_STOPs requested above:
+         * each one bumped the op version of the toppar, which enqueues a
+         * BARRIER op holding a toppar reference on the toppar's fetchq,
+         * and then replied on test_ops. In a client, that fetchq is
+         * forwarded to the consumer queue while the fetcher runs, and the
+         * broker or the consumer group of a removed toppar purges it
+         * (rd_kafka_toppar_purge_internal_fetch_queue_maybe()). These
+         * toppars have neither, and the removals took them off the
+         * topic's desired list, so rd_kafka_destroy() doesn't purge them
+         * either: purge them here, or the toppars and their topic leak. */
+        for (i = 0; i < 3; i++) {
+                rd_kafka_op_t *rko =
+                    rd_kafka_q_pop(test_ops, rd_timeout_us(10 * 1000), 0);
+                RD_UT_ASSERT(rko, "FETCH_STOP reply %d of 3 not received",
+                             i + 1);
+                RD_UT_ASSERT(rko->rko_type ==
+                                 (RD_KAFKA_OP_FETCH_STOP | RD_KAFKA_OP_REPLY),
+                             "expected a FETCH_STOP reply, got %s",
+                             rd_kafka_op2str(rko->rko_type));
+                rd_kafka_q_purge(rko->rko_rktp->rktp_fetchq);
+                rd_kafka_op_destroy(rko);
         }
 
         rd_kafka_q_destroy_owner(test_ops);

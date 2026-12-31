@@ -120,26 +120,20 @@ static void ut_ack_add_partition(rd_kafka_share_t *rkshare,
                                  int32_t partition,
                                  int64_t start_offset,
                                  int64_t end_offset) {
-        rd_kafka_topic_partition_private_t *parpriv;
-        rd_kafka_share_ack_batches_t *batches = rd_calloc(1, sizeof(*batches));
-
-        batches->rktpar = rd_kafka_topic_partition_new(topic, partition);
-        parpriv         = rd_kafka_topic_partition_private_new();
-        batches->rktpar->_private = parpriv;
-
-        batches->response_leader_id = 1;
-
+        rd_kafka_topic_partition_t *rktpar =
+            rd_kafka_topic_partition_new(topic, partition);
         int64_t size = end_offset - start_offset + 1;
-        batches->response_acquired_offsets_count = (int32_t)size;
 
-        rd_list_init(&batches->entries, 1, NULL);
+        rktpar->_private = rd_kafka_topic_partition_private_new();
 
-        rd_kafka_share_ack_batch_entry_t *entry = rd_calloc(1, sizeof(*entry));
-        entry->start_offset                     = start_offset;
-        entry->end_offset                       = end_offset;
-        entry->size                             = size;
-        entry->types_cnt                        = (int32_t)size;
-        entry->types = rd_calloc(size, sizeof(*entry->types));
+        /* The constructors give the entries list the destructor that frees
+         * the entries when the inflight map destroys the batches. */
+        rd_kafka_share_ack_batches_t *batches =
+            rd_kafka_share_ack_batches_new(rktpar, 1, size);
+
+        rd_kafka_share_ack_batch_entry_t *entry =
+            rd_kafka_share_ack_batch_entry_new(start_offset, end_offset,
+                                               (int32_t)size, 0);
 
         /* Initialize all offsets to ACQUIRED */
         for (int64_t i = 0; i < size; i++) {
@@ -588,62 +582,40 @@ static int ut_case_acknowledge_multiple_partitions(rd_kafka_share_t *rkshare,
 static void ut_ack_add_partition_multiple_entries(rd_kafka_share_t *rkshare,
                                                   const char *topic,
                                                   int32_t partition) {
-        rd_kafka_topic_partition_private_t *parpriv;
-        rd_kafka_share_ack_batches_t *batches = rd_calloc(1, sizeof(*batches));
+        rd_kafka_topic_partition_t *rktpar =
+            rd_kafka_topic_partition_new(topic, partition);
 
-        batches->rktpar = rd_kafka_topic_partition_new(topic, partition);
-        parpriv         = rd_kafka_topic_partition_private_new();
-        batches->rktpar->_private = parpriv;
+        rktpar->_private = rd_kafka_topic_partition_private_new();
 
-        batches->response_leader_id              = 1;
-        batches->response_acquired_offsets_count = 40;
-
-        rd_list_init(&batches->entries, 4, NULL);
+        /* The constructors give the entries list the destructor that frees
+         * the entries when the inflight map destroys the batches. */
+        rd_kafka_share_ack_batches_t *batches =
+            rd_kafka_share_ack_batches_new(rktpar, 1, 40);
 
         /* Entry 1: offsets 0-9 */
         rd_kafka_share_ack_batch_entry_t *entry1 =
-            rd_calloc(1, sizeof(*entry1));
-        entry1->start_offset = 0;
-        entry1->end_offset   = 9;
-        entry1->size         = 10;
-        entry1->types_cnt    = 10;
-        entry1->types        = rd_calloc(10, sizeof(*entry1->types));
+            rd_kafka_share_ack_batch_entry_new(0, 9, 10, 0);
         for (int i = 0; i < 10; i++)
                 entry1->types[i] = RD_KAFKA_SHARE_INTERNAL_ACK_ACQUIRED;
         rd_list_add(&batches->entries, entry1);
 
         /* Entry 2: offsets 100-109 */
         rd_kafka_share_ack_batch_entry_t *entry2 =
-            rd_calloc(1, sizeof(*entry2));
-        entry2->start_offset = 100;
-        entry2->end_offset   = 109;
-        entry2->size         = 10;
-        entry2->types_cnt    = 10;
-        entry2->types        = rd_calloc(10, sizeof(*entry2->types));
+            rd_kafka_share_ack_batch_entry_new(100, 109, 10, 0);
         for (int i = 0; i < 10; i++)
                 entry2->types[i] = RD_KAFKA_SHARE_INTERNAL_ACK_ACQUIRED;
         rd_list_add(&batches->entries, entry2);
 
         /* Entry 3: offsets 200-209 */
         rd_kafka_share_ack_batch_entry_t *entry3 =
-            rd_calloc(1, sizeof(*entry3));
-        entry3->start_offset = 200;
-        entry3->end_offset   = 209;
-        entry3->size         = 10;
-        entry3->types_cnt    = 10;
-        entry3->types        = rd_calloc(10, sizeof(*entry3->types));
+            rd_kafka_share_ack_batch_entry_new(200, 209, 10, 0);
         for (int i = 0; i < 10; i++)
                 entry3->types[i] = RD_KAFKA_SHARE_INTERNAL_ACK_ACQUIRED;
         rd_list_add(&batches->entries, entry3);
 
         /* Entry 4: offsets 500-509 */
         rd_kafka_share_ack_batch_entry_t *entry4 =
-            rd_calloc(1, sizeof(*entry4));
-        entry4->start_offset = 500;
-        entry4->end_offset   = 509;
-        entry4->size         = 10;
-        entry4->types_cnt    = 10;
-        entry4->types        = rd_calloc(10, sizeof(*entry4->types));
+            rd_kafka_share_ack_batch_entry_new(500, 509, 10, 0);
         for (int i = 0; i < 10; i++)
                 entry4->types[i] = RD_KAFKA_SHARE_INTERNAL_ACK_ACQUIRED;
         rd_list_add(&batches->entries, entry4);
@@ -861,16 +833,13 @@ static int ut_case_bsearch_empty_entries(rd_kafka_share_t *rkshare,
         const char *topic = rd_kafka_topic_name(rkt);
 
         /* Create a batches entry with empty entries list */
-        rd_kafka_topic_partition_private_t *parpriv;
-        rd_kafka_share_ack_batches_t *batches = rd_calloc(1, sizeof(*batches));
+        rd_kafka_topic_partition_t *rktpar =
+            rd_kafka_topic_partition_new(topic, 0);
 
-        batches->rktpar             = rd_kafka_topic_partition_new(topic, 0);
-        parpriv                     = rd_kafka_topic_partition_private_new();
-        batches->rktpar->_private   = parpriv;
-        batches->response_leader_id = 1;
-        batches->response_acquired_offsets_count = 0;
+        rktpar->_private = rd_kafka_topic_partition_private_new();
 
-        rd_list_init(&batches->entries, 0, NULL);
+        rd_kafka_share_ack_batches_t *batches =
+            rd_kafka_share_ack_batches_new(rktpar, 1, 0);
         batches->entries.rl_flags |= RD_LIST_F_SORTED;
 
         rd_kafka_topic_partition_t *key =

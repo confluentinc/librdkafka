@@ -173,6 +173,39 @@ rd_segment_write_remains(const rd_segment_t *seg, void **p) {
 /**
  * @returns the last segment for the buffer.
  */
+size_t rd_buf_write_slow(rd_buf_t *rbuf, const void *payload, size_t size);
+
+/**
+ * @brief Write \p payload of \p size to \p rbuf.
+ *
+ * Fast path: the current write segment is writable and has room for
+ * the whole payload, which is the common case when building a batch
+ * in a pre-allocated buffer. Anything else (no segment, read-only
+ * segment, payload spanning segments) goes to rd_buf_write_slow().
+ *
+ * @returns the initial absolute offset of the written payload.
+ */
+static RD_INLINE RD_UNUSED size_t rd_buf_write(rd_buf_t *rbuf,
+                                               const void *payload,
+                                               size_t size) {
+        rd_segment_t *seg = rbuf->rbuf_wpos;
+
+        if (likely(seg && !(seg->seg_flags & RD_SEGMENT_F_RDONLY) &&
+                   seg->seg_size - seg->seg_of >= size)) {
+                size_t initial_absof = rbuf->rbuf_len;
+
+                if (payload)
+                        memcpy(seg->seg_p + seg->seg_of, payload, size);
+                seg->seg_of += size;
+                rbuf->rbuf_len += size;
+
+                return initial_absof;
+        }
+
+        return rd_buf_write_slow(rbuf, payload, size);
+}
+
+
 static RD_INLINE RD_UNUSED rd_segment_t *rd_buf_last(const rd_buf_t *rbuf) {
         return TAILQ_LAST(&rbuf->rbuf_segments, rd_segment_head);
 }
@@ -189,7 +222,6 @@ static RD_INLINE RD_UNUSED size_t rd_buf_len(const rd_buf_t *rbuf) {
 int rd_buf_write_seek(rd_buf_t *rbuf, size_t absof);
 
 
-size_t rd_buf_write(rd_buf_t *rbuf, const void *payload, size_t size);
 size_t rd_buf_write_slice(rd_buf_t *rbuf, rd_slice_t *slice);
 size_t rd_buf_write_update(rd_buf_t *rbuf,
                            size_t absof,

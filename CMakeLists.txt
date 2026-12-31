@@ -206,10 +206,16 @@ endif(WIN32)
 # * HAVE_PTHREAD_SETNAME_GNU
 # * HAVE_PTHREAD_SETNAME_DARWIN
 # * HAVE_PTHREAD_SETNAME_FREEBSD
-# * WITH_C11THREADS
+# * HAVE_C11THREADS
 # * WITH_CRC32C_HW
 # * LINK_ATOMIC
 include("packaging/cmake/try_compile/rdkafka_setup.cmake")
+if(HAVE_C11THREADS)
+  set(with_c11threads_default ON)
+else()
+  set(with_c11threads_default OFF)
+endif()
+option(WITH_C11THREADS "With C11 threads" ${with_c11threads_default})
 if(WITH_C11THREADS)
   list(APPEND BUILT_WITH "C11THREADS")
 endif()

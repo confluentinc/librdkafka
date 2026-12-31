@@ -346,6 +346,12 @@ struct rd_kafka_s {
          * state changes. Protected by rk_broker_state_change_lock. */
         rd_list_t rk_broker_state_change_waiters; /**< (rd_kafka_enq_once_t*) */
 
+        /** The topics of rk_topics below that have a topic id, by id
+         *  (const rd_kafka_Uuid_t *): the first topic of rk_topics with
+         *  the id, which links the later ones through rkt_same_id_next.
+         *  Protected by rk_lock: rd_map_get() only, which writes nothing,
+         *  under the read lock. */
+        rd_map_t rk_topics_by_id;
         TAILQ_HEAD(, rd_kafka_topic_s) rk_topics;
         int rk_topic_cnt;
 

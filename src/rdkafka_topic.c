@@ -37,6 +37,7 @@
 #include "rdkafka_metadata.h"
 #include "rdkafka_offset.h"
 #include "rdlog.h"
+#include "rdunittest.h"
 #include "rdsysqueue.h"
 #include "rdtime.h"
 #include "rdregex.h"
@@ -56,6 +57,114 @@ rd_kafka_topic_metadata_update(rd_kafka_topic_t *rkt,
                                const struct rd_kafka_metadata_topic *mdt,
                                const rd_kafka_metadata_topic_internal_t *mdit,
                                rd_ts_t ts_age);
+
+
+/**
+ * @brief Up to this many topics, rd_kafka_topic_find_by_topic_id() compares
+ *        the ids of rk_topics in turn, which costs less than hashing the id.
+ */
+#ifndef RD_KAFKA_TOPIC_FIND_BY_ID_SCAN_MAX
+#define RD_KAFKA_TOPIC_FIND_BY_ID_SCAN_MAX 16
+#endif
+
+/**
+ * @brief rk_topics_by_id key hash: (const rd_kafka_Uuid_t *).
+ *
+ *        Topic ids are random (version 4) UUIDs, so their two halves folded
+ *        together hash them as well as rd_kafka_Uuid_map_hash(), which
+ *        hashes their 16 bytes one by one, at a fraction of its cost: with
+ *        that one, a lookup took as long as a scan of about 45 topics.
+ */
+unsigned int rd_kafka_topic_id_hash(const void *_a) {
+        const rd_kafka_Uuid_t *a = _a;
+        uint64_t h               = (uint64_t)a->most_significant_bits;
+
+        h ^= (uint64_t)a->least_significant_bits;
+        return (unsigned int)(h ^ (h >> 32));
+}
+
+/**
+ * @brief Add \p rkt, which is in rk_topics, to rk_topics_by_id if it has a
+ *        topic id.
+ *
+ * @locks_required rd_kafka_wrlock()
+ */
+static void rd_kafka_topic_id_index_add(rd_kafka_t *rk, rd_kafka_topic_t *rkt) {
+        rd_kafka_topic_t *first, *prev, *next;
+
+        rkt->rkt_same_id_next = NULL;
+        if (RD_KAFKA_UUID_IS_ZERO(rkt->rkt_topic_id))
+                return;
+
+        first = rd_map_get(&rk->rk_topics_by_id, &rkt->rkt_topic_id);
+        if (!first) {
+                rd_map_set(&rk->rk_topics_by_id, &rkt->rkt_topic_id, rkt);
+                return;
+        }
+
+        /* Another topic has this id. Keep the order of rk_topics, in which
+         * the topic after rkt is the next one of rk_topics with the id. */
+        for (next = TAILQ_NEXT(rkt, rkt_link); next;
+             next = TAILQ_NEXT(next, rkt_link)) {
+                if (!rd_kafka_Uuid_cmp(next->rkt_topic_id, rkt->rkt_topic_id))
+                        break;
+        }
+        rkt->rkt_same_id_next = next;
+
+        if (next == first) {
+                /* rkt comes first now. The element must hold rkt's id: the
+                 * topic that came first can leave rk_topics before rkt. */
+                rd_map_delete(&rk->rk_topics_by_id, &first->rkt_topic_id);
+                rd_map_set(&rk->rk_topics_by_id, &rkt->rkt_topic_id, rkt);
+                return;
+        }
+
+        for (prev = first; prev->rkt_same_id_next != next;
+             prev = prev->rkt_same_id_next)
+                ;
+        prev->rkt_same_id_next = rkt;
+}
+
+/**
+ * @brief Remove \p rkt from rk_topics_by_id.
+ *
+ * @locks_required rd_kafka_wrlock()
+ */
+static void rd_kafka_topic_id_index_del(rd_kafka_t *rk, rd_kafka_topic_t *rkt) {
+        rd_kafka_topic_t *prev;
+
+        if (RD_KAFKA_UUID_IS_ZERO(rkt->rkt_topic_id))
+                return;
+
+        prev = rd_map_get(&rk->rk_topics_by_id, &rkt->rkt_topic_id);
+        rd_assert(prev != NULL);
+        if (prev == rkt) {
+                /* The element holds rkt's id: replace it, if needed, with
+                 * one holding the id of the next topic. */
+                rd_map_delete(&rk->rk_topics_by_id, &rkt->rkt_topic_id);
+                if (rkt->rkt_same_id_next)
+                        rd_map_set(&rk->rk_topics_by_id,
+                                   &rkt->rkt_same_id_next->rkt_topic_id,
+                                   rkt->rkt_same_id_next);
+        } else {
+                while (prev->rkt_same_id_next != rkt)
+                        prev = prev->rkt_same_id_next;
+                prev->rkt_same_id_next = rkt->rkt_same_id_next;
+        }
+        rkt->rkt_same_id_next = NULL;
+}
+
+/**
+ * @brief Set the topic id of \p rkt, which is in rk_topics.
+ *
+ * @locks_required rd_kafka_wrlock()
+ */
+void rd_kafka_topic_set_topic_id(rd_kafka_topic_t *rkt,
+                                 rd_kafka_Uuid_t topic_id) {
+        rd_kafka_topic_id_index_del(rkt->rkt_rk, rkt);
+        rkt->rkt_topic_id = topic_id;
+        rd_kafka_topic_id_index_add(rkt->rkt_rk, rkt);
+}
 
 
 /**
@@ -100,6 +209,7 @@ void rd_kafka_topic_destroy_final(rd_kafka_topic_t *rkt) {
         rd_kafka_wrlock(rkt->rkt_rk);
         TAILQ_REMOVE(&rkt->rkt_rk->rk_topics, rkt, rkt_link);
         rkt->rkt_rk->rk_topic_cnt--;
+        rd_kafka_topic_id_index_del(rkt->rkt_rk, rkt);
         rd_kafka_wrunlock(rkt->rkt_rk);
 
         TAILQ_FOREACH_SAFE(partmsgid, &rkt->rkt_saved_partmsgids, link,
@@ -191,17 +301,25 @@ rd_kafka_topic_t *rd_kafka_topic_find0_fl(const char *func,
 
 /**
  * Same semantics as ..find() but takes a Uuid instead.
+ *
+ * @locks_required rd_kafka_*lock()
  */
 rd_kafka_topic_t *rd_kafka_topic_find_by_topic_id(rd_kafka_t *rk,
                                                   rd_kafka_Uuid_t topic_id) {
         rd_kafka_topic_t *rkt;
 
-        TAILQ_FOREACH(rkt, &rk->rk_topics, rkt_link) {
-                if (!rd_kafka_Uuid_cmp(rkt->rkt_topic_id, topic_id)) {
-                        rd_kafka_topic_keep(rkt);
-                        break;
+        if (rk->rk_topic_cnt <= RD_KAFKA_TOPIC_FIND_BY_ID_SCAN_MAX ||
+            RD_KAFKA_UUID_IS_ZERO(topic_id)) {
+                /* Topics without an id are not in rk_topics_by_id. */
+                TAILQ_FOREACH(rkt, &rk->rk_topics, rkt_link) {
+                        if (!rd_kafka_Uuid_cmp(rkt->rkt_topic_id, topic_id))
+                                break;
                 }
+        } else {
+                rkt = rd_map_get(&rk->rk_topics_by_id, &topic_id);
         }
+        if (rkt)
+                rd_kafka_topic_keep(rkt);
 
         return rkt;
 }
@@ -655,6 +773,7 @@ rd_kafka_topic_t *rd_kafka_topic_new_with_id(rd_kafka_t *rk,
         TAILQ_INSERT_TAIL(&rk->rk_topics, rkt, rkt_link);
         rk->rk_topic_cnt++;
 
+        rd_kafka_topic_id_index_add(rk, rkt);
         rkmce = rd_kafka_metadata_cache_find_by_id(rk, topic_id, 1 /*valid*/);
         if (rkmce && !rkmce->rkmce_mtopic.err) {
                 rd_kafka_topic_metadata_update(
@@ -1535,7 +1654,7 @@ rd_bool_t rd_kafka_topic_set_error(rd_kafka_topic_t *rkt,
  *          topic is unknown.
 
  *
- * @locks_required rd_kafka_*lock() MUST be held.
+ * @locks_required rd_kafka_wrlock() MUST be held.
  */
 static int
 rd_kafka_topic_metadata_update(rd_kafka_topic_t *rkt,
@@ -1621,7 +1740,7 @@ rd_kafka_topic_metadata_update(rd_kafka_topic_t *rkt,
                             rkt->rkt_topic->str,
                             rd_kafka_Uuid_base64str(&rkt->rkt_topic_id),
                             rd_kafka_Uuid_base64str(&mdit->topic_id));
-                        rkt->rkt_topic_id = mdit->topic_id;
+                        rd_kafka_topic_set_topic_id(rkt, mdit->topic_id);
                 }
                 /* If the metadata times out for a topic (because all brokers
                  * are down) the state will transition to S_UNKNOWN.
@@ -2348,6 +2467,248 @@ void rd_kafka_local_topic_ids_to_list(rd_kafka_t *rk, rd_list_t *topic_ids) {
         }
         rd_kafka_rdunlock(rk);
 }
+
+
+/**
+ * @name Unit tests of rd_kafka_topic_find_by_topic_id()
+ * @{
+ */
+
+/**
+ * @returns the first topic of rk_topics with \p topic_id, which is what
+ *          rd_kafka_topic_find_by_topic_id() returns.
+ */
+static rd_kafka_topic_t *ut_topic_scan_by_id(rd_kafka_t *rk,
+                                             rd_kafka_Uuid_t topic_id) {
+        rd_kafka_topic_t *rkt;
+
+        TAILQ_FOREACH(rkt, &rk->rk_topics, rkt_link) {
+                if (!rd_kafka_Uuid_cmp(rkt->rkt_topic_id, topic_id))
+                        break;
+        }
+        return rkt;
+}
+
+/**
+ * @brief Change the topic id of \p rkt as a Metadata response does.
+ */
+static void ut_topic_metadata_id(rd_kafka_topic_t *rkt,
+                                 rd_kafka_Uuid_t topic_id) {
+        struct rd_kafka_metadata_topic mdt      = RD_ZERO_INIT;
+        rd_kafka_metadata_topic_internal_t mdit = RD_ZERO_INIT;
+
+        mdt.topic     = (char *)rkt->rkt_topic->str;
+        mdit.topic_id = topic_id;
+
+        rd_kafka_wrlock(rkt->rkt_rk);
+        rd_kafka_topic_metadata_update(rkt, &mdt, &mdit, rd_clock());
+        rd_kafka_wrunlock(rkt->rkt_rk);
+}
+
+/**
+ * @returns how many of the \p id_cnt ids \p ids
+ *          rd_kafka_topic_find_by_topic_id() finds another topic for than
+ *          ut_topic_scan_by_id().
+ */
+static int ut_topic_find_by_id_diffs(rd_kafka_t *rk,
+                                     const rd_kafka_Uuid_t *ids,
+                                     size_t id_cnt) {
+        int diffs = 0;
+        size_t i;
+
+        for (i = 0; i < id_cnt; i++) {
+                rd_kafka_topic_t *found;
+
+                rd_kafka_rdlock(rk);
+                found = rd_kafka_topic_find_by_topic_id(rk, ids[i]);
+                if (found != ut_topic_scan_by_id(rk, ids[i]))
+                        diffs++;
+                rd_kafka_rdunlock(rk);
+                if (found)
+                        rd_kafka_topic_destroy0(found);
+        }
+
+        return diffs;
+}
+
+static rd_kafka_Uuid_t ut_topic_id(int64_t i) {
+        rd_kafka_Uuid_t topic_id        = RD_KAFKA_UUID_ZERO;
+        topic_id.most_significant_bits  = 0x5eed;
+        topic_id.least_significant_bits = i;
+        return topic_id;
+}
+
+/**
+ * @brief rd_kafka_topic_find_by_topic_id() returns the first topic of
+ *        rk_topics with an id, also when later topics have it too, as
+ *        topics join and leave rk_topics and change their id, and for the
+ *        zero id of topics without metadata yet. Enough topics stay in
+ *        rk_topics for the lookups to go through rk_topics_by_id.
+ */
+static int ut_topic_find_by_id(void) {
+#define UT_FILLER_MAX 40
+        const rd_kafka_Uuid_t zero = RD_KAFKA_UUID_ZERO;
+        const rd_kafka_Uuid_t X = ut_topic_id(1), Y = ut_topic_id(2),
+                              unknown = ut_topic_id(3);
+        const rd_kafka_Uuid_t few[]   = {zero, X, Y, ut_topic_id(4)};
+        rd_kafka_Uuid_t ids[RD_ARRAYSIZE(few) + 2 + UT_FILLER_MAX];
+        rd_kafka_Uuid_t gone = unknown;
+        rd_kafka_topic_t *fillers[UT_FILLER_MAX];
+        int filler_cnt = 0, filler_next = 0;
+        rd_kafka_topic_t *a, *b, *x, *found;
+        uint32_t seed = 1;
+        char errstr[256];
+        rd_kafka_t *rk;
+        size_t id_cnt;
+        int i, k, diffs;
+
+        rk = rd_kafka_new(RD_KAFKA_CONSUMER, NULL, errstr, sizeof(errstr));
+        RD_UT_ASSERT(rk, "%s", errstr);
+
+#define UT_FILLER_ADD()                                                        \
+        do {                                                                   \
+                char _name[32];                                                \
+                rd_snprintf(_name, sizeof(_name), "filler%d", filler_next);    \
+                fillers[filler_cnt++] = rd_kafka_topic_new_with_id(            \
+                    rk, _name, ut_topic_id(100 + filler_next), 1 /*lock*/);    \
+                filler_next++;                                                 \
+        } while (0)
+#define UT_FIND(ID, EXPECTED)                                                  \
+        do {                                                                   \
+                RD_UT_ASSERT(rk->rk_topic_cnt >                                \
+                                 RD_KAFKA_TOPIC_FIND_BY_ID_SCAN_MAX,           \
+                             "%d topics: rk_topics_by_id is not used",         \
+                             rk->rk_topic_cnt);                                \
+                rd_kafka_rdlock(rk);                                           \
+                found = rd_kafka_topic_find_by_topic_id(rk, ID);               \
+                rd_kafka_rdunlock(rk);                                         \
+                if (found)                                                     \
+                        rd_kafka_topic_destroy0(found);                        \
+                RD_UT_ASSERT(found == (EXPECTED), "%s: found %p, not %p", #ID, \
+                             (void *)found, (void *)(EXPECTED));               \
+        } while (0)
+
+        while (filler_cnt < 20)
+                UT_FILLER_ADD();
+
+        /* "t" and "u" have no id until their metadata. "t" again has one
+         * from the start, as when a share consumer finds "t" recreated. */
+        a = rd_kafka_topic_new0(rk, "t", NULL, NULL, 1 /*lock*/);
+        b = rd_kafka_topic_new0(rk, "u", NULL, NULL, 1 /*lock*/);
+        x = rd_kafka_topic_new_with_id(rk, "t", X, 1 /*lock*/);
+
+        UT_FIND(X, x);
+        UT_FIND(zero, a);
+        UT_FIND(unknown, NULL);
+        UT_FIND(ut_topic_id(105), fillers[5]);
+
+        /* The first "t", before x in rk_topics, gets x's id. */
+        ut_topic_metadata_id(a, X);
+        UT_FIND(X, a);
+        UT_FIND(zero, b);
+        found = rd_kafka_topic_new_with_id(rk, "t", X, 1 /*lock*/);
+        rd_kafka_topic_destroy0(found);
+        RD_UT_ASSERT(found == a, "new_with_id: %p, not %p", (void *)found,
+                     (void *)a);
+
+        /* b, between a and x, too. */
+        ut_topic_metadata_id(b, X);
+        UT_FIND(X, a);
+        UT_FIND(zero, NULL);
+
+        /* The first one of the three changes its id. */
+        ut_topic_metadata_id(a, Y);
+        UT_FIND(X, b);
+        UT_FIND(Y, a);
+
+        /* The last one leaves rk_topics. */
+        rd_kafka_topic_destroy0(x);
+        UT_FIND(X, b);
+
+        /* A Metadata response without topic ids. */
+        ut_topic_metadata_id(b, zero);
+        UT_FIND(X, NULL);
+        UT_FIND(zero, b);
+
+        /* The first filler and a middle one leave rk_topics. */
+        rd_kafka_topic_destroy0(fillers[0]);
+        rd_kafka_topic_destroy0(fillers[10]);
+        UT_FIND(ut_topic_id(100), NULL);
+        UT_FIND(ut_topic_id(110), NULL);
+        UT_FIND(ut_topic_id(111), fillers[11]);
+        fillers[10] = fillers[--filler_cnt];
+        fillers[0]  = fillers[--filler_cnt];
+
+        /* Random id changes among few ids, so that topics share them,
+         * and topics joining and leaving rk_topics. */
+        for (i = 0; i < 2000; i++) {
+                rd_kafka_topic_t *rkt;
+                uint32_t r;
+
+                seed = seed * 1103515245u + 12345u;
+                r    = seed >> 8;
+                k    = (int)(r % (uint32_t)(filler_cnt + 2));
+                rkt  = k < filler_cnt ? fillers[k] : k == filler_cnt ? a : b;
+
+                switch ((r >> 12) % 8) {
+                case 0:
+                        if (k < filler_cnt &&
+                            filler_cnt > RD_KAFKA_TOPIC_FIND_BY_ID_SCAN_MAX) {
+                                gone = rkt->rkt_topic_id;
+                                rd_kafka_topic_destroy0(rkt);
+                                fillers[k] = fillers[--filler_cnt];
+                        }
+                        break;
+                case 1:
+                        if (filler_cnt < UT_FILLER_MAX)
+                                UT_FILLER_ADD();
+                        break;
+                default:
+                        ut_topic_metadata_id(
+                            rkt, few[(r >> 16) % RD_ARRAYSIZE(few)]);
+                        break;
+                }
+
+                id_cnt = 0;
+                for (k = 0; k < (int)RD_ARRAYSIZE(few); k++)
+                        ids[id_cnt++] = few[k];
+                for (k = 0; k < filler_cnt; k++)
+                        ids[id_cnt++] = fillers[k]->rkt_topic_id;
+                ids[id_cnt++] = gone;
+                ids[id_cnt++] = unknown;
+
+                RD_UT_ASSERT(
+                    rk->rk_topic_cnt > RD_KAFKA_TOPIC_FIND_BY_ID_SCAN_MAX,
+                    "%d topics: rk_topics_by_id is not used", rk->rk_topic_cnt);
+                diffs = ut_topic_find_by_id_diffs(rk, ids, id_cnt);
+                RD_UT_ASSERT(!diffs,
+                             "step %d: %d of %" PRIusz
+                             " lookups differ from a scan of rk_topics",
+                             i, diffs, id_cnt);
+        }
+
+#undef UT_FILLER_ADD
+#undef UT_FIND
+#undef UT_FILLER_MAX
+
+        rd_kafka_topic_destroy0(a);
+        rd_kafka_topic_destroy0(b);
+        for (i = 0; i < filler_cnt; i++)
+                rd_kafka_topic_destroy0(fillers[i]);
+        rd_kafka_destroy(rk);
+
+        RD_UT_PASS();
+}
+
+int unittest_topic_id(void) {
+        int fails = 0;
+
+        fails += ut_topic_find_by_id();
+
+        return fails;
+}
+
+/**@}*/
 
 
 /**

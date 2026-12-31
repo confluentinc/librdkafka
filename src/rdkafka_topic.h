@@ -131,9 +131,15 @@ rd_kafka_topic_name_str_safe(const char *topic) {
  * the refcount.
  *
  * Locality: any thread
+ *
+ * @locks_required rd_kafka_*lock()
  */
 rd_kafka_topic_t *rd_kafka_topic_find_by_topic_id(rd_kafka_t *rk,
                                                   rd_kafka_Uuid_t topic_id);
+
+void rd_kafka_topic_set_topic_id(rd_kafka_topic_t *rkt,
+                                 rd_kafka_Uuid_t topic_id);
+unsigned int rd_kafka_topic_id_hash(const void *_a);
 
 /*
  * @struct Internal representation of a topic.
@@ -149,7 +155,11 @@ struct rd_kafka_topic_s {
 
         rwlock_t rkt_lock;
         rd_kafkap_str_t *rkt_topic;
-        rd_kafka_Uuid_t rkt_topic_id;
+        rd_kafka_Uuid_t rkt_topic_id; /**< Set with
+                                       *   rd_kafka_topic_set_topic_id() */
+        /** Next topic of rk_topics with the same rkt_topic_id, see
+         *  rk_topics_by_id (rk_lock). */
+        struct rd_kafka_topic_s *rkt_same_id_next;
 
         rd_kafka_toppar_t *rkt_ua; /**< Unassigned partition (-1) */
         rd_kafka_toppar_t **rkt_p; /**< Partition array */

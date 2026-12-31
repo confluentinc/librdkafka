@@ -45,7 +45,7 @@
 
 /**
  * rd_sockaddr_inx_t is a union for either ipv4 or ipv6 sockaddrs.
- * It provides conveniant abstraction of AF_INET* agnostic operations.
+ * It provides a convenient abstraction of AF_INET* agnostic operations.
  */
 typedef union {
         struct sockaddr_in in;

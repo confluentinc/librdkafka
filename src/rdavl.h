@@ -109,7 +109,7 @@ typedef struct rd_avl_s {
 
 /**
  * Search (by value using compare function) for and return matching elm.
- * Same as RD_AVL_FIND_NL() but assumes 'ravl' ís already locked
+ * Same as RD_AVL_FIND_NL() but assumes 'ravl' is already locked
  * by 'rd_avl_*lock()'.
  *
  * NOTE: rd_avl_wrlock() must be held.
@@ -191,7 +191,7 @@ static RD_INLINE RD_UNUSED void rd_avl_wrunlock(rd_avl_t *ravl) {
 
 
 /**
- * Private API, dont use directly.
+ * Private API, don't use directly.
  */
 
 rd_avl_node_t *rd_avl_insert_node(rd_avl_t *ravl,

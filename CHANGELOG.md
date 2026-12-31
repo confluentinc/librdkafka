@@ -65,6 +65,11 @@ and vcpkg-based packages (#5712).
   examples and the C++ tests. The C tests are still built. With mklove, use
   `./configure --disable-cxx` (#4364).
 
+## Enhancements
+
+* Avoid two allocations when a consumer message header block is the
+  single zero byte that encodes no headers (@mbkroese).
+
 ## Fixes
 
 ### General fixes

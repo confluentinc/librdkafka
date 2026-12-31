@@ -1238,11 +1238,24 @@ rd_kafka_buf_write_arraycnt(rd_kafka_buf_t *rkbuf, size_t cnt) {
 }
 
 
+#define RD_KAFKA_BUF_FLEX_ARRAYCNT_RESERVE_SIZE 5
+
 /**
- * @brief Write array count field to buffer (i32) for later update with
+ * @brief Reserve an array count field for later update with
  *        rd_kafka_buf_finalize_arraycnt().
+ *
+ * Flexible-version counts can require five bytes when the count is large, so
+ * reserve the maximum compact-array width up front.
  */
-#define rd_kafka_buf_write_arraycnt_pos(rkbuf) rd_kafka_buf_write_i32(rkbuf, 0)
+static RD_INLINE size_t
+rd_kafka_buf_write_arraycnt_pos(rd_kafka_buf_t *rkbuf) {
+        size_t of = rd_kafka_buf_write_i32(rkbuf, 0);
+
+        if (rkbuf->rkbuf_flags & RD_KAFKA_OP_F_FLEXVER)
+                rd_kafka_buf_write_i8(rkbuf, 0);
+
+        return of;
+}
 
 
 /**
@@ -1259,7 +1272,8 @@ rd_kafka_buf_write_arraycnt(rd_kafka_buf_t *rkbuf, size_t cnt) {
  */
 static RD_INLINE void
 rd_kafka_buf_finalize_arraycnt(rd_kafka_buf_t *rkbuf, size_t of, size_t cnt) {
-        char buf[sizeof(int32_t)];
+        char buf[RD_KAFKA_BUF_FLEX_ARRAYCNT_RESERVE_SIZE];
+        size_t reserve_size;
         size_t sz, r;
 
         rd_assert(cnt < (size_t)INT_MAX);
@@ -1269,21 +1283,23 @@ rd_kafka_buf_finalize_arraycnt(rd_kafka_buf_t *rkbuf, size_t of, size_t cnt) {
                 return;
         }
 
+        reserve_size = RD_KAFKA_BUF_FLEX_ARRAYCNT_RESERVE_SIZE;
+
         /* CompactArray has a base of 1, 0 is for Null arrays */
         cnt += 1;
 
         sz = rd_uvarint_enc_u64(buf, sizeof(buf), (uint64_t)cnt);
-        rd_assert(!RD_UVARINT_OVERFLOW(sz));
+        rd_assert(sz > 0 && sz <= reserve_size);
         if (cnt < 127)
                 rd_assert(sz == 1);
         rd_buf_write_update(&rkbuf->rkbuf_buf, of, buf, sz);
 
-        if (sz < sizeof(int32_t)) {
-                /* Varint occupies less space than the allotted 4 bytes, erase
+        if (sz < reserve_size) {
+                /* Varint occupies less space than the reserved bytes, erase
                  * the remaining bytes. */
                 r = rd_buf_erase(&rkbuf->rkbuf_buf, of + sz,
-                                 sizeof(int32_t) - sz);
-                rd_assert(r == sizeof(int32_t) - sz);
+                                 reserve_size - sz);
+                rd_assert(r == reserve_size - sz);
         }
 }
 

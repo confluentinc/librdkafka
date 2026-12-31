@@ -2,10 +2,23 @@
 
 set -e
 
+# Build a static OpenSSL, of the version pinned for all platforms in
+# mklove/modules/configure.libssl, instead of using the OpenSSL from MSYS2
+# which is a rolling release.
+# This does nothing if it was already built, e.g., restored from the CI cache
+# by win32/setup-mingw-openssl.ps1.
+build_openssl="$PWD/packaging/mingw-w64/build-openssl.sh"
+openssl_dir="$PWD/mingw-openssl"
+bash "$build_openssl" "$openssl_dir"
+
+# OPENSSL_ROOT_DIR makes CMake look for OpenSSL only there, so that the
+# OpenSSL headers and libraries from MSYS2 are not picked up.
 cmake \
     -G "MinGW Makefiles" \
     -D CMAKE_INSTALL_PREFIX="$PWD/dest/" \
     -D RDKAFKA_BUILD_STATIC=ON \
+    -D OPENSSL_ROOT_DIR="$(cygpath -m "$openssl_dir")" \
+    -D OPENSSL_USE_STATIC_LIBS=ON \
     .
 
 $mingw64 mingw32-make
@@ -15,9 +28,9 @@ $mingw64 mingw32-make install
 mkdir mergescratch
 pushd mergescratch
 cp /C/msys64/mingw64/lib/libzstd.a ./
-cp /C/msys64/mingw64/lib/libcrypto.a ./
+cp "$openssl_dir/lib/libcrypto.a" ./
 cp /C/msys64/mingw64/lib/liblz4.a ./
-cp /C/msys64/mingw64/lib/libssl.a ./
+cp "$openssl_dir/lib/libssl.a" ./
 cp /C/msys64/mingw64/lib/libz.a ./
 cp ../src/librdkafka.a ./
 
@@ -45,6 +58,11 @@ EOF
 
 strip -g ./librdkafka-static.a
 strip -g ./librdkafkacpp-static.a
+
+# Fail the build if the bundled OpenSSL is not the pinned version,
+# e.g., if one from MSYS2 was bundled by mistake.
+bash "$build_openssl" --check ./librdkafka-static.a ./librdkafkacpp-static.a
+
 cp ./librdkafka-static.a ../dest/lib/
 cp ./librdkafkacpp-static.a ../dest/lib/librdkafka++-static.a
 popd

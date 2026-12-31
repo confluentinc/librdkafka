@@ -37,7 +37,7 @@ if (!(Test-Path -Path "c:\msys64\usr\bin\bash.exe")) {
     # Update pacman"
     c:\msys64\usr\bin\bash -lc "pacman -Sy --noconfirm pacman"
     # Install needed packages"
-    c:\msys64\usr\bin\bash -lc "pacman --sync --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-make mingw-w64-x86_64-cmake mingw-w64-x86_64-openssl mingw-w64-x86_64-lz4 mingw-w64-x86_64-zstd"
+    c:\msys64\usr\bin\bash -lc "pacman --sync --noconfirm --needed perl make mingw-w64-x86_64-gcc mingw-w64-x86_64-make mingw-w64-x86_64-cmake mingw-w64-x86_64-openssl mingw-w64-x86_64-lz4 mingw-w64-x86_64-zstd"
 
     try {
         powershell -command "cd $librdkafkaPath; cache store $cacheKey c:\msys64"

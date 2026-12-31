@@ -99,6 +99,12 @@ and vcpkg-based packages (#5712).
   `fenv.h` is now detected at configure time (`HAVE_FENV`) and only used by the histogram unit test when available.
   Happening since 2.16.0.
 
+* Issues: #5594.
+  Fix a heap buffer overflow in the builtin regex engine, used when libc regex
+  isn't available or with `--disable-regex-ext`: a `{m,n}` repeat count large
+  enough to overflow an `int` wrapped around to a small value instead of being
+  rejected (@MinhazCodes-R).
+
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned

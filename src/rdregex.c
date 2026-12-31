@@ -30,6 +30,7 @@
 #include "rd.h"
 #include "rdstring.h"
 #include "rdregex.h"
+#include "rdunittest.h"
 
 #if HAVE_REGEX
 #include <regex.h>
@@ -153,4 +154,37 @@ int rd_regex_match(const char *pattern,
 
         return r;
 #endif
+}
+
+
+/**
+ * @brief Repeat counts that overflow an int must fail to compile,
+ *        not wrap around to a small count.
+ */
+static int unittest_regex_repeat_count(void) {
+        static const char *patterns[] = {"a{4294967297}", "a{1,4294967297}",
+                                         "a{3333333333333333333333,65}"};
+        char errstr[128];
+        rd_regex_t *re;
+        size_t i;
+
+        RD_UT_BEGIN();
+
+        for (i = 0; i < RD_ARRAYSIZE(patterns); i++) {
+                re = rd_regex_comp(patterns[i], errstr, sizeof(errstr));
+                RD_UT_ASSERT(!re, "Expected %s to fail to compile",
+                             patterns[i]);
+        }
+
+        re = rd_regex_comp("^a{2,254}$", errstr, sizeof(errstr));
+        RD_UT_ASSERT(re, "Expected valid repeat count to compile: %s", errstr);
+        RD_UT_ASSERT(rd_regex_exec(re, "aaa"), "Expected match");
+        rd_regex_destroy(re);
+
+        RD_UT_PASS();
+}
+
+
+int unittest_regex(void) {
+        return unittest_regex_repeat_count();
 }

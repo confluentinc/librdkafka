@@ -21,6 +21,7 @@ function manual_checks {
 
     mkl_meta_set "libzstd" "brew" "zstd"
     mkl_meta_set "libzstd" "apk" "zstd-dev zstd-static"
+    mkl_meta_set "libzstd" "suse" "libzstd-devel"
     mkl_meta_set "libzstd" "static" "libzstd.a"
     mkl_lib_check "libzstd" "WITH_ZSTD" $action CC "-lzstd" \
                   "

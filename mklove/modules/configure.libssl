@@ -42,6 +42,7 @@ function manual_checks {
     mkl_meta_set "libcrypto" "rpm" "openssl-devel"
     mkl_meta_set "libcrypto" "brew" "openssl"
     mkl_meta_set "libcrypto" "apk" "openssl-dev"
+    mkl_meta_set "libcrypto" "suse" "libopenssl-devel"
     mkl_meta_set "libcrypto" "static" "libcrypto.a"
 
     if ! mkl_lib_check "libcrypto" "" $action CC "-lcrypto" "

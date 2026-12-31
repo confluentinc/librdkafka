@@ -49,6 +49,15 @@ and vcpkg-based packages (#5712).
    `z.dll`, following its new name in zlib 1.4.
 
 
+## Upgrade considerations
+
+* `rd_kafka_send_offsets_to_transaction()` now returns an abortable
+  `RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE` if the group coordinator only
+  supports TxnOffsetCommit v0–v2 and the caller supplies group membership.
+  Previously, the coordinator could accept offsets from a stale member
+  because the request omitted the membership fields. Commits with just a
+  group ID still work (@XiiTang).
+
 ## Enhancements
 
 * Support client-side throttling

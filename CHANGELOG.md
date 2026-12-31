@@ -64,6 +64,13 @@ and vcpkg-based packages (#5712).
   `-DWITH_CXX=OFF`, which skips the C++ library (`rdkafka++`), the C++
   examples and the C++ tests. The C tests are still built. With mklove, use
   `./configure --disable-cxx` (#4364).
+* Allow building without C11 threads by configuring CMake with
+  `-DENABLE_C11THREADS=OFF`, as `./configure --disable-c11threads` already
+  allows. librdkafka then uses its bundled tinycthread, which is built on
+  pthreads. This is needed to run an application under ThreadSanitizer where
+  the C library provides C11 threads, such as glibc 2.28 and later:
+  ThreadSanitizer does not see the threads that `thrd_create` starts, and
+  crashes in them (#5418).
 
 ## Fixes
 

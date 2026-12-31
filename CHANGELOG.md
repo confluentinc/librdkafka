@@ -60,6 +60,10 @@ and vcpkg-based packages (#5712).
   so they don't time out behind the connection that the broker has muted.
   Before, the client kept sending requests to that connection and they could
   time out behind it (#5675, #5681, #5696).
+* The mock cluster looks topics up by name and by topic id in hash tables
+  instead of comparing every topic it has: with 20000 topics, a Metadata
+  request that names them all took it 1.5 s of CPU time and now takes 49 ms,
+  and creating them took 2.7 s and now takes 0.7 s (#5769).
 * Allow building with a C-only toolchain by configuring CMake with
   `-DWITH_CXX=OFF`, which skips the C++ library (`rdkafka++`), the C++
   examples and the C++ tests. The C tests are still built. With mklove, use

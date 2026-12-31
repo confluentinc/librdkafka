@@ -583,6 +583,8 @@ typedef struct rd_kafka_mock_partition_s {
 typedef struct rd_kafka_mock_topic_s {
         TAILQ_ENTRY(rd_kafka_mock_topic_s) link;
         char *name;
+        rd_kafkap_str_t name_key; /**< name, as key of
+                                   *   cluster->topics_by_name */
         rd_kafka_Uuid_t id;
 
         rd_kafka_mock_partition_t *partitions;
@@ -643,6 +645,11 @@ struct rd_kafka_mock_cluster_s {
 
         TAILQ_HEAD(, rd_kafka_mock_topic_s) topics;
         int topic_cnt;
+        /** topics by name (const rd_kafkap_str_t *, see name_key) and by
+         *  id (const rd_kafka_Uuid_t *). Read with rd_map_get() only,
+         *  which writes nothing. */
+        rd_map_t topics_by_name;
+        rd_map_t topics_by_id;
 
         TAILQ_HEAD(, rd_kafka_mock_cgrp_classic_s) cgrps_classic;
 

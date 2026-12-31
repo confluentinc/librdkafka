@@ -3411,6 +3411,16 @@ void rd_kafka_ApiVersionRequest(rd_kafka_broker_t *rkb,
 }
 
 
+/* The handshake determines how the broker will interpret the next token.
+ * Use the same feature as rd_kafka_sasl_send() for the whole exchange. */
+static int16_t rd_kafka_sasl_handshake_version(rd_kafka_broker_t *rkb) {
+        int16_t version =
+            (rkb->rkb_features & RD_KAFKA_FEATURE_SASL_AUTH_REQ) ? 1 : 0;
+
+        return rd_kafka_broker_ApiVersion_supported(
+            rkb, RD_KAFKAP_SaslHandshake, version, version, NULL);
+}
+
 /**
  * Send SaslHandshakeRequest (KIP-43)
  */
@@ -3420,9 +3430,17 @@ void rd_kafka_SaslHandshakeRequest(rd_kafka_broker_t *rkb,
                                    rd_kafka_resp_cb_t *resp_cb,
                                    void *opaque) {
         rd_kafka_buf_t *rkbuf;
-        int mechlen = (int)strlen(mechanism);
-        int16_t ApiVersion;
-        int features;
+        int mechlen        = (int)strlen(mechanism);
+        int16_t ApiVersion = rd_kafka_sasl_handshake_version(rkb);
+
+        if (ApiVersion == -1) {
+                rd_kafka_broker_fail(rkb, LOG_ERR,
+                                     RD_KAFKA_RESP_ERR__UNSUPPORTED_FEATURE,
+                                     "No compatible SaslHandshake version: "
+                                     "v0 unavailable and no supported "
+                                     "SaslHandshake v1/SaslAuthenticate pair");
+                return;
+        }
 
         rkbuf = rd_kafka_buf_new_request(rkb, RD_KAFKAP_SaslHandshake, 1,
                                          RD_KAFKAP_STR_SIZE0(mechlen));
@@ -3444,11 +3462,6 @@ void rd_kafka_SaslHandshakeRequest(rd_kafka_broker_t *rkb,
         if (!rkb->rkb_rk->rk_conf.api_version_request &&
             rkb->rkb_rk->rk_conf.socket_timeout_ms > 10 * 1000)
                 rd_kafka_buf_set_abs_timeout(rkbuf, 10 * 1000 /*10s*/, 0);
-
-        /* ApiVersion 1 / RD_KAFKA_FEATURE_SASL_REQ enables
-         * the SaslAuthenticateRequest */
-        ApiVersion = rd_kafka_broker_ApiVersion_supported(
-            rkb, RD_KAFKAP_SaslHandshake, 0, 1, &features);
 
         rd_kafka_buf_ApiVersion_set(rkbuf, ApiVersion, 0);
 
@@ -3572,7 +3585,8 @@ void rd_kafka_SaslAuthenticateRequest(rd_kafka_broker_t *rkb,
         rkbuf->rkbuf_max_retries = RD_KAFKA_REQUEST_NO_RETRIES;
 
         ApiVersion = rd_kafka_broker_ApiVersion_supported(
-            rkb, RD_KAFKAP_SaslAuthenticate, 0, 1, &features);
+            rkb, RD_KAFKAP_SaslAuthenticate, 0,
+            RD_KAFKA_SASL_AUTHENTICATE_MAXVER, &features);
         rd_kafka_buf_ApiVersion_set(rkbuf, ApiVersion, 0);
 
         if (replyq.q)
@@ -7491,12 +7505,57 @@ static int unittest_handle_Produce_record_errors(void) {
         RD_UT_PASS();
 }
 
+static int unittest_sasl_handshake_version(void) {
+        static const struct {
+                int16_t handshake_min, handshake_max;
+                int16_t authenticate_min; /* -1 if absent */
+                int16_t expected;
+        } cases[] = {
+            {0, 1, -1, 0},  /* Legacy tokens only */
+            {0, 1, 0, 1},   /* Both formats */
+            {1, 1, -1, -1}, /* No compatible format */
+            {1, 1, 1, 1},   {0, 0, 0, 0},
+            {0, 1, 2, 0}, /* SaslAuthenticate v2 only */
+            {1, 1, 2, -1},
+        };
+        rd_kafka_t rk         = RD_ZERO_INIT;
+        rd_kafka_broker_t rkb = RD_ZERO_INIT;
+        size_t i;
+
+        rkb.rkb_rk = &rk;
+        mtx_init(&rkb.rkb_lock, mtx_plain);
+        for (i = 0; i < RD_ARRAYSIZE(cases); i++) {
+                struct rd_kafka_ApiVersion apis[] = {
+                    {RD_KAFKAP_SaslHandshake, cases[i].handshake_min,
+                     cases[i].handshake_max},
+                    {RD_KAFKAP_SaslAuthenticate, cases[i].authenticate_min, 2},
+                };
+                int16_t version;
+                rkb.rkb_ApiVersions     = apis;
+                rkb.rkb_ApiVersions_cnt = cases[i].authenticate_min < 0 ? 1 : 2;
+                rkb.rkb_features        = rd_kafka_features_check(
+                    &rkb, apis, rkb.rkb_ApiVersions_cnt);
+                RD_UT_ASSERT(
+                    !!(rkb.rkb_features & RD_KAFKA_FEATURE_SASL_AUTH_REQ) ==
+                        (cases[i].expected == 1),
+                    "case %d: wrong SASL token framing", (int)i);
+                version = rd_kafka_sasl_handshake_version(&rkb);
+                RD_UT_ASSERT(
+                    version == cases[i].expected,
+                    "case %d: got SaslHandshake version %d, expected %d",
+                    (int)i, version, cases[i].expected);
+        }
+        mtx_destroy(&rkb.rkb_lock);
+        RD_UT_PASS();
+}
+
 /**
  * @brief Request/response unit tests
  */
 int unittest_request(void) {
         int fails = 0;
 
+        fails += unittest_sasl_handshake_version();
         fails += unittest_idempotent_producer();
         fails += unittest_handle_Produce_record_errors();
         fails += unittest_handle_GetTelemetrySubscriptions();

@@ -69,6 +69,8 @@ and vcpkg-based packages (#5712).
 
 ### General fixes
 
+* Match the SaslHandshake version to the supported SASL token framing (@XiiTang).
+
 * Fix the bundled zlib being built without optimisation, which slowed down
   gzip compression in self-contained builds. Happening since 1.4.0 (#5673).
 

@@ -72,6 +72,9 @@
 /* >= 2.1.0-IV2: ZSTD compression */
 #define RD_KAFKA_FEATURE_ZSTD 0x800
 
+/* Highest SaslAuthenticate version the request codec supports. */
+#define RD_KAFKA_SASL_AUTHENTICATE_MAXVER 1
+
 /* >= 1.0.0: SaslAuthenticateRequest */
 #define RD_KAFKA_FEATURE_SASL_AUTH_REQ 0x1000
 

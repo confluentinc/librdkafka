@@ -51,6 +51,11 @@ and vcpkg-based packages (#5712).
 
 ## Enhancements
 
+* Look topics up by name in a hash table instead of comparing the name of
+  every topic the client knows. With 10000 topics,
+  `rd_kafka_producev()` with `RD_KAFKA_V_TOPIC()` took 37 µs per call and
+  now takes 1 µs, and Metadata and pre-v13 Fetch responses no longer take
+  time quadratic in the number of topics (#3099, #5766).
 * Support client-side throttling
   ([KIP-219](https://cwiki.apache.org/confluence/display/KAFKA/KIP-219+-+Improve+quota+communication))
   for Produce and Fetch requests only. When a broker throttles a client because

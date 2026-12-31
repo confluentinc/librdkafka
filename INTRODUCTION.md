@@ -1161,6 +1161,15 @@ by setting `enable.ssl.certificate.verification=false`, but this is not
 recommended since it allows for rogue brokers and man-in-the-middle attacks,
 and should only be used for testing and troubleshooting purposes.
 
+OpenSSL 3.2 and later, including the version bundled with librdkafka since
+v2.14.2, use [security level 2](https://docs.openssl.org/3.5/man3/SSL_CTX_set_security_level/)
+by default. At this level broker certificates with an RSA or DSA key shorter
+than 2048 bits, or an EC key shorter than 224 bits, are rejected with an error
+such as `EE certificate key too weak`. The recommended fix is to issue a new
+broker certificate with a longer key. To accept shorter keys in the meantime,
+set `ssl.cipher.suites=DEFAULT:@SECLEVEL=1`, which lowers the security of the
+connection.
+
 CA location probe paths (see [rdkafka_ssl.c](https://github.com/confluentinc/librdkafka/blob/master/src/rdkafka_ssl.c) for full list)
 used when OpenSSL is statically linked:
 

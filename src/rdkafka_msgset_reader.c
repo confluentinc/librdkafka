@@ -617,6 +617,7 @@ rd_kafka_msgset_reader_msg_v0_1(rd_kafka_msgset_reader_t *msetr) {
                 ? LOG_DEBUG
                 : 0;
         size_t message_end;
+        rd_bool_t is_whole_msg = rd_false;
 
         rd_kafka_buf_read_i64(rkbuf, &hdr.Offset);
         rd_kafka_buf_read_i32(rkbuf, &hdr.MessageSize);
@@ -653,6 +654,7 @@ rd_kafka_msgset_reader_msg_v0_1(rd_kafka_msgset_reader_t *msetr) {
 
         /* Early check for partial messages */
         rd_kafka_buf_check_len(rkbuf, hdr.MessageSize - hdrsize);
+        is_whole_msg = rd_true;
 
         if (rkb->rkb_rk->rk_conf.check_crcs) {
                 /* Verify CRC32 if desired. */
@@ -762,6 +764,26 @@ rd_kafka_msgset_reader_msg_v0_1(rd_kafka_msgset_reader_t *msetr) {
 err_parse:
         /* Count all parse errors as partial message errors. */
         rd_atomic64_add(&msetr->msetr_rkb->rkb_c.rx_partial, 1);
+
+        /* A parse error in a message that arrived whole is not a partial
+         * response: fetching it again would give the same result. */
+        if (is_whole_msg &&
+            !RD_KAFKA_IS_SHARE_CONSUMER(msetr->msetr_rkb->rkb_rk)) {
+                /* The inner offsets of a compressed v1 MessageSet are
+                 * relative, report the wrapper's offset instead. */
+                int64_t Offset = msetr->msetr_relative_offsets
+                                     ? msetr->msetr_outer.offset
+                                     : hdr.Offset;
+
+                rd_kafka_consumer_err(
+                    &msetr->msetr_rkq, msetr->msetr_broker_id,
+                    RD_KAFKA_RESP_ERR__BAD_MSG, msetr->msetr_tver->version,
+                    NULL, rktp, Offset,
+                    "Failed to parse message at offset %" PRId64 ": %s", Offset,
+                    rd_kafka_err2str(rkbuf->rkbuf_err));
+                return RD_KAFKA_RESP_ERR__BAD_MSG;
+        }
+
         return rkbuf->rkbuf_err;
 }
 
@@ -1091,8 +1113,28 @@ rd_kafka_msgset_reader_msgs_v2(rd_kafka_msgset_reader_t *msetr) {
         while (rd_kafka_buf_read_remain(msetr->msetr_rkbuf)) {
                 rd_kafka_resp_err_t err;
                 err = rd_kafka_msgset_reader_msg_v2(msetr);
-                if (unlikely(err))
-                        return err;
+                if (unlikely(err)) {
+                        const struct msgset_v2_hdr *hdr = msetr->msetr_v2_hdr;
+
+                        if (RD_KAFKA_IS_SHARE_CONSUMER(
+                                msetr->msetr_rkb->rkb_rk))
+                                return err;
+
+                        /* The whole MessageSet has arrived, so this is not
+                         * a partial response: fetching it again would give
+                         * the same result. */
+                        rd_kafka_consumer_err(
+                            &msetr->msetr_rkq, msetr->msetr_broker_id,
+                            RD_KAFKA_RESP_ERR__BAD_MSG,
+                            msetr->msetr_tver->version, NULL, rktp,
+                            hdr->BaseOffset,
+                            "Failed to parse MessageSet at offsets %" PRId64
+                            "-%" PRId64 ": %s",
+                            hdr->BaseOffset,
+                            hdr->BaseOffset + hdr->LastOffsetDelta,
+                            rd_kafka_err2str(err));
+                        return RD_KAFKA_RESP_ERR__BAD_MSG;
+                }
         }
 
         return RD_KAFKA_RESP_ERR_NO_ERROR;

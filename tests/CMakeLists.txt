@@ -116,6 +116,7 @@ set(
     0156-share_consumer_fetch_mock.c
     0157-share_consumer_ack_mock.c
     0158-share_consumer_transactions_mock.c
+    0159-headers_old_msgversion_mock.c
     0170-share_consumer_subscription.c
     0171-share_consumer_consume.c
     0172-share_consumer_acknowledge.c

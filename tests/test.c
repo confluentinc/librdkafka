@@ -307,6 +307,7 @@ _TEST_DECL(0155_share_group_heartbeat_mock);
 _TEST_DECL(0156_share_consumer_fetch_mock);
 _TEST_DECL(0157_share_consumer_ack_mock);
 _TEST_DECL(0158_share_consumer_transactions_mock);
+_TEST_DECL(0159_headers_old_msgversion_mock);
 _TEST_DECL(0170_share_consumer_subscription);
 _TEST_DECL(0171_share_consumer_consume);
 _TEST_DECL(0172_share_consumer_acknowledge);
@@ -613,6 +614,7 @@ struct test tests[] = {
     _TEST(0156_share_consumer_fetch_mock, TEST_F_LOCAL),
     _TEST(0157_share_consumer_ack_mock, TEST_F_LOCAL),
     _TEST(0158_share_consumer_transactions_mock, TEST_F_LOCAL),
+    _TEST(0159_headers_old_msgversion_mock, TEST_F_LOCAL),
     _TEST(0170_share_consumer_subscription, 0, TEST_BRKVER(4, 2, 0, 0)),
     _TEST(0171_share_consumer_consume, 0, TEST_BRKVER(4, 2, 0, 0)),
     _TEST(0172_share_consumer_acknowledge, 0, TEST_BRKVER(4, 2, 0, 0)),

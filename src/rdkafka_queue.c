@@ -32,7 +32,7 @@
 #include "rdkafka_topic.h"
 #include "rdkafka_interceptor.h"
 
-int RD_TLS rd_kafka_yield_thread = 0;
+RD_TLS int rd_kafka_yield_thread = 0;
 
 void rd_kafka_yield(rd_kafka_t *rk) {
         rd_kafka_yield_thread = 1;

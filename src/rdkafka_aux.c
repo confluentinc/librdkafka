@@ -266,12 +266,12 @@ rd_kafka_Node_t *rd_kafka_Node_new_from_brokers(
         struct rd_kafka_metadata_broker key_sorted       = {.id = id};
         rd_kafka_metadata_broker_internal_t key_internal = {.id = id};
 
-        struct rd_kafka_metadata_broker *broker =
+        const struct rd_kafka_metadata_broker *broker =
             bsearch(&key_sorted, brokers_sorted, broker_cnt,
                     sizeof(struct rd_kafka_metadata_broker),
                     rd_kafka_metadata_broker_cmp);
 
-        rd_kafka_metadata_broker_internal_t *broker_internal =
+        const rd_kafka_metadata_broker_internal_t *broker_internal =
             bsearch(&key_internal, brokers_internal, broker_cnt,
                     sizeof(rd_kafka_metadata_broker_internal_t),
                     rd_kafka_metadata_broker_internal_cmp);

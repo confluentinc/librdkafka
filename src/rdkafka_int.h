@@ -1303,7 +1303,7 @@ void rd_kafka_log0(const rd_kafka_conf_t *conf,
 
 
 
-extern rd_kafka_resp_err_t RD_TLS rd_kafka_last_error_code;
+extern RD_TLS rd_kafka_resp_err_t rd_kafka_last_error_code;
 
 static RD_UNUSED RD_INLINE rd_kafka_resp_err_t
 rd_kafka_set_last_error(rd_kafka_resp_err_t err, int errnox) {
@@ -1358,7 +1358,7 @@ rd_kafka_fatal_error_code(rd_kafka_t *rk) {
 
 
 extern rd_atomic32_t rd_kafka_thread_cnt_curr;
-extern char RD_TLS rd_kafka_thread_name[64];
+extern RD_TLS char rd_kafka_thread_name[64];
 
 void rd_kafka_set_thread_name(const char *fmt, ...) RD_FORMAT(printf, 1, 2);
 void rd_kafka_set_thread_sysname(const char *fmt, ...) RD_FORMAT(printf, 1, 2);

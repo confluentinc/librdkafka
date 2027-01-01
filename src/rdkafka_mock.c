@@ -2077,6 +2077,21 @@ static int rd_kafka_mock_cluster_io_poll(rd_kafka_mock_cluster_t *mcluster,
 }
 
 
+static int
+rd_kafka_mock_cluster_poll_timeout(rd_kafka_mock_cluster_t *mcluster) {
+        rd_ts_t timeout_us;
+
+        /* Draining the wakeup fd after serving ops can also consume the
+         * notification for an op queued while we were serving them. */
+        if (rd_kafka_q_len(mcluster->ops) > 0)
+                return 0;
+
+        timeout_us =
+            rd_kafka_timers_next(&mcluster->timers, 1000 * 1000, 1 /*lock*/);
+        return (int)((timeout_us + 999) / 1000);
+}
+
+
 static int rd_kafka_mock_cluster_thread_main(void *arg) {
         rd_kafka_mock_cluster_t *mcluster = arg;
 
@@ -2095,11 +2110,7 @@ static int rd_kafka_mock_cluster_thread_main(void *arg) {
         mcluster->run = rd_true;
 
         while (mcluster->run) {
-                int sleeptime = (int)((rd_kafka_timers_next(&mcluster->timers,
-                                                            1000 * 1000 /*1s*/,
-                                                            1 /*lock*/) +
-                                       999) /
-                                      1000);
+                int sleeptime = rd_kafka_mock_cluster_poll_timeout(mcluster);
 
                 if (rd_kafka_mock_cluster_io_poll(mcluster, sleeptime) == -1)
                         break;
@@ -4860,11 +4871,35 @@ static int ut_mock_txn_offset_is_aborted(void) {
         RD_UT_PASS();
 }
 
+static int ut_mock_poll_timeout(void) {
+        rd_kafka_mock_cluster_t mcluster = {0};
+        int idle, pending;
+
+        RD_UT_BEGIN();
+
+        mcluster.ops = rd_kafka_q_new(NULL);
+        rd_kafka_timers_init(&mcluster.timers, NULL, mcluster.ops);
+        idle = rd_kafka_mock_cluster_poll_timeout(&mcluster);
+
+        /* Model an op left in the queue after its wakeup was drained. */
+        rd_kafka_q_enq(mcluster.ops, rd_kafka_op_new(RD_KAFKA_OP_TERMINATE));
+        pending = rd_kafka_mock_cluster_poll_timeout(&mcluster);
+
+        rd_kafka_timers_destroy(&mcluster.timers);
+        rd_kafka_q_destroy_owner(mcluster.ops);
+
+        RD_UT_ASSERT(idle > 0, "Idle mock cluster would busy poll");
+        RD_UT_ASSERT(pending == 0, "Pending op would wait %d ms", pending);
+        RD_UT_PASS();
+}
+
+
 /**
  * @brief Mock cluster unit tests
  */
 int unittest_mock_cluster(void) {
         int fails = 0;
+        fails += ut_mock_poll_timeout();
         fails += ut_cgrp_consumer_member_next_assignment();
 
         fails += ut_mock_txn_get_creates_and_reuses();

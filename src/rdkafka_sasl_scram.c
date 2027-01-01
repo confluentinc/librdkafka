@@ -36,7 +36,6 @@
 #include "rdkafka_transport_int.h"
 #include "rdkafka_sasl.h"
 #include "rdkafka_sasl_int.h"
-#include "rdrand.h"
 #include "rdunittest.h"
 #include "rdbase64.h"
 
@@ -44,6 +43,7 @@
 #if WITH_SSL
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 #else
 #error "WITH_SSL (OpenSSL) is required for SASL SCRAM"
@@ -85,16 +85,26 @@ static void rd_kafka_sasl_scram_close(rd_kafka_transport_t *rktrans) {
 
 
 /**
- * @brief Generates a nonce string (a random printable string)
+ * @brief Generates a nonce string: 24 random bytes encoded as 32 characters
+ *        of Base64, which doesn't contain the SCRAM attribute delimiter (,).
+ *
+ * @returns 0 on success, or -1 if no secure random bytes are available, in
+ *          which case \p dst is not modified.
+ *
  * @remark dst->ptr will be allocated and must be freed.
  */
-static void rd_kafka_sasl_scram_generate_nonce(rd_chariov_t *dst) {
-        int i;
-        dst->size = 32;
-        dst->ptr  = rd_malloc(dst->size + 1);
-        for (i = 0; i < (int)dst->size; i++)
-                dst->ptr[i] = (char)rd_jitter(0x2d /*-*/, 0x7e /*~*/);
-        dst->ptr[i] = 0;
+static int rd_kafka_sasl_scram_generate_nonce(rd_chariov_t *dst) {
+        unsigned char bytes[24];
+        const rd_chariov_t in = {.ptr = (char *)bytes, .size = sizeof(bytes)};
+
+        /* Not rd_rand_bytes(): it has no secure source when built with
+         * OpenSSL < 1.1.1 on a platform without getentropy(). */
+        if (RAND_bytes(bytes, (int)sizeof(bytes)) != 1)
+                return -1;
+
+        rd_base64_encode(&in, dst);
+
+        return 0;
 }
 
 
@@ -596,15 +606,23 @@ rd_kafka_sasl_scram_handle_server_final_message(rd_kafka_transport_t *rktrans,
 
 /**
  * @brief Build client-first-message
+ * @returns -1 on error.
  */
-static void
+static int
 rd_kafka_sasl_scram_build_client_first_message(rd_kafka_transport_t *rktrans,
-                                               rd_chariov_t *out) {
+                                               rd_chariov_t *out,
+                                               char *errstr,
+                                               size_t errstr_size) {
         char *sasl_username;
         struct rd_kafka_sasl_scram_state *state = rktrans->rktrans_sasl.state;
         rd_kafka_conf_t *conf = &rktrans->rktrans_rkb->rkb_rk->rk_conf;
 
-        rd_kafka_sasl_scram_generate_nonce(&state->cnonce);
+        if (rd_kafka_sasl_scram_generate_nonce(&state->cnonce) == -1) {
+                rd_snprintf(errstr, errstr_size,
+                            "Failed to generate SCRAM client nonce: "
+                            "no secure random bytes available");
+                return -1;
+        }
 
         mtx_lock(&conf->sasl.lock);
         sasl_username = rd_kafka_sasl_safe_string(conf->sasl.username);
@@ -622,6 +640,8 @@ rd_kafka_sasl_scram_build_client_first_message(rd_kafka_transport_t *rktrans,
         state->first_msg_bare.size = out->size - 3;
         state->first_msg_bare.ptr =
             rd_memdup(out->ptr + 3, state->first_msg_bare.size);
+
+        return 0;
 }
 
 
@@ -652,7 +672,10 @@ static int rd_kafka_sasl_scram_fsm(rd_kafka_transport_t *rktrans,
         case RD_KAFKA_SASL_SCRAM_STATE_CLIENT_FIRST_MESSAGE:
                 rd_dassert(!in); /* Not expecting any server-input */
 
-                rd_kafka_sasl_scram_build_client_first_message(rktrans, &out);
+                if (rd_kafka_sasl_scram_build_client_first_message(
+                        rktrans, &out, errstr, errstr_size) == -1)
+                        return -1;
+
                 state->state = RD_KAFKA_SASL_SCRAM_STATE_SERVER_FIRST_MESSAGE;
                 break;
 
@@ -787,23 +810,33 @@ const struct rd_kafka_sasl_provider rd_kafka_sasl_scram_provider = {
  */
 
 /**
- * @brief Verify that a random nonce is generated.
+ * @brief Verify that random nonces of the expected format are generated.
  */
 static int unittest_scram_nonce(void) {
-        rd_chariov_t out1 = RD_ZERO_INIT;
-        rd_chariov_t out2 = RD_ZERO_INIT;
+        static const char allowed[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        rd_chariov_t nonces[100];
+        const int cnt = (int)RD_ARRAYSIZE(nonces);
+        int i, j;
 
-        rd_kafka_sasl_scram_generate_nonce(&out1);
-        RD_UT_ASSERT(out1.size == 32, "Wrong size %d", (int)out1.size);
+        for (i = 0; i < cnt; i++) {
+                RD_UT_ASSERT(rd_kafka_sasl_scram_generate_nonce(&nonces[i]) ==
+                                 0,
+                             "Failed to generate nonce #%d", i);
+                RD_UT_ASSERT(nonces[i].size == 32, "Wrong size %d",
+                             (int)nonces[i].size);
+                RD_UT_ASSERT(strspn(nonces[i].ptr, allowed) == nonces[i].size,
+                             "Unexpected character in nonce \"%s\"",
+                             nonces[i].ptr);
 
-        rd_kafka_sasl_scram_generate_nonce(&out2);
-        RD_UT_ASSERT(out1.size == 32, "Wrong size %d", (int)out2.size);
+                for (j = 0; j < i; j++)
+                        RD_UT_ASSERT(strcmp(nonces[i].ptr, nonces[j].ptr),
+                                     "Nonce #%d is the same as #%d: %s", i, j,
+                                     nonces[i].ptr);
+        }
 
-        RD_UT_ASSERT(memcmp(out1.ptr, out2.ptr, out1.size) != 0,
-                     "Expected generate_nonce() to return a random nonce");
-
-        rd_free(out1.ptr);
-        rd_free(out2.ptr);
+        for (i = 0; i < cnt; i++)
+                rd_free(nonces[i].ptr);
 
         RD_UT_PASS();
 }

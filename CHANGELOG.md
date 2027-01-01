@@ -125,6 +125,12 @@ and vcpkg-based packages (#5712).
   build without external dependencies.
   Happening since 2.16.0 (#5631, @GBNikola).
 
+* Generate the SASL/SCRAM client nonce from OpenSSL's secure random number
+  generator instead of `rand_r()` (#5782, @Manoj7ar).
+
+* Clear the copy of the password and the keys derived from it from the stack
+  when done with them in SASL/SCRAM authentication (#5782, @Manoj7ar).
+
 ### Producer fixes
 
 * Reject malformed Produce response record-error counts before allocating

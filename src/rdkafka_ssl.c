@@ -2187,8 +2187,10 @@ int rd_kafka_ssl_hmac(rd_kafka_broker_t *rkb,
                       rd_chariov_t *out) {
         unsigned int ressize = 0;
         unsigned char tempres[EVP_MAX_MD_SIZE];
+        unsigned char tempdest[EVP_MAX_MD_SIZE];
         unsigned char *saltplus;
         int i;
+        int r = -1;
 
         /* U1   := HMAC(str, salt + INT(1)) */
         saltplus = rd_alloca(salt->size + 4);
@@ -2202,14 +2204,13 @@ int rd_kafka_ssl_hmac(rd_kafka_broker_t *rkb,
         if (!HMAC(evp, (const unsigned char *)in->ptr, (int)in->size, saltplus,
                   salt->size + 4, tempres, &ressize)) {
                 rd_rkb_dbg(rkb, SECURITY, "SSLHMAC", "HMAC priming failed");
-                return -1;
+                goto done;
         }
 
         memcpy(out->ptr, tempres, ressize);
 
         /* Ui-1 := HMAC(str, Ui-2) ..  */
         for (i = 1; i < itcnt; i++) {
-                unsigned char tempdest[EVP_MAX_MD_SIZE];
                 int j;
 
                 if (unlikely(!HMAC(evp, (const unsigned char *)in->ptr,
@@ -2217,7 +2218,7 @@ int rd_kafka_ssl_hmac(rd_kafka_broker_t *rkb,
                                    NULL))) {
                         rd_rkb_dbg(rkb, SECURITY, "SSLHMAC",
                                    "Hi() HMAC #%d/%d failed", i, itcnt);
-                        return -1;
+                        goto done;
                 }
 
                 /* U1 XOR U2 .. */
@@ -2229,7 +2230,14 @@ int rd_kafka_ssl_hmac(rd_kafka_broker_t *rkb,
 
         out->size = ressize;
 
-        return 0;
+        r = 0;
+
+done:
+        /* These are derived from the password */
+        OPENSSL_cleanse(tempres, sizeof(tempres));
+        OPENSSL_cleanse(tempdest, sizeof(tempdest));
+
+        return r;
 }
 
 /**

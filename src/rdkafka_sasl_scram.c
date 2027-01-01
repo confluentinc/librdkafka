@@ -36,14 +36,15 @@
 #include "rdkafka_transport_int.h"
 #include "rdkafka_sasl.h"
 #include "rdkafka_sasl_int.h"
-#include "rdrand.h"
 #include "rdunittest.h"
 #include "rdbase64.h"
 
 
 #if WITH_SSL
+#include <openssl/crypto.h>
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 #else
 #error "WITH_SSL (OpenSSL) is required for SASL SCRAM"
@@ -85,16 +86,26 @@ static void rd_kafka_sasl_scram_close(rd_kafka_transport_t *rktrans) {
 
 
 /**
- * @brief Generates a nonce string (a random printable string)
+ * @brief Generates a nonce string: 24 random bytes encoded as 32 characters
+ *        of Base64, which doesn't contain the SCRAM attribute delimiter (,).
+ *
+ * @returns 0 on success, or -1 if no secure random bytes are available, in
+ *          which case \p dst is not modified.
+ *
  * @remark dst->ptr will be allocated and must be freed.
  */
-static void rd_kafka_sasl_scram_generate_nonce(rd_chariov_t *dst) {
-        int i;
-        dst->size = 32;
-        dst->ptr  = rd_malloc(dst->size + 1);
-        for (i = 0; i < (int)dst->size; i++)
-                dst->ptr[i] = (char)rd_jitter(0x2d /*-*/, 0x7e /*~*/);
-        dst->ptr[i] = 0;
+static int rd_kafka_sasl_scram_generate_nonce(rd_chariov_t *dst) {
+        unsigned char bytes[24];
+        const rd_chariov_t in = {.ptr = (char *)bytes, .size = sizeof(bytes)};
+
+        /* Not rd_rand_bytes(): it has no secure source when built with
+         * OpenSSL < 1.1.1 on a platform without getentropy(). */
+        if (RAND_bytes(bytes, (int)sizeof(bytes)) != 1)
+                return -1;
+
+        rd_base64_encode(&in, dst);
+
+        return 0;
 }
 
 
@@ -296,9 +307,10 @@ static int rd_kafka_sasl_scram_build_client_final_message(
         const rd_chariov_t ServerKeyVerbatim = {.ptr  = "Server Key",
                                                 .size = 10};
         rd_chariov_t ClientProof = {.ptr = rd_alloca(EVP_MAX_MD_SIZE)};
-        rd_chariov_t client_final_msg_wo_proof;
+        rd_chariov_t client_final_msg_wo_proof = RD_ZERO_INIT;
         char *ClientProofB64;
         int i;
+        int r = -1;
 
         mtx_lock(&conf->sasl.lock);
         rd_strdupa(&SaslPassword.ptr, conf->sasl.password);
@@ -323,16 +335,16 @@ static int rd_kafka_sasl_scram_build_client_final_message(
         /* SaltedPassword  := Hi(Normalize(password), salt, i) */
         if (rd_kafka_sasl_scram_Hi(rktrans, &SaslPassword, salt, itcnt,
                                    &SaltedPassword) == -1)
-                return -1;
+                goto done;
 
         /* ClientKey       := HMAC(SaltedPassword, "Client Key") */
         if (rd_kafka_sasl_scram_HMAC(rktrans, &SaltedPassword,
                                      &ClientKeyVerbatim, &ClientKey) == -1)
-                return -1;
+                goto done;
 
         /* StoredKey       := H(ClientKey) */
         if (rd_kafka_sasl_scram_H(rktrans, &ClientKey, &StoredKey) == -1)
-                return -1;
+                goto done;
 
         /* client-final-message-without-proof */
         rd_kafka_sasl_scram_build_client_final_message_wo_proof(
@@ -358,24 +370,18 @@ static int rd_kafka_sasl_scram_build_client_final_message(
 
         /* ServerKey       := HMAC(SaltedPassword, "Server Key") */
         if (rd_kafka_sasl_scram_HMAC(rktrans, &SaltedPassword,
-                                     &ServerKeyVerbatim, &ServerKey) == -1) {
-                rd_free(client_final_msg_wo_proof.ptr);
-                return -1;
-        }
+                                     &ServerKeyVerbatim, &ServerKey) == -1)
+                goto done;
 
         /* ServerSignature := HMAC(ServerKey, AuthMessage) */
         if (rd_kafka_sasl_scram_HMAC(rktrans, &ServerKey, &AuthMessage,
-                                     &ServerSignature) == -1) {
-                rd_free(client_final_msg_wo_proof.ptr);
-                return -1;
-        }
+                                     &ServerSignature) == -1)
+                goto done;
 
         /* Store the Base64 encoded ServerSignature for quick comparison */
         state->ServerSignatureB64 = rd_base64_encode_str(&ServerSignature);
-        if (state->ServerSignatureB64 == NULL) {
-                rd_free(client_final_msg_wo_proof.ptr);
-                return -1;
-        }
+        if (state->ServerSignatureB64 == NULL)
+                goto done;
 
         /*
          * Continue with client-final-message
@@ -383,10 +389,8 @@ static int rd_kafka_sasl_scram_build_client_final_message(
 
         /* ClientSignature := HMAC(StoredKey, AuthMessage) */
         if (rd_kafka_sasl_scram_HMAC(rktrans, &StoredKey, &AuthMessage,
-                                     &ClientSignature) == -1) {
-                rd_free(client_final_msg_wo_proof.ptr);
-                return -1;
-        }
+                                     &ClientSignature) == -1)
+                goto done;
 
         /* ClientProof     := ClientKey XOR ClientSignature */
         assert(ClientKey.size == ClientSignature.size);
@@ -397,10 +401,8 @@ static int rd_kafka_sasl_scram_build_client_final_message(
 
         /* Base64 encoded ClientProof */
         ClientProofB64 = rd_base64_encode_str(&ClientProof);
-        if (ClientProofB64 == NULL) {
-                rd_free(client_final_msg_wo_proof.ptr);
-                return -1;
-        }
+        if (ClientProofB64 == NULL)
+                goto done;
 
         /* Construct client-final-message */
         out->size = client_final_msg_wo_proof.size + strlen(",p=") +
@@ -411,9 +413,23 @@ static int rd_kafka_sasl_scram_build_client_final_message(
                     (int)client_final_msg_wo_proof.size,
                     client_final_msg_wo_proof.ptr, ClientProofB64);
         rd_free(ClientProofB64);
-        rd_free(client_final_msg_wo_proof.ptr);
 
-        return 0;
+        r = 0;
+
+done:
+        RD_IF_FREE(client_final_msg_wo_proof.ptr, rd_free);
+
+        /* Don't leave the password, or anything that the client or server key
+         * can be derived from, on the stack. This includes ClientSignature
+         * since the client key is ClientProof XOR ClientSignature. */
+        OPENSSL_cleanse(SaslPassword.ptr, SaslPassword.size);
+        OPENSSL_cleanse(SaltedPassword.ptr, EVP_MAX_MD_SIZE);
+        OPENSSL_cleanse(ClientKey.ptr, EVP_MAX_MD_SIZE);
+        OPENSSL_cleanse(ServerKey.ptr, EVP_MAX_MD_SIZE);
+        OPENSSL_cleanse(StoredKey.ptr, EVP_MAX_MD_SIZE);
+        OPENSSL_cleanse(ClientSignature.ptr, EVP_MAX_MD_SIZE);
+
+        return r;
 }
 
 
@@ -596,15 +612,23 @@ rd_kafka_sasl_scram_handle_server_final_message(rd_kafka_transport_t *rktrans,
 
 /**
  * @brief Build client-first-message
+ * @returns -1 on error.
  */
-static void
+static int
 rd_kafka_sasl_scram_build_client_first_message(rd_kafka_transport_t *rktrans,
-                                               rd_chariov_t *out) {
+                                               rd_chariov_t *out,
+                                               char *errstr,
+                                               size_t errstr_size) {
         char *sasl_username;
         struct rd_kafka_sasl_scram_state *state = rktrans->rktrans_sasl.state;
         rd_kafka_conf_t *conf = &rktrans->rktrans_rkb->rkb_rk->rk_conf;
 
-        rd_kafka_sasl_scram_generate_nonce(&state->cnonce);
+        if (rd_kafka_sasl_scram_generate_nonce(&state->cnonce) == -1) {
+                rd_snprintf(errstr, errstr_size,
+                            "Failed to generate SCRAM client nonce: "
+                            "no secure random bytes available");
+                return -1;
+        }
 
         mtx_lock(&conf->sasl.lock);
         sasl_username = rd_kafka_sasl_safe_string(conf->sasl.username);
@@ -622,6 +646,8 @@ rd_kafka_sasl_scram_build_client_first_message(rd_kafka_transport_t *rktrans,
         state->first_msg_bare.size = out->size - 3;
         state->first_msg_bare.ptr =
             rd_memdup(out->ptr + 3, state->first_msg_bare.size);
+
+        return 0;
 }
 
 
@@ -652,7 +678,10 @@ static int rd_kafka_sasl_scram_fsm(rd_kafka_transport_t *rktrans,
         case RD_KAFKA_SASL_SCRAM_STATE_CLIENT_FIRST_MESSAGE:
                 rd_dassert(!in); /* Not expecting any server-input */
 
-                rd_kafka_sasl_scram_build_client_first_message(rktrans, &out);
+                if (rd_kafka_sasl_scram_build_client_first_message(
+                        rktrans, &out, errstr, errstr_size) == -1)
+                        return -1;
+
                 state->state = RD_KAFKA_SASL_SCRAM_STATE_SERVER_FIRST_MESSAGE;
                 break;
 
@@ -787,23 +816,33 @@ const struct rd_kafka_sasl_provider rd_kafka_sasl_scram_provider = {
  */
 
 /**
- * @brief Verify that a random nonce is generated.
+ * @brief Verify that random nonces of the expected format are generated.
  */
 static int unittest_scram_nonce(void) {
-        rd_chariov_t out1 = RD_ZERO_INIT;
-        rd_chariov_t out2 = RD_ZERO_INIT;
+        static const char allowed[] =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        rd_chariov_t nonces[100];
+        const int cnt = (int)RD_ARRAYSIZE(nonces);
+        int i, j;
 
-        rd_kafka_sasl_scram_generate_nonce(&out1);
-        RD_UT_ASSERT(out1.size == 32, "Wrong size %d", (int)out1.size);
+        for (i = 0; i < cnt; i++) {
+                RD_UT_ASSERT(rd_kafka_sasl_scram_generate_nonce(&nonces[i]) ==
+                                 0,
+                             "Failed to generate nonce #%d", i);
+                RD_UT_ASSERT(nonces[i].size == 32, "Wrong size %d",
+                             (int)nonces[i].size);
+                RD_UT_ASSERT(strspn(nonces[i].ptr, allowed) == nonces[i].size,
+                             "Unexpected character in nonce \"%s\"",
+                             nonces[i].ptr);
 
-        rd_kafka_sasl_scram_generate_nonce(&out2);
-        RD_UT_ASSERT(out1.size == 32, "Wrong size %d", (int)out2.size);
+                for (j = 0; j < i; j++)
+                        RD_UT_ASSERT(strcmp(nonces[i].ptr, nonces[j].ptr),
+                                     "Nonce #%d is the same as #%d: %s", i, j,
+                                     nonces[i].ptr);
+        }
 
-        RD_UT_ASSERT(memcmp(out1.ptr, out2.ptr, out1.size) != 0,
-                     "Expected generate_nonce() to return a random nonce");
-
-        rd_free(out1.ptr);
-        rd_free(out2.ptr);
+        for (i = 0; i < cnt; i++)
+                rd_free(nonces[i].ptr);
 
         RD_UT_PASS();
 }
@@ -848,11 +887,75 @@ static int unittest_scram_safe(void) {
 }
 
 
+/**
+ * @brief Verify client-final-message and the ServerSignature using the
+ *        SCRAM-SHA-256 example exchange in RFC 7677, section 3.
+ */
+static int unittest_scram_client_final_message(void) {
+        static const char *cnonce         = "rOprNGfwEbeRWgbNEkqO";
+        static const char *first_msg_bare = "n=user,r=rOprNGfwEbeRWgbNEkqO";
+        static const char *server_first_msg =
+            "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+            "s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        static const char *exp_final_msg =
+            "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+            "p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+        static const char *exp_server_sig =
+            "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+        rd_kafka_t *rk                = rd_calloc(1, sizeof(*rk));
+        rd_kafka_broker_t *rkb        = rd_calloc(1, sizeof(*rkb));
+        rd_kafka_transport_t *rktrans = rd_calloc(1, sizeof(*rktrans));
+        struct rd_kafka_sasl_scram_state *state = rd_calloc(1, sizeof(*state));
+        rd_chariov_t in  = {.ptr  = (char *)server_first_msg,
+                            .size = strlen(server_first_msg)};
+        rd_chariov_t out = RD_ZERO_INIT;
+        char errstr[256] = "";
+        int r;
+
+        mtx_init(&rk->rk_conf.sasl.lock, mtx_plain);
+        rk->rk_conf.sasl.mechanisms = "SCRAM-SHA-256";
+        rk->rk_conf.sasl.username   = "user";
+        rk->rk_conf.sasl.password   = "pencil";
+        rkb->rkb_rk                 = rk;
+        rktrans->rktrans_rkb        = rkb;
+        rktrans->rktrans_sasl.state = state;
+
+        r = rd_kafka_sasl_scram_conf_validate(rk, errstr, sizeof(errstr));
+        RD_UT_ASSERT(r == 0, "conf_validate failed: %s", errstr);
+
+        state->cnonce.ptr          = rd_strdup(cnonce);
+        state->cnonce.size         = strlen(cnonce);
+        state->first_msg_bare.ptr  = rd_strdup(first_msg_bare);
+        state->first_msg_bare.size = strlen(first_msg_bare);
+
+        r = rd_kafka_sasl_scram_handle_server_first_message(
+            rktrans, &in, &out, errstr, sizeof(errstr));
+        RD_UT_ASSERT(r == 0, "handle_server_first_message failed: %s", errstr);
+
+        RD_UT_ASSERT(!strcmp(out.ptr, exp_final_msg),
+                     "Expected client-final-message \"%s\", not \"%s\"",
+                     exp_final_msg, out.ptr);
+        RD_UT_ASSERT(!strcmp(state->ServerSignatureB64, exp_server_sig),
+                     "Expected ServerSignature \"%s\", not \"%s\"",
+                     exp_server_sig, state->ServerSignatureB64);
+
+        rd_free(out.ptr);
+        rd_kafka_sasl_scram_close(rktrans);
+        mtx_destroy(&rk->rk_conf.sasl.lock);
+        rd_free(rktrans);
+        rd_free(rkb);
+        rd_free(rk);
+
+        RD_UT_PASS();
+}
+
+
 int unittest_scram(void) {
         int fails = 0;
 
         fails += unittest_scram_nonce();
         fails += unittest_scram_safe();
+        fails += unittest_scram_client_final_message();
 
         return fails;
 }

@@ -41,6 +41,7 @@
 
 
 #if WITH_SSL
+#include <openssl/crypto.h>
 #include <openssl/hmac.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -306,9 +307,10 @@ static int rd_kafka_sasl_scram_build_client_final_message(
         const rd_chariov_t ServerKeyVerbatim = {.ptr  = "Server Key",
                                                 .size = 10};
         rd_chariov_t ClientProof = {.ptr = rd_alloca(EVP_MAX_MD_SIZE)};
-        rd_chariov_t client_final_msg_wo_proof;
+        rd_chariov_t client_final_msg_wo_proof = RD_ZERO_INIT;
         char *ClientProofB64;
         int i;
+        int r = -1;
 
         mtx_lock(&conf->sasl.lock);
         rd_strdupa(&SaslPassword.ptr, conf->sasl.password);
@@ -333,16 +335,16 @@ static int rd_kafka_sasl_scram_build_client_final_message(
         /* SaltedPassword  := Hi(Normalize(password), salt, i) */
         if (rd_kafka_sasl_scram_Hi(rktrans, &SaslPassword, salt, itcnt,
                                    &SaltedPassword) == -1)
-                return -1;
+                goto done;
 
         /* ClientKey       := HMAC(SaltedPassword, "Client Key") */
         if (rd_kafka_sasl_scram_HMAC(rktrans, &SaltedPassword,
                                      &ClientKeyVerbatim, &ClientKey) == -1)
-                return -1;
+                goto done;
 
         /* StoredKey       := H(ClientKey) */
         if (rd_kafka_sasl_scram_H(rktrans, &ClientKey, &StoredKey) == -1)
-                return -1;
+                goto done;
 
         /* client-final-message-without-proof */
         rd_kafka_sasl_scram_build_client_final_message_wo_proof(
@@ -368,24 +370,18 @@ static int rd_kafka_sasl_scram_build_client_final_message(
 
         /* ServerKey       := HMAC(SaltedPassword, "Server Key") */
         if (rd_kafka_sasl_scram_HMAC(rktrans, &SaltedPassword,
-                                     &ServerKeyVerbatim, &ServerKey) == -1) {
-                rd_free(client_final_msg_wo_proof.ptr);
-                return -1;
-        }
+                                     &ServerKeyVerbatim, &ServerKey) == -1)
+                goto done;
 
         /* ServerSignature := HMAC(ServerKey, AuthMessage) */
         if (rd_kafka_sasl_scram_HMAC(rktrans, &ServerKey, &AuthMessage,
-                                     &ServerSignature) == -1) {
-                rd_free(client_final_msg_wo_proof.ptr);
-                return -1;
-        }
+                                     &ServerSignature) == -1)
+                goto done;
 
         /* Store the Base64 encoded ServerSignature for quick comparison */
         state->ServerSignatureB64 = rd_base64_encode_str(&ServerSignature);
-        if (state->ServerSignatureB64 == NULL) {
-                rd_free(client_final_msg_wo_proof.ptr);
-                return -1;
-        }
+        if (state->ServerSignatureB64 == NULL)
+                goto done;
 
         /*
          * Continue with client-final-message
@@ -393,10 +389,8 @@ static int rd_kafka_sasl_scram_build_client_final_message(
 
         /* ClientSignature := HMAC(StoredKey, AuthMessage) */
         if (rd_kafka_sasl_scram_HMAC(rktrans, &StoredKey, &AuthMessage,
-                                     &ClientSignature) == -1) {
-                rd_free(client_final_msg_wo_proof.ptr);
-                return -1;
-        }
+                                     &ClientSignature) == -1)
+                goto done;
 
         /* ClientProof     := ClientKey XOR ClientSignature */
         assert(ClientKey.size == ClientSignature.size);
@@ -407,10 +401,8 @@ static int rd_kafka_sasl_scram_build_client_final_message(
 
         /* Base64 encoded ClientProof */
         ClientProofB64 = rd_base64_encode_str(&ClientProof);
-        if (ClientProofB64 == NULL) {
-                rd_free(client_final_msg_wo_proof.ptr);
-                return -1;
-        }
+        if (ClientProofB64 == NULL)
+                goto done;
 
         /* Construct client-final-message */
         out->size = client_final_msg_wo_proof.size + strlen(",p=") +
@@ -421,9 +413,23 @@ static int rd_kafka_sasl_scram_build_client_final_message(
                     (int)client_final_msg_wo_proof.size,
                     client_final_msg_wo_proof.ptr, ClientProofB64);
         rd_free(ClientProofB64);
-        rd_free(client_final_msg_wo_proof.ptr);
 
-        return 0;
+        r = 0;
+
+done:
+        RD_IF_FREE(client_final_msg_wo_proof.ptr, rd_free);
+
+        /* Don't leave the password, or anything that the client or server key
+         * can be derived from, on the stack. This includes ClientSignature
+         * since the client key is ClientProof XOR ClientSignature. */
+        OPENSSL_cleanse(SaslPassword.ptr, SaslPassword.size);
+        OPENSSL_cleanse(SaltedPassword.ptr, EVP_MAX_MD_SIZE);
+        OPENSSL_cleanse(ClientKey.ptr, EVP_MAX_MD_SIZE);
+        OPENSSL_cleanse(ServerKey.ptr, EVP_MAX_MD_SIZE);
+        OPENSSL_cleanse(StoredKey.ptr, EVP_MAX_MD_SIZE);
+        OPENSSL_cleanse(ClientSignature.ptr, EVP_MAX_MD_SIZE);
+
+        return r;
 }
 
 
@@ -881,11 +887,75 @@ static int unittest_scram_safe(void) {
 }
 
 
+/**
+ * @brief Verify client-final-message and the ServerSignature using the
+ *        SCRAM-SHA-256 example exchange in RFC 7677, section 3.
+ */
+static int unittest_scram_client_final_message(void) {
+        static const char *cnonce         = "rOprNGfwEbeRWgbNEkqO";
+        static const char *first_msg_bare = "n=user,r=rOprNGfwEbeRWgbNEkqO";
+        static const char *server_first_msg =
+            "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+            "s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        static const char *exp_final_msg =
+            "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+            "p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+        static const char *exp_server_sig =
+            "6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=";
+        rd_kafka_t *rk                = rd_calloc(1, sizeof(*rk));
+        rd_kafka_broker_t *rkb        = rd_calloc(1, sizeof(*rkb));
+        rd_kafka_transport_t *rktrans = rd_calloc(1, sizeof(*rktrans));
+        struct rd_kafka_sasl_scram_state *state = rd_calloc(1, sizeof(*state));
+        rd_chariov_t in  = {.ptr  = (char *)server_first_msg,
+                            .size = strlen(server_first_msg)};
+        rd_chariov_t out = RD_ZERO_INIT;
+        char errstr[256] = "";
+        int r;
+
+        mtx_init(&rk->rk_conf.sasl.lock, mtx_plain);
+        rk->rk_conf.sasl.mechanisms = "SCRAM-SHA-256";
+        rk->rk_conf.sasl.username   = "user";
+        rk->rk_conf.sasl.password   = "pencil";
+        rkb->rkb_rk                 = rk;
+        rktrans->rktrans_rkb        = rkb;
+        rktrans->rktrans_sasl.state = state;
+
+        r = rd_kafka_sasl_scram_conf_validate(rk, errstr, sizeof(errstr));
+        RD_UT_ASSERT(r == 0, "conf_validate failed: %s", errstr);
+
+        state->cnonce.ptr          = rd_strdup(cnonce);
+        state->cnonce.size         = strlen(cnonce);
+        state->first_msg_bare.ptr  = rd_strdup(first_msg_bare);
+        state->first_msg_bare.size = strlen(first_msg_bare);
+
+        r = rd_kafka_sasl_scram_handle_server_first_message(
+            rktrans, &in, &out, errstr, sizeof(errstr));
+        RD_UT_ASSERT(r == 0, "handle_server_first_message failed: %s", errstr);
+
+        RD_UT_ASSERT(!strcmp(out.ptr, exp_final_msg),
+                     "Expected client-final-message \"%s\", not \"%s\"",
+                     exp_final_msg, out.ptr);
+        RD_UT_ASSERT(!strcmp(state->ServerSignatureB64, exp_server_sig),
+                     "Expected ServerSignature \"%s\", not \"%s\"",
+                     exp_server_sig, state->ServerSignatureB64);
+
+        rd_free(out.ptr);
+        rd_kafka_sasl_scram_close(rktrans);
+        mtx_destroy(&rk->rk_conf.sasl.lock);
+        rd_free(rktrans);
+        rd_free(rkb);
+        rd_free(rk);
+
+        RD_UT_PASS();
+}
+
+
 int unittest_scram(void) {
         int fails = 0;
 
         fails += unittest_scram_nonce();
         fails += unittest_scram_safe();
+        fails += unittest_scram_client_final_message();
 
         return fails;
 }

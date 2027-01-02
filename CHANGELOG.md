@@ -99,6 +99,15 @@ and vcpkg-based packages (#5712).
   `fenv.h` is now detected at configure time (`HAVE_FENV`) and only used by the histogram unit test when available.
   Happening since 2.16.0.
 
+* Issues: #4214.
+  Fix the memory growth of a client that subscribes to topics that are deleted
+  afterwards: a topic object and its UA partition referenced each other, so
+  the object was only freed when the client was destroyed. The UA partition of
+  a deleted topic that is not used anymore is now released, which frees the
+  topic object. Topics that an idempotent or transactional producer has
+  produced to are still kept, as their state is needed to not lose messages
+  if the topic was only temporarily reported as non-existent (#5725).
+
 ### Admin fixes
 
 * Fix a crash in `ListConsumerGroupOffsets` when a coordinator error is returned

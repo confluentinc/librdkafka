@@ -133,6 +133,31 @@ static RD_INLINE int32_t RD_UNUSED rd_atomic32_set(rd_atomic32_t *ra,
 #endif
 }
 
+#if defined(_WIN32) || defined(__SUNPRO_C) || HAVE_ATOMICS_32
+/**
+ * @brief Atomically set the value to \p desired if it is \p expected.
+ *
+ * @returns true if the value was changed, else false.
+ *
+ * @remark Not available without native 32-bit atomics.
+ */
+static RD_INLINE int RD_UNUSED rd_atomic32_cas(rd_atomic32_t *ra,
+                                               int32_t expected,
+                                               int32_t desired) {
+#ifdef __SUNPRO_C
+        return atomic_cas_32(&ra->val, expected, desired) == expected;
+#elif defined(_WIN32)
+        return InterlockedCompareExchange((LONG *)&ra->val, desired,
+                                          expected) == expected;
+#elif HAVE_ATOMICS_32_ATOMIC
+        return __atomic_compare_exchange_n(&ra->val, &expected, desired, 0,
+                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#else
+        return __sync_bool_compare_and_swap(&ra->val, expected, desired);
+#endif
+}
+#endif
+
 
 
 static RD_INLINE RD_UNUSED void rd_atomic64_init(rd_atomic64_t *ra, int64_t v) {
